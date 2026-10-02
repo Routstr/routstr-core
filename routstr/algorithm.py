@@ -269,6 +269,15 @@ def create_model_mappings(
             else:
                 model_to_use = model
 
+            # Reasoning is provider-discovered capability, and ModelRow has
+            # no reasoning column, so _row_to_model() cannot carry it. An
+            # override row would otherwise strip reasoning from any model
+            # that is also persisted for pricing. Keep the live metadata.
+            if model_to_use.reasoning is None and model.reasoning is not None:
+                model_to_use = model_to_use.copy(
+                    update={"reasoning": model.reasoning}
+                )
+
             if _unusable_price(model_to_use):
                 continue
 
