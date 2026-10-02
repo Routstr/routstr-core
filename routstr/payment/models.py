@@ -133,6 +133,11 @@ class Model(BaseModel):
 
     @validator("reasoning", pre=True)
     def _coerce_reasoning(cls, value: object) -> object:
+        # OpenAI-compatible upstreams commonly advertise reasoning as a bare
+        # boolean ("reasoning": true). It carries no effort metadata, so
+        # record only what it guarantees: the model can think and it is on.
+        if value is True:
+            return Reasoning(default_enabled=True)
         if value is None or value is False:
             return None
         if isinstance(value, Reasoning):
