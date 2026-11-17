@@ -524,6 +524,109 @@ def _resolve_mint_urls() -> list[str] | None:
     return mints or None
 
 
+def _resolve_announced_endpoints() -> tuple[list[str], EnclavaOrigins]:
+    """Endpoints and validated Enclava claims to advertise in kind 38421."""
+    enclava_origins = _read_enclava_origins()
+    # Normalise the trailing slash before de-duplicating: HTTP_URL
+    # "https://x.com/" and the canonical attestation origin
+    # "https://x.com" are the same endpoint, and publishing both would
+    # leave one `u` tag without an attestation claim.
+    endpoint_urls = list(
+        dict.fromkeys(
+            url.rstrip("/") for url in [*_resolve_endpoint_urls(), *enclava_origins]
+        )
+    )
+    return endpoint_urls, enclava_origins
+
+
+def _build_listing_event(
+    private_key_hex: str,
+    provider_id: str,
+    endpoint_urls: list[str],
+    enclava_origins: EnclavaOrigins | None = None,
+) -> dict[str, Any]:
+    """Sign the announcement this node currently stands for."""
+    metadata = {
+        "name": settings.name or "Routstr Proxy",
+        "about": settings.description or "Privacy-preserving AI proxy via Nostr",
+    }
+    return create_listing_event(
+        private_key_hex=private_key_hex,
+        provider_id=provider_id,
+        endpoint_urls=endpoint_urls,
+        mint_urls=_resolve_mint_urls(),
+        version=get_app_version(),
+        metadata=metadata,
+        enclava_origins=enclava_origins,
+    )
+
+
+class ListingUnavailableError(ValueError):
+    """The node cannot safely build an announcement (no identity, endpoint, or coordinate)."""
+
+
+REBROADCAST_TIMEOUT_SECONDS = 15
+
+
+async def rebroadcast_listing() -> dict[str, Any]:
+    """Sign and publish the provider announcement to every relay right now.
+
+    Unlike the background loop this never skips a relay because a matching
+    event is already there: the operator asked for a rebroadcast, typically
+    because the listing went missing from a relay (or from clients' view).
+    The event is freshly signed with the same ``d`` tag, so it replaces the
+    previous announcement rather than adding a second provider.
+    """
+    nsec = (settings.nsec or "").strip()
+    if not nsec:
+        raise ListingUnavailableError(
+            "No Nostr private key (nsec) is configured for this node"
+        )
+    keypair = nsec_to_keypair(nsec)
+    if not keypair:
+        raise ListingUnavailableError("The configured nsec is invalid")
+    private_key_hex, public_key_hex = keypair
+
+    endpoint_urls, enclava_origins = _resolve_announced_endpoints()
+    if not endpoint_urls:
+        raise ListingUnavailableError(
+            "No public endpoint to announce: set HTTP URL or Onion URL"
+        )
+
+    relay_urls = _resolve_relay_urls()
+    try:
+        provider_id = await resolve_provider_id_strict(public_key_hex, relay_urls)
+    except ValueError as e:
+        raise ListingUnavailableError(str(e)) from e
+    event = _build_listing_event(
+        private_key_hex,
+        provider_id,
+        endpoint_urls,
+        enclava_origins=enclava_origins,
+    )
+
+    results = await asyncio.gather(
+        *(
+            publish_to_relay(url, event, timeout=REBROADCAST_TIMEOUT_SECONDS)
+            for url in relay_urls
+        )
+    )
+    relays = [{"url": url, "ok": ok} for url, ok in zip(relay_urls, results)]
+    published = sum(1 for ok in results if ok)
+    logger.info(
+        f"Rebroadcast listing announcement {event['id']} to "
+        f"{published}/{len(relay_urls)} relays"
+    )
+    return {
+        "event_id": event["id"],
+        "pubkey": public_key_hex,
+        "provider_id": provider_id,
+        "published": published,
+        "total": len(relay_urls),
+        "relays": relays,
+    }
+
+
 async def _sleep_until_next_announcement(
     seconds: float,
     parsed_nsec: str | None,
@@ -624,17 +727,7 @@ async def announce_provider() -> None:
                 await asyncio.sleep(DISABLED_POLL_SECONDS)
                 continue
 
-            enclava_origins = _read_enclava_origins()
-            # Normalise the trailing slash before de-duplicating: HTTP_URL
-            # "https://x.com/" and the canonical attestation origin
-            # "https://x.com" are the same endpoint, and publishing both would
-            # leave one `u` tag without an attestation claim.
-            endpoint_urls = list(
-                dict.fromkeys(
-                    url.rstrip("/")
-                    for url in [*_resolve_endpoint_urls(), *enclava_origins]
-                )
-            )
+            endpoint_urls, enclava_origins = _resolve_announced_endpoints()
             if not endpoint_urls:
                 logger.warning(
                     "No valid endpoints configured (HTTP_URL/ONION_URL). "
@@ -649,19 +742,10 @@ async def announce_provider() -> None:
                 provider_id = await _determine_provider_id(public_key_hex, relay_urls)
                 logger.info(f"Using provider_id: {provider_id}")
 
-            metadata = {
-                "name": settings.name or "Routstr Proxy",
-                "about": settings.description
-                or "Privacy-preserving AI proxy via Nostr",
-            }
-
-            candidate_event = create_listing_event(
-                private_key_hex=private_key_hex,
-                provider_id=provider_id,
-                endpoint_urls=endpoint_urls,
-                mint_urls=_resolve_mint_urls(),
-                version=get_app_version(),
-                metadata=metadata,
+            candidate_event = _build_listing_event(
+                private_key_hex,
+                provider_id,
+                endpoint_urls,
                 enclava_origins=enclava_origins,
             )
 
