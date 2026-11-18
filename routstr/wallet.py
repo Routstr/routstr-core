@@ -932,8 +932,17 @@ async def _other_wallets_unreserved_msats(mint_url: str, unit: str) -> int:
     return total
 
 
+def _routstr_fee_owed_msats(fee: db.RoutstrFee) -> int:
+    """The platform fee the node still owes: accrued plus any payout in flight."""
+    return fee.accumulated_msats + fee.payout_in_progress_msats
+
+
 async def _owner_balance_for_mint_and_unit(
-    mint_url: str, unit: str, proofs_balance: int
+    mint_url: str,
+    unit: str,
+    proofs_balance: int,
+    *,
+    reserve_routstr_fee: bool = False,
 ) -> int:
     """Return owner funds in one wallet, in that wallet's unit.
 
@@ -941,6 +950,18 @@ async def _owner_balance_for_mint_and_unit(
     up from a second mint keeps its original refund mint. Hence two bounds —
     the per-mint one keeps refunds serviceable from the mint they name, the
     global one stops misattributed customer funds being paid out as profit.
+
+    With ``reserve_routstr_fee`` the platform fee still owed counts as a
+    liability as well, so the operator payout cannot spend the surplus the fee
+    payout is waiting for. The fee payout melts from the primary mint's sat
+    wallet, so the fee is a liability of that wallet's per-mint bound and of
+    the global bound. The fee payout itself leaves it off: it may spend its
+    own reservation.
+
+    The in-flight part is deliberately cautious: while a fee melt awaits
+    reconciliation its proofs may already be reserved or spent, so they are
+    missing from the assets and reserved again here. The operator payout is
+    then short by at most the in-flight amount until the quote reconciles.
     """
     others_msats = await _other_wallets_unreserved_msats(mint_url, unit)
     async with db.create_session() as session:
@@ -948,9 +969,20 @@ async def _owner_balance_for_mint_and_unit(
             session, mint_url, unit
         )
         total_liability = await db.total_user_liability(session)
+        fee_owed = (
+            _routstr_fee_owed_msats(await db.get_routstr_fee(session))
+            if reserve_routstr_fee
+            else 0
+        )
+    if mint_url == settings.primary_mint and unit == "sat":
+        mint_liability += fee_owed
     proofs_msats = _to_msats(proofs_balance, unit)
     return _owner_surplus(
-        unit, proofs_msats, proofs_msats + others_msats, mint_liability, total_liability
+        unit,
+        proofs_msats,
+        proofs_msats + others_msats,
+        mint_liability,
+        total_liability + fee_owed,
     )
 
 
@@ -2242,17 +2274,11 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> bool:
     # concurrent proof mutation and crediting.
     try:
         available_balance = await _owner_balance_for_mint_and_unit(
-            mint_url, unit, sum(proof.amount for proof in proofs)
+            mint_url,
+            unit,
+            sum(proof.amount for proof in proofs),
+            reserve_routstr_fee=True,
         )
-        if mint_url == settings.primary_mint and unit == "sat":
-            # The accrued platform fee is paid from this same surplus
-            # (periodic_routstr_fee_payout). Leave it in place, or this loop
-            # drains the surplus first and the fee payout starves.
-            async with db.create_session() as session:
-                fee = await db.get_routstr_fee(session)
-            available_balance = max(
-                0, available_balance - _msats_to_sats_ceil(fee.accumulated_msats)
-            )
     except Exception as e:
         logger.error(
             f"Error in periodic payout cycle: {type(e).__name__}",
@@ -2659,7 +2685,9 @@ async def periodic_routstr_fee_payout() -> None:
                 # path uses (_payout_mint_and_unit), so paying the dev cut can
                 # never melt proofs that back user balances and drive a mint's
                 # owner balance negative. Whatever is left stays accrued and is
-                # retried once the surplus covers it.
+                # retried once the surplus covers it. The operator payout
+                # reserves the fee owed out of that surplus; this run spends
+                # the reservation, so it does not subtract it.
                 owner_surplus_sats = await _owner_balance_for_mint_and_unit(
                     settings.primary_mint, "sat", proofs_balance
                 )

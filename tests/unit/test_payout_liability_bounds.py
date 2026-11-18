@@ -7,6 +7,7 @@ than the whole liability, so only the largest wallet could ever pay out.
 
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -59,6 +60,14 @@ def _env() -> Iterator[None]:
         patch("routstr.wallet.db.create_session", _session),
         patch.object(settings, "cashu_mints", [MINT_A, MINT_B]),
         patch.object(settings, "primary_mint", MINT_A),
+        patch(
+            "routstr.wallet.db.get_routstr_fee",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    accumulated_msats=0, payout_in_progress_msats=0
+                )
+            ),
+        ),
     ):
         yield
 
@@ -224,7 +233,11 @@ def _primary_payout(accrued_fee_msats: int, send: AsyncMock) -> Iterator[None]:
         ),
         patch(
             "routstr.wallet.db.get_routstr_fee",
-            AsyncMock(return_value=Mock(accumulated_msats=accrued_fee_msats)),
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    accumulated_msats=accrued_fee_msats, payout_in_progress_msats=0
+                )
+            ),
         ),
         patch("routstr.wallet.asyncio.sleep", AsyncMock()),
         patch("routstr.wallet.raw_send_to_lnurl", send),
@@ -239,7 +252,7 @@ async def test_primary_mint_payout_leaves_the_accrued_platform_fee() -> None:
     with _primary_payout(accrued_fee_msats=100_500, send=send):
         await _payout_mint_and_unit(MINT_A, "sat")
     assert send.await_args is not None
-    # 184 sats of surplus minus 101 sats of accrued fee (rounded up).
+    # 184 sats of surplus minus 100.5 sats of accrued fee, in whole sats.
     assert send.await_args.kwargs["amount"] == 83
 
 
