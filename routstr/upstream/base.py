@@ -5073,15 +5073,14 @@ class BaseUpstreamProvider:
         settlement_failed = False
         outcome_state = TerminalOutcomeState()
 
-        # Stats observe both SSE prefix forms; billing keeps its existing parse.
         observe_terminal_sse_bytes(
             outcome_state, bytearray(), content_str.encode(), final=True
         )
         lines = content_str.strip().split("\n")
         for line in lines:
-            if line.startswith("data: "):
+            if line.startswith("data:"):
                 try:
-                    data_json = json.loads(line[6:])
+                    data_json = json.loads(line[5:])
                     # OpenAI format: usage and model at top level
                     if "usage" in data_json:
                         usage_data = {
@@ -5241,9 +5240,9 @@ class BaseUpstreamProvider:
 
         provider_seen: str | None = None
         for i, line in enumerate(lines):
-            if line.startswith("data: "):
+            if line.startswith("data:"):
                 try:
-                    data_json = json.loads(line[6:])
+                    data_json = json.loads(line[5:])
                     if not isinstance(data_json, dict):
                         continue
                     provider_before = data_json.get("provider")
