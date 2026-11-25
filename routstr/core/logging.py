@@ -116,6 +116,7 @@ class DailyRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
 
         if not self.delay:
             self.stream = self._open()
+        self.rolloverAt = self.computeRollover(int(time.time()))
 
     def _cleanup_old_files(self) -> None:
         """Remove old log files beyond backupCount."""
