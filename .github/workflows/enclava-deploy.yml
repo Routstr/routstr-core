@@ -6,7 +6,7 @@ name: Build signed image for Enclava
 # `enclava create --signer-subject` pins this workflow's Fulcio identity, so
 # the identity below must stay stable.
 #
-# The build publishes the dedicated ghcr.io/routstr/core-enclava package with
+# The build publishes Enclava-specific tags in ghcr.io/routstr/core with
 # the repository's own GITHUB_TOKEN (packages: write), so the release image and
 # its signature live in the Routstr namespace rather than a personal one. Keep
 # this file's repository, path and ref stable: `enclava create
@@ -31,7 +31,7 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ghcr.io/routstr/core-enclava
+  IMAGE_NAME: ghcr.io/routstr/core
   DOCKERFILE: Dockerfile.enclava
 
 jobs:

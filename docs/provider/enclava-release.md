@@ -16,7 +16,7 @@ decoded object has these fields:
 {
   "schema": "routstr.enclava-image-release.v1",
   "scheme": "enclava-tee",
-  "image": "ghcr.io/routstr/core-enclava@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "image": "ghcr.io/routstr/core@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }
 ```
@@ -57,15 +57,21 @@ single-deployment policy used to test a node is not a portable release policy.
    npub:         npub15mcmx9h08mzk0mxz7ve9gcwuuwkyd5yxukejdsfgq2p5k8r8em6qye9xyz
    ```
 
-   The image package is `ghcr.io/routstr/core-enclava`, published with the
-   repository's own `GITHUB_TOKEN` (no personal PAT). A new package starts
-   private; GHCR visibility is UI-only, so make the package public before
-   deploying, or Enclava cannot pull it.
+   The image package is `ghcr.io/routstr/core`, published with the
+   repository's `GITHUB_TOKEN` (no personal PAT). Ensure the workflow can
+   write the package and Enclava can pull it. This workflow pushes only
+   `:enclava` and `:enclava-<git-sha>`; the ordinary build owns `:latest`.
+   Deploy by digest, not by any of these tags.
 2. Dispatch **Build signed image for Enclava** on `main` and enable
    `publish_release`. Keep the workflow at this repository, path and ref:
    `enclava create --signer-subject` and the trust policy pin its Fulcio
    identity (`certificate_identity`, `workflow_ref`, `source_repository`).
-   Moving or renaming the workflow invalidates both and needs a policy re-pin. Normal pushes and dispatches without opt-in still build
+   If migrating from the `Routstr/routstr-core-enclava` builder, the parent
+   repository is a different signer even when the GHCR package is the same.
+   Verify its cosign signature and provenance, then explicitly approve its
+   workflow identity in the deployment signer rule and client policy before
+   deploying. The Nostr release key does not replace either check.
+   Normal pushes and dispatches without opt-in still build
    without Nostr publication. The release job requires the build, cosign
    signature, provenance and SBOM steps to have succeeded.
 3. After relay acknowledgement, the job summary prints the exact event ID and

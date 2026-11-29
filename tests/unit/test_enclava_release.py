@@ -9,7 +9,7 @@ from nostr_sdk import Event, Keys, RelayUrl
 
 from scripts import enclava_release as release
 
-IMAGE = "ghcr.io/routstr/core-enclava"
+IMAGE = "ghcr.io/routstr/core"
 DIGEST = "sha256:" + "ab" * 32
 
 
