@@ -2,6 +2,7 @@ import asyncio
 import json
 import random
 import string
+from contextvars import Context
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -22,6 +23,7 @@ providers_router = APIRouter(prefix="/v1/providers")
 # In-memory providers cache and lock
 _PROVIDERS_CACHE: list[dict[str, Any]] = []
 _PROVIDERS_CACHE_LOCK = asyncio.Lock()
+_PROVIDERS_CACHE_REFRESH_TASK: asyncio.Task[None] | None = None
 
 
 def _is_signed(event: Any) -> bool:
@@ -40,7 +42,7 @@ async def query_nostr_relay_for_providers(
     relay_url: str,
     pubkey: str | None = None,
     limit: int = 1000,
-    timeout: int = 30,
+    timeout: float = 30,
 ) -> list[dict[str, Any]]:
     """
     Query a Nostr relay for provider announcements.
@@ -62,7 +64,10 @@ async def query_nostr_relay_for_providers(
     req_message = json.dumps(["REQ", sub_id, filter_obj])
 
     try:
-        async with websockets.connect(relay_url, open_timeout=timeout) as websocket:
+        async with (
+            asyncio.timeout(timeout),
+            websockets.connect(relay_url, open_timeout=timeout) as websocket,
+        ):
             logger.debug("Connected to relay, searching for NIP-91 events (kind 38421)")
             await websocket.send(req_message)
 
@@ -98,6 +103,8 @@ async def query_nostr_relay_for_providers(
 
             await websocket.send(json.dumps(["CLOSE", sub_id]))
 
+    except TimeoutError:
+        logger.debug("Provider relay query reached its time limit")
     except Exception as e:
         logger.debug(f"Query failed: {type(e).__name__}")
 
@@ -272,7 +279,39 @@ async def _discover_providers(pubkey: str | None = None) -> list[dict[str, Any]]
     return providers[:42]
 
 
+def _clear_providers_cache_refresh(task: asyncio.Task[None]) -> None:
+    global _PROVIDERS_CACHE_REFRESH_TASK
+    if _PROVIDERS_CACHE_REFRESH_TASK is task:
+        _PROVIDERS_CACHE_REFRESH_TASK = None
+
+
 async def refresh_providers_cache(pubkey: str | None = None) -> None:
+    """Share unfiltered directory refreshes between callers in this worker."""
+    global _PROVIDERS_CACHE_REFRESH_TASK
+    if pubkey:
+        await _refresh_providers_cache(pubkey)
+        return
+
+    task = _PROVIDERS_CACHE_REFRESH_TASK
+    if task is None or task.done():
+        task = asyncio.create_task(
+            _refresh_providers_cache(), name="provider-cache-refresh", context=Context()
+        )
+        _PROVIDERS_CACHE_REFRESH_TASK = task
+        task.add_done_callback(_clear_providers_cache_refresh, context=Context())
+    # A timed-out or disconnected request must not cancel other callers' refresh.
+    await asyncio.shield(task)
+
+
+async def stop_providers_cache_refresh() -> None:
+    """Cancel and wait for active discovery work during application shutdown."""
+    task = _PROVIDERS_CACHE_REFRESH_TASK
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _refresh_providers_cache(pubkey: str | None = None) -> None:
     try:
         providers = await _discover_providers(pubkey=pubkey)
 
@@ -322,6 +361,9 @@ async def providers_cache_refresher(
 
 
 PROVIDER_FETCH_MAX_REDIRECTS = 5
+_PROVIDER_HEALTH_HTTP_TIMEOUT_SECONDS = 30.0
+# Allow time for all three paths while bounding a probe even if data keeps arriving.
+_PROVIDER_HEALTH_TIMEOUT_SECONDS = 3 * _PROVIDER_HEALTH_HTTP_TIMEOUT_SECONDS
 
 
 async def _get_announced_url(
@@ -363,11 +405,14 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
                 tor_proxy = "socks5://127.0.0.1:9050"
             proxy = tor_proxy
 
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0),
-            follow_redirects=False,
-            proxy=proxy,
-        ) as client:
+        async with (
+            asyncio.timeout(_PROVIDER_HEALTH_TIMEOUT_SECONDS),
+            httpx.AsyncClient(
+                timeout=httpx.Timeout(_PROVIDER_HEALTH_HTTP_TIMEOUT_SECONDS),
+                follow_redirects=False,
+                proxy=proxy,
+            ) as client,
+        ):
             # Prefer provider's /v1/info for full details
             info_url = f"{endpoint_url.rstrip('/')}/v1/info"
             try:
@@ -410,7 +455,9 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
         return {
             "status_code": 500,
             "endpoint": "error",
-            "json": {"error": f"Failed to fetch provider: {str(e)}"},
+            "json": {
+                "error": f"Failed to fetch provider: {str(e) or type(e).__name__}"
+            },
         }
 
 

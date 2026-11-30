@@ -1,5 +1,6 @@
 """Destination checks on the URLs fetch_provider_health takes from announcements."""
 
+import asyncio
 import socket
 from typing import Any, Callable
 
@@ -67,6 +68,30 @@ def _json(payload: dict[str, Any]) -> Route:
 
 def _redirect(location: str) -> Route:
     return lambda request: httpx.Response(302, headers={"Location": location})
+
+
+@pytest.mark.asyncio
+async def test_health_probe_stops_at_its_wall_clock_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+
+    async def stalled_request(*args: object) -> None:
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(discovery, "_PROVIDER_HEALTH_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(discovery, "_get_announced_url", stalled_request)
+
+    async with asyncio.timeout(2):
+        health = await fetch_provider_health("https://provider.example")
+
+    assert entered.is_set()
+    assert health == {
+        "status_code": 500,
+        "endpoint": "error",
+        "json": {"error": "Failed to fetch provider: TimeoutError"},
+    }
 
 
 @pytest.mark.asyncio
