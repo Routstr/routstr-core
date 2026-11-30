@@ -9,6 +9,7 @@ import httpx
 
 from ..core.exceptions import UpstreamError
 from ..core.logging import get_logger
+from ..payment.helpers import tool_choice_disables_tools
 from ..payment.image_pricing import (
     ImagePriceTier,
     ImagePricing,
@@ -475,7 +476,8 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
             # tool_choice without tools is rejected by OpenAI-shaped upstreams.
             body.pop("tool_choice", None)
 
-        return _WEB_SEARCH_SUFFIX
+        # The model suffix enables search independently of tool_choice.
+        return "" if tool_choice_disables_tools(tool_choice) else _WEB_SEARCH_SUFFIX
 
     async def _fetch_provider_models(self) -> dict:
         url = f"{self.base_url.rstrip('/')}/models"

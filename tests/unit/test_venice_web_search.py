@@ -113,6 +113,20 @@ async def test_function_tools_survive_alongside_web_search() -> None:
 
 
 @pytest.mark.asyncio
+async def test_disabled_tools_do_not_enable_venice_search() -> None:
+    provider = VeniceUpstreamProvider(api_key="sk-test")
+    tool_choice = {"type": "none"}
+
+    kwargs = await _dispatch(
+        provider, _body(tools=[WEB_SEARCH_TOOL, FUNCTION_TOOL], tool_choice=tool_choice)
+    )
+
+    assert kwargs["model"] == "openai/deepseek-v4-flash-0731"
+    assert kwargs["tools"] == [FUNCTION_TOOL]
+    assert kwargs["tool_choice"] == tool_choice
+
+
+@pytest.mark.asyncio
 async def test_requests_without_web_search_are_untouched() -> None:
     provider = VeniceUpstreamProvider(api_key="sk-test")
 
