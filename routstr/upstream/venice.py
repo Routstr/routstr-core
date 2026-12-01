@@ -420,48 +420,50 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
         if not search_tools:
             return ""
 
-        # A key carrying null or an empty list states no constraint, so it is
-        # read as absent rather than refused. ``auto`` runs at most one search,
-        # so only an integer ``max_uses`` of one or more is known to be met.
-        unenforceable = sorted(
-            {
-                key
-                for tool in search_tools
-                for key, value in tool.items()
-                if (
-                    key in _UNENFORCEABLE_WEB_SEARCH_KEYS
-                    and value is not None
-                    and value != []
-                )
-                or (
-                    key == "max_uses"
-                    and value is not None
-                    and not (
-                        isinstance(value, int)
-                        and not isinstance(value, bool)
-                        and value >= 1
-                    )
-                )
-            }
-        )
-        if unenforceable:
-            raise UpstreamError(
-                "Venice web search cannot honour these Anthropic web_search "
-                f"options: {', '.join(unenforceable)}",
-                status_code=400,
-                code="UNSUPPORTED_WEB_SEARCH_OPTION",
-                details={"unsupported_options": unenforceable},
-            )
-
         tool_choice = body.get("tool_choice")
-        if isinstance(tool_choice, dict) and tool_choice.get("name") == "web_search":
-            raise UpstreamError(
-                "Venice web search cannot be forced through tool_choice; it is "
-                "decided by the model",
-                status_code=400,
-                code="UNSUPPORTED_WEB_SEARCH_OPTION",
-                details={"unsupported_options": ["tool_choice"]},
+        search_disabled = tool_choice_disables_tools(tool_choice)
+        if not search_disabled:
+            # Venice runs at most one search in auto mode.
+            unenforceable = sorted(
+                {
+                    key
+                    for tool in search_tools
+                    for key, value in tool.items()
+                    if (
+                        key in _UNENFORCEABLE_WEB_SEARCH_KEYS
+                        and value is not None
+                        and value != []
+                    )
+                    or (
+                        key == "max_uses"
+                        and value is not None
+                        and not (
+                            isinstance(value, int)
+                            and not isinstance(value, bool)
+                            and value >= 1
+                        )
+                    )
+                }
             )
+            if unenforceable:
+                raise UpstreamError(
+                    "Venice web search cannot honour these Anthropic web_search "
+                    f"options: {', '.join(unenforceable)}",
+                    status_code=400,
+                    code="UNSUPPORTED_WEB_SEARCH_OPTION",
+                    details={"unsupported_options": unenforceable},
+                )
+            if (
+                isinstance(tool_choice, dict)
+                and tool_choice.get("name") == "web_search"
+            ):
+                raise UpstreamError(
+                    "Venice web search cannot be forced through tool_choice; it is "
+                    "decided by the model",
+                    status_code=400,
+                    code="UNSUPPORTED_WEB_SEARCH_OPTION",
+                    details={"unsupported_options": ["tool_choice"]},
+                )
 
         remaining = [tool for tool in tools if not _is_web_search_tool(tool)]
         if remaining:
@@ -476,8 +478,7 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
             # tool_choice without tools is rejected by OpenAI-shaped upstreams.
             body.pop("tool_choice", None)
 
-        # The model suffix enables search independently of tool_choice.
-        return "" if tool_choice_disables_tools(tool_choice) else _WEB_SEARCH_SUFFIX
+        return "" if search_disabled else _WEB_SEARCH_SUFFIX
 
     async def _fetch_provider_models(self) -> dict:
         url = f"{self.base_url.rstrip('/')}/models"
