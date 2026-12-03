@@ -42,7 +42,7 @@ async def query_nostr_relay_for_providers(
     relay_url: str,
     pubkey: str | None = None,
     limit: int = 1000,
-    timeout: float = 30,
+    timeout: int = 30,
 ) -> list[dict[str, Any]]:
     """
     Query a Nostr relay for provider announcements.
@@ -64,10 +64,7 @@ async def query_nostr_relay_for_providers(
     req_message = json.dumps(["REQ", sub_id, filter_obj])
 
     try:
-        async with (
-            asyncio.timeout(timeout),
-            websockets.connect(relay_url, open_timeout=timeout) as websocket,
-        ):
+        async with websockets.connect(relay_url, open_timeout=timeout) as websocket:
             logger.debug("Connected to relay, searching for NIP-91 events (kind 38421)")
             await websocket.send(req_message)
 
@@ -103,8 +100,6 @@ async def query_nostr_relay_for_providers(
 
             await websocket.send(json.dumps(["CLOSE", sub_id]))
 
-    except TimeoutError:
-        logger.debug("Provider relay query reached its time limit")
     except Exception as e:
         logger.debug(f"Query failed: {type(e).__name__}")
 
@@ -361,9 +356,6 @@ async def providers_cache_refresher(
 
 
 PROVIDER_FETCH_MAX_REDIRECTS = 5
-_PROVIDER_HEALTH_HTTP_TIMEOUT_SECONDS = 30.0
-# Allow time for all three paths while bounding a probe even if data keeps arriving.
-_PROVIDER_HEALTH_TIMEOUT_SECONDS = 3 * _PROVIDER_HEALTH_HTTP_TIMEOUT_SECONDS
 
 
 async def _get_announced_url(
@@ -405,14 +397,11 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
                 tor_proxy = "socks5://127.0.0.1:9050"
             proxy = tor_proxy
 
-        async with (
-            asyncio.timeout(_PROVIDER_HEALTH_TIMEOUT_SECONDS),
-            httpx.AsyncClient(
-                timeout=httpx.Timeout(_PROVIDER_HEALTH_HTTP_TIMEOUT_SECONDS),
-                follow_redirects=False,
-                proxy=proxy,
-            ) as client,
-        ):
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0),
+            follow_redirects=False,
+            proxy=proxy,
+        ) as client:
             # Prefer provider's /v1/info for full details
             info_url = f"{endpoint_url.rstrip('/')}/v1/info"
             try:
@@ -455,9 +444,7 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
         return {
             "status_code": 500,
             "endpoint": "error",
-            "json": {
-                "error": f"Failed to fetch provider: {str(e) or type(e).__name__}"
-            },
+            "json": {"error": f"Failed to fetch provider: {str(e)}"},
         }
 
 

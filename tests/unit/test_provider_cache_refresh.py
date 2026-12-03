@@ -1,8 +1,4 @@
 import asyncio
-import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -106,40 +102,3 @@ async def test_explicit_filtered_refresh_still_uses_its_pubkey(
     await discovery.refresh_providers_cache(pubkey="provider-author")
 
     discover.assert_awaited_once_with(pubkey="provider-author")
-
-
-@pytest.mark.asyncio
-async def test_continuously_active_relay_returns_partial_results_at_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    event = {"id": "provider-event"}
-    subscription = ""
-    sent_event = False
-
-    async def send(message: str) -> None:
-        nonlocal subscription
-        _, subscription, *_ = json.loads(message)
-
-    async def receive() -> str:
-        nonlocal sent_event
-        if not sent_event:
-            sent_event = True
-            return json.dumps(["EVENT", subscription, event])
-        await asyncio.sleep(0.001)
-        return json.dumps(["NOTICE", "Still connected"])
-
-    @asynccontextmanager
-    async def connect(
-        *args: object, **kwargs: object
-    ) -> AsyncIterator[SimpleNamespace]:
-        yield SimpleNamespace(send=send, recv=receive)
-
-    monkeypatch.setattr(discovery.websockets, "connect", connect)
-    monkeypatch.setattr(discovery, "_is_signed", lambda event: True)
-
-    async with asyncio.timeout(2):
-        events = await discovery.query_nostr_relay_for_providers(
-            "wss://relay.example", timeout=0.05
-        )
-
-    assert events == [event]
