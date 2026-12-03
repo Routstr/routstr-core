@@ -9,6 +9,7 @@ import typing
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from dataclasses import replace
+from io import StringIO
 from typing import Any, Mapping, Self, cast
 
 import httpx
@@ -465,6 +466,18 @@ def _apply_estimated_usage(
     response_json["usage"] = estimated
 
 
+def _sse_event_lines(content: str) -> Iterator[list[str]]:
+    """Group physical SSE lines, retaining their original endings and separators."""
+    lines: list[str] = []
+    for line in StringIO(content, newline=""):
+        lines.append(line)
+        if line in ("\n", "\r", "\r\n"):
+            yield lines
+            lines = []
+    if lines:
+        yield lines
+
+
 def _parse_sse_events(content: str) -> list[tuple[list[str], str]]:
     """Split a buffered SSE body into ``(field_lines, data)`` pairs.
 
@@ -476,11 +489,11 @@ def _parse_sse_events(content: str) -> list[tuple[list[str], str]]:
     without its blank-line terminator is still returned.
     """
     events: list[tuple[list[str], str]] = []
-    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-    for raw_event in normalized.split("\n\n"):
+    for lines in _sse_event_lines(content):
         field_lines: list[str] = []
         data_lines: list[str] = []
-        for line in raw_event.split("\n"):
+        for raw_line in lines:
+            line = raw_line.rstrip("\r\n")
             if line.startswith("data:"):
                 data_lines.append(line[len("data:") :].lstrip(" "))
             elif line and not line.startswith(":"):
@@ -5090,39 +5103,54 @@ class BaseUpstreamProvider:
         settlement_failed = False
         outcome_state = TerminalOutcomeState()
 
-        observe_terminal_sse_bytes(
-            outcome_state, bytearray(), content_str.encode(), final=True
-        )
-        lines = content_str.strip().split("\n")
-        for line in lines:
-            if line.startswith("data:"):
+        events: list[tuple[list[str], dict | None]] = []
+        for lines in _sse_event_lines(content_str):
+            data_lines = [
+                line[5:].removeprefix(" ").rstrip("\r\n")
+                for line in lines
+                if line.startswith("data:")
+            ]
+            data_json = None
+            if data_lines:
                 try:
-                    data_json = json.loads(line[5:])
-                    # OpenAI format: usage and model at top level
-                    if "usage" in data_json:
-                        usage_data = {
-                            **(usage_data or {}),
-                            **(data_json["usage"] or {}),
-                        }
-                        model = data_json.get("model") or model
-                    elif "model" in data_json and not model:
-                        model = data_json["model"]
-                    # Anthropic format: model and input usage inside "message" key
-                    if "message" in data_json:
-                        msg = data_json["message"]
-                        if not model and msg.get("model"):
-                            model = msg["model"]
-                        if msg.get("usage") and not usage_data:
-                            usage_data = msg["usage"]
-                        elif msg.get("usage") and usage_data:
-                            # Merge: message_start has input_tokens, message_delta has output_tokens
-                            merged = dict(usage_data)
-                            for k, v in msg["usage"].items():
-                                merged[k] = merged.get(k, 0) + v
-                            usage_data = merged
+                    payload = json.loads("\n".join(data_lines))
                 except json.JSONDecodeError:
-                    continue
-                usage_estimator.observe(data_json)
+                    pass
+                else:
+                    if isinstance(payload, dict):
+                        data_json = payload
+            events.append((lines, data_json))
+            if data_json is None:
+                continue
+            # Terminal tracking excludes upstream Routstr cost summaries.
+            if not any(
+                line.startswith("event:") and line[6:].strip() == "cost"
+                for line in lines
+            ):
+                outcome_state.observe(data_json)
+            # OpenAI format: usage and model at top level
+            if "usage" in data_json:
+                usage_data = {
+                    **(usage_data or {}),
+                    **(data_json["usage"] or {}),
+                }
+                model = data_json.get("model") or model
+            elif "model" in data_json and not model:
+                model = data_json["model"]
+            # Anthropic format: model and input usage inside "message" key
+            msg = data_json.get("message")
+            if isinstance(msg, dict):
+                if not model and msg.get("model"):
+                    model = msg["model"]
+                if msg.get("usage") and not usage_data:
+                    usage_data = msg["usage"]
+                elif msg.get("usage") and usage_data:
+                    # Merge: message_start has input_tokens, message_delta has output_tokens
+                    merged = dict(usage_data)
+                    for k, v in msg["usage"].items():
+                        merged[k] = merged.get(k, 0) + v
+                    usage_data = merged
+            usage_estimator.observe(data_json)
 
         if not usage_data:
             usage_data = usage_estimator.estimated_usage(model)
@@ -5256,28 +5284,29 @@ class BaseUpstreamProvider:
                 )
 
         provider_seen: str | None = None
-        for i, line in enumerate(lines):
-            if line.startswith("data:"):
-                try:
-                    data_json = json.loads(line[5:])
-                    if not isinstance(data_json, dict):
-                        continue
-                    provider_before = data_json.get("provider")
-                    provider_seen = self._stamp_streamed_provider(
-                        data_json, provider_seen
-                    )
-                    changed = data_json.get("provider") != provider_before
-                    if cost_data and "usage" in data_json and data_json["usage"]:
-                        _inject_cost_into_usage(data_json, cost_data)
-                        changed = True
-                    if changed:
-                        lines[i] = "data: " + json.dumps(data_json)
-                except json.JSONDecodeError:
-                    pass
+        for lines, data_json in events:
+            if data_json is None:
+                continue
+            provider_before = data_json.get("provider")
+            provider_seen = self._stamp_streamed_provider(
+                data_json, provider_seen
+            )
+            changed = data_json.get("provider") != provider_before
+            if cost_data and "usage" in data_json and data_json["usage"]:
+                _inject_cost_into_usage(data_json, cost_data)
+                changed = True
+            if changed:
+                replacement = "data: " + json.dumps(data_json)
+                for i, line in enumerate(lines):
+                    if line.startswith("data:"):
+                        ending = line[len(line.rstrip("\r\n")) :]
+                        lines[i] = replacement + ending
+                        # Keep subsequent fields so adjacent CR and LF cannot fuse.
+                        replacement = "data:"
 
         async def generate() -> AsyncGenerator[bytes, None]:
-            for line in lines:
-                yield (line + "\n").encode("utf-8")
+            for lines, _ in events:
+                yield "".join(lines).encode("utf-8")
 
         return ClosingStreamingResponse(
             generate(),
