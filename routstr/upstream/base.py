@@ -1094,6 +1094,10 @@ class BaseUpstreamProvider:
             return True
         return "openrouter.ai" in (self.base_url or "")
 
+    def normalize_image_request_body(self, path: str, body: dict) -> dict:
+        """Return the original image request body or a normalized copy."""
+        return body
+
     def check_image_request(self, body: dict, model: Model) -> None:
         """Raise ``ImageRequestRefused`` for options the image quote does not cover."""
 
