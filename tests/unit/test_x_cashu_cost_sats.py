@@ -328,7 +328,9 @@ async def test_streaming_mixed_endings_keep_done_event_separate() -> None:
 @pytest.mark.parametrize("first_event", [
     'data: {"id":"c","model":"gpt-4o","choices":[{"delta":{"content":"hi"}}],"usage":null}',
     'data:{"message":\ndata:"warming up"}',
-], ids=["null-usage", "multiline-notice"])
+    'data:{"usage":"pending"}',
+    'data:{"message":{"usage":42}}',
+], ids=["null-usage", "multiline-notice", "scalar-usage", "scalar-message-usage"])
 async def test_streaming_ignores_non_usage_event_before_actual_usage(first_event: str) -> None:
     provider = _make_provider()
     get_cost = AsyncMock(return_value=_make_cost_data(total_msats=200))
@@ -351,12 +353,47 @@ async def test_streaming_ignores_non_usage_event_before_actual_usage(first_event
             max_cost_for_model=10000,
             mint=None,
         )
-        await _collect_streaming(response)
+        streamed = "".join(await _collect_streaming(response))
 
     assert get_cost.await_args is not None
-    assert get_cost.await_args.args[0]["usage"]["prompt_tokens"] == 10
-    assert send_refund.await_args is not None
-    assert send_refund.await_args.args[0] == 9800
+    assert get_cost.await_args.args[0] == {
+        "model": "gpt-4o", "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+    }
+    send_refund.assert_awaited_once_with(9800, "msat", None, request_id=None)
+    assert response.headers["x-cashu"] == "cashuA_refund_token"
+    (_, first), (_, billed), (_, done) = _parse_sse_events(streamed)
+    original = json.loads(_parse_sse_events(first_event)[0][1])
+    first_payload = json.loads(first)
+    assert first_payload.get("usage") == original.get("usage")
+    assert first_payload.get("message") == original.get("message")
+    assert json.loads(billed)["usage"]["cost"]["total_msats"] == 200
+    assert done == "[DONE]"
+
+
+@pytest.mark.asyncio
+async def test_streaming_null_usage_updates_model_for_later_measured_usage() -> None:
+    provider = _make_provider()
+    get_cost = AsyncMock(return_value=None)
+    body = '\n\n'.join([
+        'data:{"model":"model-a"}',
+        'data:{"model":"model-b","usage":null}',
+        'data:{"usage":{"prompt_tokens":10,"completion_tokens":2}}',
+        'data:[DONE]',
+    ])
+
+    with patch.object(provider, "get_x_cashu_cost", new=get_cost):
+        await provider.handle_x_cashu_streaming_response(
+            content_str=body,
+            response=_make_httpx_response(),
+            amount=10000,
+            unit="msat",
+            max_cost_for_model=10000,
+        )
+
+    assert get_cost.await_args is not None
+    assert get_cost.await_args.args[0] == {
+        "model": "model-b", "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+    }
 
 
 @pytest.mark.asyncio

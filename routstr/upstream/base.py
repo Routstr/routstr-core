@@ -5130,10 +5130,8 @@ class BaseUpstreamProvider:
                 outcome_state.observe(data_json)
             # OpenAI format: usage and model at top level
             if "usage" in data_json:
-                usage_data = {
-                    **(usage_data or {}),
-                    **(data_json["usage"] or {}),
-                }
+                if isinstance(usage := data_json["usage"], dict):
+                    usage_data = {**(usage_data or {}), **usage}
                 model = data_json.get("model") or model
             elif "model" in data_json and not model:
                 model = data_json["model"]
@@ -5142,14 +5140,15 @@ class BaseUpstreamProvider:
             if isinstance(msg, dict):
                 if not model and msg.get("model"):
                     model = msg["model"]
-                if msg.get("usage") and not usage_data:
-                    usage_data = msg["usage"]
-                elif msg.get("usage") and usage_data:
-                    # Merge: message_start has input_tokens, message_delta has output_tokens
-                    merged = dict(usage_data)
-                    for k, v in msg["usage"].items():
-                        merged[k] = merged.get(k, 0) + v
-                    usage_data = merged
+                if isinstance(message_usage := msg.get("usage"), dict) and message_usage:
+                    if not usage_data:
+                        usage_data = message_usage
+                    else:
+                        # Merge: message_start has input_tokens, message_delta has output_tokens
+                        merged = dict(usage_data)
+                        for k, v in message_usage.items():
+                            merged[k] = merged.get(k, 0) + v
+                        usage_data = merged
             usage_estimator.observe(data_json)
 
         if not usage_data:
@@ -5292,7 +5291,7 @@ class BaseUpstreamProvider:
                 data_json, provider_seen
             )
             changed = data_json.get("provider") != provider_before
-            if cost_data and "usage" in data_json and data_json["usage"]:
+            if cost_data and isinstance(usage := data_json.get("usage"), dict) and usage:
                 _inject_cost_into_usage(data_json, cost_data)
                 changed = True
             if changed:
