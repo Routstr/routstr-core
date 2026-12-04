@@ -62,7 +62,7 @@ async def test_x_cashu_messages_stream_carries_provider_to_later_events() -> Non
         {"type": "message_start", "message": {"provider": "Anthropic"}},
         {"type": "content_block_delta", "delta": {"text": "hi"}},
     ]
-    content = "".join(f"data: {json.dumps(e)}\n" for e in events)
+    content = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
 
     with patch.object(provider, "send_refund", new=AsyncMock(return_value="cashuArefund")):
         response = await provider.handle_x_cashu_streaming_response(
