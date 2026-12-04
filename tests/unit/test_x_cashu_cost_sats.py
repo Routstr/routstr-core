@@ -397,6 +397,31 @@ async def test_streaming_null_usage_updates_model_for_later_measured_usage() -> 
 
 
 @pytest.mark.asyncio
+async def test_streaming_scalar_usage_does_not_reprice_measured_usage() -> None:
+    provider = _make_provider()
+    get_cost = AsyncMock(return_value=None)
+    body = '\n\n'.join([
+        'data:{"model":"model-a","usage":{"prompt_tokens":10,"completion_tokens":2}}',
+        'data:{"model":"model-b","usage":"pending"}',
+        'data:[DONE]',
+    ])
+
+    with patch.object(provider, "get_x_cashu_cost", new=get_cost):
+        await provider.handle_x_cashu_streaming_response(
+            content_str=body,
+            response=_make_httpx_response(),
+            amount=10000,
+            unit="msat",
+            max_cost_for_model=10000,
+        )
+
+    assert get_cost.await_args is not None
+    assert get_cost.await_args.args[0] == {
+        "model": "model-a", "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+    }
+
+
+@pytest.mark.asyncio
 async def test_streaming_non_usage_chunks_unmodified() -> None:
     provider = _make_provider()
     cost_data = _make_cost_data(total_msats=2000)

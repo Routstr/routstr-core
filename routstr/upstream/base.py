@@ -5129,8 +5129,9 @@ class BaseUpstreamProvider:
             ):
                 outcome_state.observe(data_json)
             # OpenAI format: usage and model at top level
-            if "usage" in data_json:
-                if isinstance(usage := data_json["usage"], dict):
+            usage = data_json.get("usage")
+            if "usage" in data_json and (usage is None or isinstance(usage, dict)):
+                if isinstance(usage, dict):
                     usage_data = {**(usage_data or {}), **usage}
                 model = data_json.get("model") or model
             elif "model" in data_json and not model:
