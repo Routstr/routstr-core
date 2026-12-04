@@ -358,7 +358,7 @@ async def test_streaming_no_space_error_event_is_not_recorded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_streaming_no_space_lines_keep_existing_billing_parse() -> None:
+async def test_streaming_no_space_lines_are_billed() -> None:
     provider = _make_provider()
     cost = AsyncMock(return_value=None)
     body = 'data:{"usage":{"prompt_tokens":100,"completion_tokens":50}}\n\n'
@@ -374,8 +374,12 @@ async def test_streaming_no_space_lines_keep_existing_billing_parse() -> None:
         )
 
     assert cost.await_args is not None
-    assert cost.await_args.args[0]["usage"] is None
-    assert "".join(await _collect_streaming(response)).strip() == body.strip()
+    assert cost.await_args.args[0]["usage"] == {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+    }
+    streamed = "".join(await _collect_streaming(response)).strip()
+    assert json.loads(streamed[len("data:") :])["provider"] == "base"
 
 
 @pytest.mark.asyncio
