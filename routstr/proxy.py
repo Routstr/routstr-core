@@ -252,6 +252,7 @@ def _price_image_candidate(
     node's per-request budget is refused like one that cannot be bounded.
     """
     try:
+        body = upstream.normalize_image_request_body(path, body)
         requested_image_count(body)
         upstream.check_image_request(body, model)
         if is_openrouter_base_url(upstream.base_url):
@@ -1078,6 +1079,12 @@ async def _proxy(
         # not charge for it, so no second provider is tried and no 5xx is
         # re-sent: one candidate, one POST, settle or refund.
         candidates = candidates[:1]
+        normalized_body = candidates[0][1].normalize_image_request_body(
+            path, request_body_dict
+        )
+        if normalized_body is not request_body_dict:
+            request_body_dict = normalized_body
+            request_body = json.dumps(normalized_body).encode()
 
     # Reserve/max-cost checks use the best-ranked candidate; the failover loop
     # below rebinds (model_obj, upstream) per candidate so forwarding and

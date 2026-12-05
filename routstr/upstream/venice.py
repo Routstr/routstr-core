@@ -332,6 +332,18 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
     def transform_model_name(self, model_id: str) -> str:
         return model_id.removeprefix("venice/")
 
+    def normalize_image_request_body(self, path: str, body: dict) -> dict:
+        quality = body.get("quality")
+        if (
+            _is_openai_images(path)
+            and isinstance(quality, str)
+            and quality.lower() == "auto"
+        ):
+            normalized = body.copy()
+            del normalized["quality"]
+            return normalized
+        return body
+
     def check_image_request(self, body: dict, model: Model) -> None:
         enabled = sorted(
             field

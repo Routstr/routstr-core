@@ -400,6 +400,7 @@ async def _run_proxy(path: str, body: dict, model: Model) -> tuple[Any, AsyncMoc
     upstream.provider_type = "openrouter"
     upstream.base_url = "https://openrouter.ai/api/v1"
     upstream.db_id = None
+    upstream.normalize_image_request_body.side_effect = lambda path, body: body
     upstream.prepare_headers = MagicMock(side_effect=lambda h: h)
     upstream.forward_request = AsyncMock(return_value=MagicMock(status_code=200))
     key = ApiKey(hashed_key="imagekey", balance=10_000_000)

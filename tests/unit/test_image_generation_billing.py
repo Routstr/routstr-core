@@ -622,11 +622,89 @@ async def test_venice_refuses_options_it_charges_extra_credits_for(
 
 
 @pytest.mark.asyncio
-async def test_venice_refuses_a_quality_the_model_does_not_price() -> None:
+@pytest.mark.parametrize("image_count", [1, 2])
+async def test_venice_auto_quality_matches_omission(image_count: int) -> None:
+    engine = await _engine()
+    upstream = VeniceUpstreamProvider(api_key="k", provider_fee=1.0)
+    body = {**BODY, "n": image_count}
+    payload: dict[str, object]
+    if image_count == 1:
+        expected_path = "/api/v1/images/generations"
+        expected_body = body
+        payload = {"data": [{"b64_json": "a"}]}
+    else:
+        expected_path = "/api/v1/image/generate"
+        expected_body = {**BODY, "variants": image_count, "format": "png"}
+        payload = {"images": ["a", "b"]}
+
+    send = AsyncMock(
+        side_effect=lambda *args, **kwargs: _upstream(
+            json.dumps(payload).encode(), "application/json"
+        )
+    )
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add(ApiKey(hashed_key="key", balance=BALANCE))
+            await session.commit()
+
+        with (
+            patch.object(
+                proxy_module, "get_candidates", return_value=[(TIERED_MODEL, upstream)]
+            ),
+            patch.object(proxy_module.settings, "fixed_pricing", False),
+            patch.object(proxy_module.settings, "image_max_request_usd", 0.0003),
+            patch.object(proxy_module, "sats_usd_price", return_value=0.0005),
+            patch.object(
+                proxy_module, "pay_for_request", wraps=pay_for_request
+            ) as hold,
+            patch.object(
+                proxy_module,
+                "create_session",
+                side_effect=lambda: AsyncSession(engine, expire_on_commit=False),
+            ),
+            patch("httpx.AsyncClient.send", send),
+        ):
+            for request_body in (body, {**body, "quality": "auto"}):
+                request = MagicMock(
+                    method="POST",
+                    headers={"authorization": "Bearer sk-key"},
+                    query_params={},
+                )
+                request.state.request_id = None
+                mock_request_stream(request, json.dumps(request_body).encode())
+                response = await proxy_module.proxy(request, "v1/images/generations")
+
+                assert response.status_code == 200, await _drain(response)
+                assert len(json.loads(await _drain(response))["data"]) == image_count
+
+        expected_charge = 250 * image_count
+        assert [call.args[1] for call in hold.await_args_list] == [expected_charge] * 2
+        assert [
+            (call.args[0].url.path, json.loads(call.args[0].content))
+            for call in send.await_args_list
+        ] == [(expected_path, expected_body)] * 2
+
+        async with AsyncSession(engine) as session:
+            key = await session.get(ApiKey, "key")
+            assert key is not None
+            assert key.total_spent == 2 * expected_charge
+            assert key.reserved_balance == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "quality"),
+    [("v1/images/generations", "hd"), ("v1/image/generate", "auto")],
+)
+async def test_venice_refuses_a_quality_the_model_does_not_price(
+    path: str, quality: str
+) -> None:
     upstream = VeniceUpstreamProvider(api_key="k")
     request = MagicMock(method="POST", headers={"authorization": "Bearer sk-x"})
     request.state.request_id = "req-image"
-    body = {"model": TIERED_MODEL.id, "prompt": "a cat", "n": 2, "quality": "hd"}
+    body = {"model": TIERED_MODEL.id, "prompt": "a cat", "quality": quality}
     mock_request_stream(request, json.dumps(body).encode())
 
     with (
@@ -637,7 +715,7 @@ async def test_venice_refuses_a_quality_the_model_does_not_price() -> None:
         patch.object(upstream, "forward_request", AsyncMock()) as forward,
         patch_proxy_session(MagicMock()),
     ):
-        response = await proxy_module.proxy(request, "v1/images/generations")
+        response = await proxy_module.proxy(request, path)
 
     assert response.status_code == 400
     assert "quality must be one of" in bytes(response.body).decode()
