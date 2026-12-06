@@ -9,8 +9,8 @@ the node's live evidence. A 38425 review need not change on upgrades.
 
 ## Wire format
 
-There are two formats. `v1` is what the publishing path described below still
-emits today:
+`v2` is what the publishing path below emits; `v1` is retired and only
+reachable with an explicit `--legacy-v1` for reproducing an old record.
 
 The artifact `enclava-release-event.json` contains one standard signed Nostr
 event (`kind: 8428`, `tags: []`). Its `content` is a JSON **string** whose
@@ -18,21 +18,29 @@ decoded object has these fields:
 
 ```json
 {
-  "schema": "routstr.enclava-image-release.v1",
+  "schema": "routstr.enclava-image-release.v2",
   "scheme": "enclava-tee",
   "image": "ghcr.io/routstr/core@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "platform": {
+    "measurement": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "runtime_class": "enclava.genoa",
+    "platform_release_version": "0.1.22",
+    "attestation_proxy_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "caddy_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "policy_signing_pubkey": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "provenance_builder_id": "https://github.com/Routstr/routstr-core/actions/runs/123456789/attempts/2"
+  },
+  "not_after": 1790000000
 }
 ```
 
-`v2` (`routstr.enclava-image-release.v2`) is required by clients that verify a
-node's `enclava-node-v1` claim. It keeps `schema`, `scheme`, `image` and
-`image_digest`, adds an optional `not_after` (integer Unix seconds), and makes a
-`platform` object mandatory: `measurement`, `runtime_class`,
-`platform_release_version`, `attestation_proxy_digest`, `caddy_digest`,
-`policy_signing_pubkey` and `provenance_builder_id`. Unknown release fields are
-refused; a verifier policy or deployment pin does not belong in this record.
-Until the v2 publisher lands, the workflow emits v1 and those clients will reject it.
+`platform` is mandatory and `not_after` is optional (integer Unix seconds).
+Unknown release fields are refused; a verifier policy or deployment pin does
+not belong in this record. The release job builds `platform` from the
+deployment's own observation; a record that omits a field, adds an unknown one,
+or carries a malformed value is refused before signing. The retired `v1` record
+is the same object without `platform` or `not_after`.
 
 `image` is the exact qualified OCI reference, not a mutable tag or Git SHA.
 `image_digest` is the same build output digest (lowercase hex). Consumers must
@@ -70,6 +78,20 @@ needs live evidence bound to the connection that will carry the request.
    write the package and Enclava can pull it. This workflow pushes only
    `:enclava` and `:enclava-<git-sha>`; the ordinary build owns `:latest`.
    Deploy by digest, not by any of these tags.
+   For the v2 profile the release job needs one of:
+
+   - `ENCLAVA_PLATFORM_JSON` — the seven reviewed fields as a JSON object
+     (escape hatch; set it when the origin cannot be observed from a runner), or
+   - `ENCLAVA_ORIGIN` plus `ENCLAVA_CLI_VERSION` and `ENCLAVA_CLI_SHA256` — the
+     job downloads that pinned `enclava-linux-x86_64.tar.gz` release asset,
+     checks its SHA-256, runs `enclava describe <origin> --json`, refuses the
+     run unless the observed `workload.image_digest` equals the built digest,
+     and composes the profile from
+     `.amd.measurement`, `.platform.{runtime_class,platform_release_version,attestation_proxy_digest,caddy_digest}`
+     and `.observed_anchors.policy_signing_pubkey`. The
+     `provenance_builder_id` is this workflow run.
+
+   `ENCLAVA_RELEASE_NOT_AFTER` optionally sets the v2 expiry in Unix seconds.
 2. Dispatch **Build signed image for Enclava** on `main` and enable
    `publish_release`. Keep the workflow at this repository, path and ref:
    `enclava create --signer-subject` and the trust policy pin its Fulcio

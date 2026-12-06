@@ -129,10 +129,61 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/release-venv"
           echo 'nostr-sdk==0.45.1 --hash=sha256:5e051a662fac81aa2e15e8221915a0ee4c38791fe6284bc286c5f4cc769cc22e' | \
             "$RUNNER_TEMP/release-venv/bin/pip" install --require-hashes --only-binary=:all: --no-deps -r /dev/stdin
+      # The v2 record carries node-independent facts of the deployed image. They
+      # come from the deployment itself, not from this runner's assumptions.
+      # Either supply the reviewed profile in ENCLAVA_PLATFORM_JSON, or let this
+      # job observe the live origin with a pinned enclava CLI.
+      - name: Observe the deployed platform profile
+        env:
+          ENCLAVA_ORIGIN: ${{ vars.ENCLAVA_ORIGIN }}
+          ENCLAVA_PLATFORM_JSON: ${{ vars.ENCLAVA_PLATFORM_JSON }}
+          ENCLAVA_CLI_VERSION: ${{ vars.ENCLAVA_CLI_VERSION }}
+          ENCLAVA_CLI_SHA256: ${{ vars.ENCLAVA_CLI_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ENCLAVA_PLATFORM_JSON:-}" ]; then
+            printf '%s' "$ENCLAVA_PLATFORM_JSON" > "$RUNNER_TEMP/platform.json"
+          else
+            : "${ENCLAVA_ORIGIN:?set vars.ENCLAVA_ORIGIN or vars.ENCLAVA_PLATFORM_JSON}"
+            : "${ENCLAVA_CLI_VERSION:?set vars.ENCLAVA_CLI_VERSION}"
+            : "${ENCLAVA_CLI_SHA256:?set vars.ENCLAVA_CLI_SHA256}"
+            url="https://github.com/enclava-labs/cap/releases/download/${ENCLAVA_CLI_VERSION}/enclava-linux-x86_64.tar.gz"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/enclava.tgz" "$url"
+            echo "${ENCLAVA_CLI_SHA256}  $RUNNER_TEMP/enclava.tgz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/enclava.tgz" -C "$RUNNER_TEMP"
+            "$RUNNER_TEMP/enclava" describe "$ENCLAVA_ORIGIN" --json > "$RUNNER_TEMP/observe.json"
+            observed_digest="$(jq -r '.workload.image_digest // empty' "$RUNNER_TEMP/observe.json")"
+            if [ "$observed_digest" != "$IMAGE_DIGEST" ]; then
+              echo "::error::deployed origin reports ${observed_digest:-nothing}, expected $IMAGE_DIGEST"
+              exit 1
+            fi
+            # The platform profile is a property of the built image and the
+            # platform it runs on, shared by every node on that image. The
+            # builder id names this exact CI run; the SDK pins its shape.
+            jq --arg builder "https://github.com/Routstr/routstr-core/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" \
+              '{measurement: .amd.measurement,
+                runtime_class: .platform.runtime_class,
+                platform_release_version: .platform.platform_release_version,
+                attestation_proxy_digest: .platform.attestation_proxy_digest,
+                caddy_digest: .platform.caddy_digest,
+                policy_signing_pubkey: .observed_anchors.policy_signing_pubkey,
+                provenance_builder_id: $builder}' \
+              "$RUNNER_TEMP/observe.json" > "$RUNNER_TEMP/platform.json"
+          fi
+          jq -e 'type == "object" and length == 7 and all(.[]; type == "string" and length > 0)' \
+            "$RUNNER_TEMP/platform.json" >/dev/null
       - name: Sign public release record
         env:
           ENCLAVA_RELEASE_NSEC: ${{ secrets.ENCLAVA_RELEASE_NSEC }}
-        run: '"$RUNNER_TEMP/release-venv/bin/python" scripts/enclava_release.py sign'
+          ENCLAVA_RELEASE_NOT_AFTER: ${{ vars.ENCLAVA_RELEASE_NOT_AFTER }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ -n "${ENCLAVA_RELEASE_NOT_AFTER:-}" ]; then
+            extra+=(--not-after "$ENCLAVA_RELEASE_NOT_AFTER")
+          fi
+          "$RUNNER_TEMP/release-venv/bin/python" scripts/enclava_release.py sign \
+            --platform-json "$RUNNER_TEMP/platform.json" "${extra[@]}"
       - name: Preserve exact signed record for audit and relay retries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
