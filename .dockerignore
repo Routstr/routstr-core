@@ -51,3 +51,7 @@ compose.testing.yml
 compose.override.yml
 plans
 .worktrees
+
+# Team release publisher and relay artifacts are not part of the node runtime.
+scripts/enclava_release.py
+**/enclava-release-event.json

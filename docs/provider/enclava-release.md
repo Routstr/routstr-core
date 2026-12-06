@@ -2,9 +2,10 @@
 
 An **8428** is the release team's signed statement that it released a specific
 OCI image for Enclava. It is a regular (non-replaceable) Nostr event, with no
-`d` tag. Retain its exact event ID; do not pick an arbitrary latest event. A
-node references the ID in its own signed 38421 listing. The node does not
-issue the release record, and a 38425 review need not change on upgrades.
+`d` tag. It is published independently of each node's signed 38421 listing.
+Nodes do not configure, advertise or choose release IDs or release signers.
+Clients verify the team signature independently and match the approved image to
+the node's live evidence. A 38425 review need not change on upgrades.
 
 ## Wire format
 
@@ -31,8 +32,7 @@ node's `enclava-node-v1` claim. It keeps `schema`, `scheme`, `image` and
 `platform_release_version`, `attestation_proxy_digest`, `caddy_digest`,
 `policy_signing_pubkey` and `provenance_builder_id`. Unknown release fields are
 refused; a verifier policy or deployment pin does not belong in this record.
-Until the v2 publisher lands, the workflow's `EVENT_ID` is a v1 event and those
-clients will reject it.
+Until the v2 publisher lands, the workflow emits v1 and those clients will reject it.
 
 `image` is the exact qualified OCI reference, not a mutable tag or Git SHA.
 `image_digest` is the same build output digest (lowercase hex). Consumers must
@@ -50,7 +50,7 @@ specific node. Node org/app identity is signed separately by the operator in its
 own listing and is attribution, not an endorsement. A TEE-required client still
 needs live evidence bound to the connection that will carry the request.
 
-## Publish and hand off to deployment
+## Team release publication
 
 1. Configure the GitHub Actions **`enclava-release` environment** with a rule
    limiting deployments to `main` and required reviewer(s). Set its secret
@@ -64,13 +64,6 @@ needs live evidence bound to the connection that will carry the request.
    release record for any digest. Hold it in the Routstr org (shared secret
    store), rotate it deliberately, and pin the new pubkey in client releases
    before the first record signed by the new key is published.
-
-   Current Routstr release identity:
-
-   ```
-   pubkey (hex): a6f1b316ef3ec567ecc2f3325461dce3ac46d086e5b326c12802834b1c67cef4
-   npub:         npub15mcmx9h08mzk0mxz7ve9gcwuuwkyd5yxukejdsfgq2p5k8r8em6qye9xyz
-   ```
 
    The image package is `ghcr.io/routstr/core`, published with the
    repository's `GITHUB_TOKEN` (no personal PAT). Ensure the workflow can
@@ -89,14 +82,11 @@ needs live evidence bound to the connection that will carry the request.
    Normal pushes and dispatches without opt-in still build
    without Nostr publication. The release job requires the build, cosign
    signature, provenance and SBOM steps to have succeeded.
-3. After relay acknowledgement, the job summary prints the exact event ID and
-   deploy image, alongside the listing build ID baked into that image. Use the
-   build ID from the **build** job (not a subsequent retry’s attempt number).
-   See [provider discovery](discovery.md) for the deployment config. Download Actions artifact `enclava-release-event` to obtain
-   `enclava-release-event.json`. Hand that public file to deployment tooling:
-   deploy **that digest** and reference **that event ID** in the node listing.
-   No release secret goes to the node. Retain the file beyond Actions artifact
-   retention if you need a durable copy.
+3. After relay acknowledgement the job reports the signed record's ID for the
+   release team's audit. Download Actions artifact `enclava-release-event` to
+   retain `enclava-release-event.json`. Neither this artifact, its event ID,
+   nor the team's key belongs in node configuration. Operators deploy the
+   signed image by digest and configure only their own [node listing](discovery.md).
 
 A failed or missing relay acknowledgement fails the publish job (it does not
 roll back the GHCR image). The artifact is saved **before** the relay write:

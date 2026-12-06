@@ -104,7 +104,6 @@ def main() -> None:
         event = Event.from_json(ARTIFACT.read_text(encoding="utf-8"))
         asyncio.run(publish(event, pubkey, os.environ["ENCLAVA_RELEASE_RELAY"]))
         print(f"Acknowledged 8428: {event.id().to_hex()}")
-        print(f"Deploy image: {json.loads(event.content())['image']}")
 
 
 if __name__ == "__main__":

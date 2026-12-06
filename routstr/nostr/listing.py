@@ -65,14 +65,12 @@ def nsec_to_keypair(nsec: str) -> tuple[str, str] | None:
 class EnclavaNodeClaim:
     """Public, origin-specific operator attribution, not release authorization."""
 
-    release_id: str
     organization_id: str
     application_id: str
     org_keyring_sha256: str
 
 
-# A legacy string is a release reference only; it cannot imply a node identity.
-EnclavaOrigins = dict[str, str | EnclavaNodeClaim]
+EnclavaOrigins = dict[str, EnclavaNodeClaim]
 
 
 def create_listing_event(
@@ -94,7 +92,7 @@ def create_listing_event(
         mint_urls: Optional list of ecash mint URLs for payments
         version: Provider software version
         metadata: Optional metadata dictionary (name, picture, about, etc.)
-        enclava_origins: Validated release references and optional node claims per origin.
+        enclava_origins: Validated operator identity claims per origin.
 
     Returns:
         Complete signed nostr event as a dict ready for publishing
@@ -104,18 +102,16 @@ def create_listing_event(
         tags.append(["u", url])
         if enclava_origins and url in enclava_origins:
             claim = enclava_origins[url]
-            release_id = claim if isinstance(claim, str) else claim.release_id
-            tags.append(["attestation", "enclava-tee", url, release_id])
-            if isinstance(claim, EnclavaNodeClaim):
-                tags.append(
-                    [
-                        "enclava-node-v1",
-                        url,
-                        claim.organization_id,
-                        claim.application_id,
-                        claim.org_keyring_sha256,
-                    ]
-                )
+            tags.append(["attestation", "enclava-tee", url])
+            tags.append(
+                [
+                    "enclava-node-v1",
+                    url,
+                    claim.organization_id,
+                    claim.application_id,
+                    claim.org_keyring_sha256,
+                ]
+            )
     if mint_urls:
         for m in mint_urls:
             if m:
@@ -433,11 +429,8 @@ def _unique_listing_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _parse_enclava_claim(value: Any) -> str | EnclavaNodeClaim:
-    if isinstance(value, str) and _HEX64.fullmatch(value):
-        return value
+def _parse_enclava_claim(value: Any) -> EnclavaNodeClaim:
     fields = {
-        "release_id": _HEX64,
         "organization_id": _UUID,
         "application_id": _UUID,
         "org_keyring_sha256": _HEX64,
@@ -450,24 +443,20 @@ def _parse_enclava_claim(value: Any) -> str | EnclavaNodeClaim:
             for k, pattern in fields.items()
         )
     ):
-        raise ValueError("invalid Enclava release reference or node identity")
+        raise ValueError("invalid Enclava node identity")
     return EnclavaNodeClaim(**value)
 
 
 def _read_enclava_origins() -> EnclavaOrigins:
     global _enclava_listing_failure
-    build_id = os.getenv("ROUTSTR_ENCLAVA_BUILD_ID")
-    if not build_id:
-        return {}
     try:
         with ENCLAVA_LISTING_FILE.open("rb") as handle:
             raw = handle.read(_MAX_LISTING_BYTES + 1)
         if len(raw) > _MAX_LISTING_BYTES:
             raise ValueError("oversized listing")
         config = json.loads(raw, object_pairs_hook=_unique_listing_keys)
-        # Config storage survives redeploys. Don't reuse an older image's claim.
-        if not isinstance(config, dict) or config.get("build_id") != build_id:
-            return {}
+        if not isinstance(config, dict) or config.keys() != {"origins"}:
+            raise ValueError("expected only an origins map")
         origins = config.get("origins")
         if not isinstance(origins, dict):
             raise ValueError("expected origins map")
@@ -540,7 +529,7 @@ async def _sleep_until_next_announcement(
     parsed_nsec: str | None,
     enclava_origins: EnclavaOrigins | None = None,
 ) -> None:
-    """Wake early on a changed NSEC or a newly delivered release mapping.
+    """Wake early on a changed NSEC or a changed Enclava node identity mapping.
 
     Without the early wake, a node runner who replaces the NSEC in the admin UI
     would wait out the whole re-announce interval before the new identity (and,
@@ -730,7 +719,7 @@ async def announce_provider() -> None:
                     f"{success_count}/{len(publish_relays)} relays"
                 )
 
-            # Re-announce periodically; also detect identity or release updates.
+            # Re-announce periodically; also detect identity or node-claim updates.
             await _sleep_until_next_announcement(
                 ANNOUNCEMENT_INTERVAL_SECONDS, parsed_nsec, enclava_origins
             )
