@@ -402,9 +402,21 @@ def test_release_observes_with_the_local_cli(
         )
 
     monkeypatch.setattr(release.subprocess, "run", run)
-    release_argv(monkeypatch, tmp_path, key, "--builder-id", BUILDER, "--dry-run")
+    fake_cli = tmp_path / "enclava"
+    fake_cli.write_text("#!/bin/sh\n")
+    fake_cli.chmod(0o755)
+    release_argv(
+        monkeypatch,
+        tmp_path,
+        key,
+        "--enclava-bin",
+        str(fake_cli),
+        "--builder-id",
+        BUILDER,
+        "--dry-run",
+    )
     release.main()
-    assert calls and calls[0][1:] == ["describe", ORIGIN, "--json"]
+    assert calls and calls[0] == [str(fake_cli), "describe", ORIGIN, "--json"]
     assert (
         json.loads(Event.from_json(release.ARTIFACT.read_text()).content())["platform"]
         == PLATFORM
@@ -435,13 +447,12 @@ def test_release_reads_the_builder_from_the_image_provenance(
         return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
 
     monkeypatch.setattr(release.subprocess, "run", run)
+    monkeypatch.setattr(release.shutil, "which", lambda _name: "/usr/bin/gh")
     release_argv(
         monkeypatch, tmp_path, key, "--describe-json", str(describe), "--dry-run"
     )
     release.main()
-    assert (
-        calls[0][:2] == ["/usr/bin/gh", "attestation"] or calls[0][1] == "attestation"
-    )
+    assert calls[0][1:3] == ["attestation", "verify"]
     assert (
         json.loads(Event.from_json(release.ARTIFACT.read_text()).content())["platform"][
             "provenance_builder_id"
