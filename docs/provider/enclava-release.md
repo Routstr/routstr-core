@@ -37,10 +37,10 @@ decoded object has these fields:
 
 `platform` is mandatory and `not_after` is optional (integer Unix seconds).
 Unknown release fields are refused; a verifier policy or deployment pin does
-not belong in this record. The release job builds `platform` from the
-deployment's own observation; a record that omits a field, adds an unknown one,
-or carries a malformed value is refused before signing. The retired `v1` record
-is the same object without `platform` or `not_after`.
+not belong in this record. `platform` is composed from one local observation of
+a deployment running that image (see below); a record that omits a field, adds
+an unknown one, or carries a malformed value is refused before signing. The
+retired `v1` record is the same object without `platform` or `not_after`.
 
 `image` is the exact qualified OCI reference, not a mutable tag or Git SHA.
 `image_digest` is the same build output digest (lowercase hex). Consumers must
@@ -58,62 +58,66 @@ specific node. Node org/app identity is signed separately by the operator in its
 own listing and is attribution, not an endorsement. A TEE-required client still
 needs live evidence bound to the connection that will carry the request.
 
-## Team release publication
+## Publishing a release
 
-1. Configure the GitHub Actions **`enclava-release` environment** with a rule
-   limiting deployments to `main` and required reviewer(s). Set its secret
-   `ENCLAVA_RELEASE_NSEC` to the dedicated Routstr release signing key (never a
-   personal key and never the node NSEC). Set environment variables
-   `ENCLAVA_RELEASE_PUBKEY` to the expected lowercase 64-hex public key and
-   `ENCLAVA_RELEASE_RELAY` to a public `wss://` relay URL without credentials.
-   Distribute the release pubkey independently, out of band.
+One command, run by whoever holds the release key, on a machine that already
+has the platform CLI and its login:
 
-   The release key is a trust anchor: whoever holds it can mint an image
-   release record for any digest. Hold it in the Routstr org (shared secret
-   store), rotate it deliberately, and pin the new pubkey in client releases
-   before the first record signed by the new key is published.
+```sh
+python scripts/enclava_release.py release \
+  --image ghcr.io/routstr/core@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --origin https://enclava.redsh1ft.com \
+  --relay wss://relay.example
+```
 
-   The image package is `ghcr.io/routstr/core`, published with the
-   repository's `GITHUB_TOKEN` (no personal PAT). Ensure the workflow can
-   write the package and Enclava can pull it. This workflow pushes only
-   `:enclava` and `:enclava-<git-sha>`; the ordinary build owns `:latest`.
-   Deploy by digest, not by any of these tags.
-   For the v2 profile the release job needs one of:
+It observes the origin with `enclava describe --json`, maps the six platform
+facts, reads `provenance_builder_id` from the image's own Sigstore provenance
+(`gh attestation verify` reports the build run as `invocationId`), signs the v2
+content with `~/.enclava/routstr-release-nostr.key`, writes
+`enclava-release-event.json`, and publishes. It prints the origin, image,
+measurement, runtime class, builder, signer, event ID and content.
 
-   - `ENCLAVA_PLATFORM_JSON` — the seven reviewed fields as a JSON object
-     (escape hatch; set it when the origin cannot be observed from a runner), or
-   - `ENCLAVA_ORIGIN` plus `ENCLAVA_CLI_VERSION` and `ENCLAVA_CLI_SHA256` — the
-     job downloads that pinned `enclava-linux-x86_64.tar.gz` release asset,
-     checks its SHA-256, runs `enclava describe <origin> --json`, refuses the
-     run unless the observed `workload.image_digest` equals the built digest,
-     and composes the profile from
-     `.amd.measurement`, `.platform.{runtime_class,platform_release_version,attestation_proxy_digest,caddy_digest}`
-     and `.observed_anchors.policy_signing_pubkey`. The
-     `provenance_builder_id` is this workflow run.
+Flags that matter:
 
-   `ENCLAVA_RELEASE_NOT_AFTER` optionally sets the v2 expiry in Unix seconds.
-2. Dispatch **Build signed image for Enclava** on `main` and enable
-   `publish_release`. Keep the workflow at this repository, path and ref:
-   `enclava create --signer-subject` and the trust policy pin its Fulcio
-   identity (`certificate_identity`, `workflow_ref`, `source_repository`).
-   If migrating from the `Routstr/routstr-core-enclava` builder, the parent
-   repository is a different signer even when the GHCR package is the same.
-   Verify its cosign signature and provenance, then explicitly approve its
-   workflow identity in the deployment signer rule and client policy before
-   deploying. The Nostr release key does not replace either check.
-   Normal pushes and dispatches without opt-in still build
-   without Nostr publication. The release job requires the build, cosign
-   signature, provenance and SBOM steps to have succeeded.
-3. After relay acknowledgement the job reports the signed record's ID for the
-   release team's audit. Download Actions artifact `enclava-release-event` to
-   retain `enclava-release-event.json`. Neither this artifact, its event ID,
-   nor the team's key belongs in node configuration. Operators deploy the
-   signed image by digest and configure only their own [node listing](discovery.md).
+| flag | use |
+| --- | --- |
+| `--dry-run` | sign and print, publish nothing; run this first |
+| `--builder-id URL` | override the provenance lookup with the Actions run that built the image |
+| `--describe-json FILE` | reuse a saved `enclava describe … --json` instead of observing now |
+| `--key-file PATH` | sign with a different key (default `~/.enclava/routstr-release-nostr.key`) |
+| `--release-pubkey HEX` | refuse unless the key file holds that pubkey |
+| `--not-after UNIX` | expiry; set it for a record you intend to retire |
 
-A failed or missing relay acknowledgement fails the publish job (it does not
-roll back the GHCR image). The artifact is saved **before** the relay write:
-retry with the same signed JSON to preserve the ID. With `nostr-sdk==0.45.1`
-installed and the public file in the current directory, run
-`python /path/to/scripts/enclava_release.py publish` with only
-`ENCLAVA_RELEASE_PUBKEY` and `ENCLAVA_RELEASE_RELAY` set. Re-signing at a
-later time produces a different event, not a retry of the original.
+The command fails closed on the things that silently corrupt a record: a
+deployment reporting a different `workload.image_digest` than `--image`, a
+missing or malformed platform field, a builder that is not this repository's
+Actions run, or a key that is not the expected signer.
+
+**Observation is local on purpose.** `enclava describe` needs a platform
+session, and each run describes *one live deployment*. In CI it would mean
+holding a platform credential in the repository, re-observing a possibly
+different deployment on every re-run, and signing bytes nobody reviewed. CI
+builds and signs the image; it does not publish release records.
+
+**If you sign with a candidate key**, publish once with it, then re-sign the
+same `content` (byte for byte — do not re-serialize) with the key clients pin.
+Nostr tooling's "publish as mine" does exactly that. `scripts/enclava_release.py
+publish` re-publishes the exact signed artifact in the current directory,
+preserving its event ID; re-signing later produces a different event.
+
+Retry a failed relay write with `publish` and the saved artifact; the node
+runtime, the release ID and the team's key never belong in node configuration.
+Operators deploy the signed image by digest and configure only their own
+[node listing](discovery.md).
+
+Keep the workflow at this repository, path and ref: `enclava create
+--signer-subject` and the trust policy pin the build workflow's Fulcio identity
+(`certificate_identity`, `workflow_ref`, `source_repository`). If migrating
+from the `Routstr/routstr-core-enclava` builder, the parent repository is a
+different signer even when the GHCR package is the same: verify its cosign
+signature and provenance, then explicitly approve its workflow identity in the
+deployment signer rule and client policy before deploying. The Nostr release
+key does not replace either check. The image package is `ghcr.io/routstr/core`,
+published with the repository's `GITHUB_TOKEN` (no personal PAT); the build
+pushes only `:enclava` and `:enclava-<git-sha>`, and the ordinary build owns
+`:latest`. Deploy by digest, not by any of these tags.

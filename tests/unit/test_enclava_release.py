@@ -29,6 +29,61 @@ def write_platform(path: Path, value: object = None) -> Path:
     return target
 
 
+ORIGIN = "https://enclava.redsh1ft.com"
+OBSERVED = {
+    field: PLATFORM[field] for field in PLATFORM if field != "provenance_builder_id"
+}
+
+
+def describe_output(image_digest: str = DIGEST) -> dict:
+    """The subset of `enclava describe <origin> --json` a release reads."""
+    return {
+        "workload": {"image_digest": image_digest},
+        "amd": {"measurement": OBSERVED["measurement"]},
+        "platform": {
+            "runtime_class": OBSERVED["runtime_class"],
+            "platform_release_version": OBSERVED["platform_release_version"],
+            "attestation_proxy_digest": OBSERVED["attestation_proxy_digest"],
+            "caddy_digest": OBSERVED["caddy_digest"],
+        },
+        "observed_anchors": {
+            "policy_signing_pubkey": OBSERVED["policy_signing_pubkey"]
+        },
+    }
+
+
+def key_file(tmp_path: Path) -> tuple[Path, Keys]:
+    keys = Keys.generate()
+    path = tmp_path / "release.key"
+    path.write_text(keys.secret_key().to_bech32() + "\n")
+    return path, keys
+
+
+def release_argv(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    key: Path,
+    *extra: str,
+    image: str = f"{IMAGE}@{DIGEST}",
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "publisher",
+            "release",
+            "--image",
+            image,
+            "--origin",
+            ORIGIN,
+            "--key-file",
+            str(key),
+            *extra,
+        ],
+    )
+
+
 def sign_argv(monkeypatch: pytest.MonkeyPatch, *extra: str) -> None:
     monkeypatch.setattr(sys, "argv", ["publisher", "sign", *extra])
 
@@ -280,3 +335,193 @@ async def test_republish_rejects_untrusted_signer_and_tampering_before_network(
     raw["content"] += " "
     with pytest.raises(ValueError, match="configured signer"):
         await release.publish(Event.from_json(json.dumps(raw)), pubkey, url)
+
+
+def test_release_signs_the_observed_deployment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, keys = key_file(tmp_path)
+    describe = tmp_path / "describe.json"
+    describe.write_text(json.dumps(describe_output()))
+    release_argv(
+        monkeypatch,
+        tmp_path,
+        key,
+        "--describe-json",
+        str(describe),
+        "--builder-id",
+        BUILDER,
+        "--dry-run",
+    )
+    release.main()
+    raw = release.ARTIFACT.read_text()
+    event = Event.from_json(raw)
+    assert event.verify() and event.kind().as_u16() == 8428
+    assert event.author().to_hex() == keys.public_key().to_hex()
+    assert json.loads(event.content()) == {
+        "schema": release.V2_SCHEMA,
+        "scheme": release.SCHEME,
+        "image": f"{IMAGE}@{DIGEST}",
+        "image_digest": DIGEST,
+        "platform": PLATFORM,
+    }
+
+
+def test_release_refuses_a_deployment_running_another_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, _ = key_file(tmp_path)
+    describe = tmp_path / "describe.json"
+    describe.write_text(json.dumps(describe_output("sha256:" + "ef" * 32)))
+    release_argv(
+        monkeypatch,
+        tmp_path,
+        key,
+        "--describe-json",
+        str(describe),
+        "--builder-id",
+        BUILDER,
+        "--dry-run",
+    )
+    with pytest.raises(SystemExit, match="not the image being released"):
+        release.main()
+    assert not release.ARTIFACT.exists()
+
+
+def test_release_observes_with_the_local_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, _ = key_file(tmp_path)
+    calls: list[list[str]] = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        return SimpleNamespace(
+            returncode=0, stdout=json.dumps(describe_output()), stderr=""
+        )
+
+    monkeypatch.setattr(release.subprocess, "run", run)
+    release_argv(monkeypatch, tmp_path, key, "--builder-id", BUILDER, "--dry-run")
+    release.main()
+    assert calls and calls[0][1:] == ["describe", ORIGIN, "--json"]
+    assert (
+        json.loads(Event.from_json(release.ARTIFACT.read_text()).content())["platform"]
+        == PLATFORM
+    )
+
+
+def test_release_reads_the_builder_from_the_image_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, _ = key_file(tmp_path)
+    describe = tmp_path / "describe.json"
+    describe.write_text(json.dumps(describe_output()))
+    calls: list[list[str]] = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        payload = [
+            {
+                "verificationResult": {
+                    "statement": {
+                        "predicate": {
+                            "runDetails": {"metadata": {"invocationId": BUILDER}}
+                        }
+                    }
+                }
+            }
+        ]
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(release.subprocess, "run", run)
+    release_argv(
+        monkeypatch, tmp_path, key, "--describe-json", str(describe), "--dry-run"
+    )
+    release.main()
+    assert (
+        calls[0][:2] == ["/usr/bin/gh", "attestation"] or calls[0][1] == "attestation"
+    )
+    assert (
+        json.loads(Event.from_json(release.ARTIFACT.read_text()).content())["platform"][
+            "provenance_builder_id"
+        ]
+        == BUILDER
+    )
+
+
+def test_release_publishes_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, keys = key_file(tmp_path)
+    describe = tmp_path / "describe.json"
+    describe.write_text(json.dumps(describe_output()))
+    published: list[tuple[Event, str, str]] = []
+
+    async def fake_publish(event: Event, pubkey: str, relay: str) -> None:
+        published.append((event, pubkey, relay))
+
+    monkeypatch.setattr(release, "publish", fake_publish)
+    release_argv(
+        monkeypatch,
+        tmp_path,
+        key,
+        "--describe-json",
+        str(describe),
+        "--builder-id",
+        BUILDER,
+        "--relay",
+        "wss://relay.example",
+    )
+    release.main()
+    assert len(published) == 1
+    event, pubkey, relay = published[0]
+    assert relay == "wss://relay.example"
+    assert pubkey == keys.public_key().to_hex()
+    assert event.verify()
+
+
+def test_release_refuses_to_publish_without_a_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, _ = key_file(tmp_path)
+    describe = tmp_path / "describe.json"
+    describe.write_text(json.dumps(describe_output()))
+    monkeypatch.delenv("ENCLAVA_RELEASE_RELAY", raising=False)
+    release_argv(
+        monkeypatch,
+        tmp_path,
+        key,
+        "--describe-json",
+        str(describe),
+        "--builder-id",
+        BUILDER,
+    )
+    with pytest.raises(SystemExit, match="--relay"):
+        release.main()
+    assert (
+        json.loads(Event.from_json(release.ARTIFACT.read_text()).content())["platform"]
+        == PLATFORM
+    )
+
+
+def test_release_refuses_a_key_that_is_not_the_expected_signer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, _ = key_file(tmp_path)
+    describe = tmp_path / "describe.json"
+    describe.write_text(json.dumps(describe_output()))
+    release_argv(
+        monkeypatch,
+        tmp_path,
+        key,
+        "--describe-json",
+        str(describe),
+        "--builder-id",
+        BUILDER,
+        "--release-pubkey",
+        Keys.generate().public_key().to_hex(),
+        "--dry-run",
+    )
+    with pytest.raises(SystemExit, match="not the expected"):
+        release.main()
+    assert not release.ARTIFACT.exists()

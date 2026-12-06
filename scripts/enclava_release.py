@@ -7,6 +7,8 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import subprocess
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -46,27 +48,60 @@ V1_SCHEMA = "routstr.enclava-image-release.v1"
 V2_SCHEMA = "routstr.enclava-image-release.v2"
 SCHEME = "enclava-tee"
 
+# The six platform facts a release record pins. They are observed from a live
+# deployment, so the observation is a local operator step, never a CI one: the
+# platform values belong to the enclave that runs the image, and a CI job that
+# re-observes on every dispatch would describe a different deployment each time.
+OBSERVED_FIELDS = {
+    field: pattern
+    for field, pattern in PLATFORM_FIELDS.items()
+    if field != "provenance_builder_id"
+}
+
+# `enclava describe <origin> --json` path -> platform field. One mapping, here,
+# so nobody transcribes hex values or 64-bit numbers by hand.
+DESCRIBE_SOURCES = {
+    "measurement": "amd.measurement",
+    "runtime_class": "platform.runtime_class",
+    "platform_release_version": "platform.platform_release_version",
+    "attestation_proxy_digest": "platform.attestation_proxy_digest",
+    "caddy_digest": "platform.caddy_digest",
+    "policy_signing_pubkey": "observed_anchors.policy_signing_pubkey",
+}
+DESCRIBE_IMAGE_DIGEST = "workload.image_digest"
+
+DEFAULT_KEY_FILE = "~/.enclava/routstr-release-nostr.key"
+GH_REPOSITORY = "Routstr/routstr-core"
+
 # Unix seconds through the last second of year 9999, matching the SDK. In
 # particular, milliseconds from Date.now() are refused rather than read as
 # tens of thousands of years.
 MAX_NOT_AFTER = 253402300799
 
 
-def validate_platform(value: Any) -> dict[str, str]:
-    """Validate the platform profile exactly as the SDK does; return a copy."""
+def _validate_shape(
+    value: Any, fields: dict[str, str], *, label: str, prefix: str
+) -> dict[str, str]:
     if not isinstance(value, dict):
-        raise ValueError("platform profile must be a JSON object")
-    missing = sorted(set(PLATFORM_FIELDS) - set(value))
+        raise ValueError(f"{label} must be a JSON object")
+    missing = sorted(set(fields) - set(value))
     if missing:
-        raise ValueError(f"platform profile is missing: {', '.join(missing)}")
-    extra = sorted(set(value) - set(PLATFORM_FIELDS))
+        raise ValueError(f"{label} is missing: {', '.join(missing)}")
+    extra = sorted(set(value) - set(fields))
     if extra:
-        raise ValueError(f"platform profile has unknown fields: {', '.join(extra)}")
-    for field, pattern in PLATFORM_FIELDS.items():
+        raise ValueError(f"{label} has unknown fields: {', '.join(extra)}")
+    for field, pattern in fields.items():
         item = value[field]
         if not isinstance(item, str) or not re.fullmatch(pattern, item):
-            raise ValueError(f"invalid platform.{field}")
-    return {field: value[field] for field in PLATFORM_FIELDS}
+            raise ValueError(f"invalid {prefix}.{field}")
+    return {field: value[field] for field in fields}
+
+
+def validate_platform(value: Any) -> dict[str, str]:
+    """Validate the platform profile exactly as the SDK does; return a copy."""
+    return _validate_shape(
+        value, PLATFORM_FIELDS, label="platform profile", prefix="platform"
+    )
 
 
 def validate_not_after(value: int) -> int:
@@ -188,13 +223,274 @@ def _platform_from_file(path: Path) -> dict[str, str]:
     return validate_platform(value)
 
 
+def _get(data: Any, dotted: str) -> Any:
+    for part in dotted.split("."):
+        if not isinstance(data, dict) or part not in data:
+            return None
+        data = data[part]
+    return data
+
+
+def split_image_ref(value: str) -> tuple[str, str]:
+    """Split `repo@sha256:…` and validate both halves."""
+    image, _, digest = value.partition("@")
+    if not re.fullmatch(REPOSITORY, image):
+        raise ValueError("expected a lowercase, untagged GHCR image name")
+    if not re.fullmatch(DIGEST, digest):
+        raise ValueError("expected a sha256 image digest")
+    return image, digest
+
+
+def observe_origin(origin: str, binary: str | None = None) -> dict[str, Any]:
+    """Run the platform CLI locally. This is why observation is not a CI step."""
+    parsed = urlsplit(origin)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.netloc != parsed.hostname
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("expected a canonical HTTPS origin without path or port")
+    exe = (
+        binary
+        or shutil.which("enclava")
+        or str(Path("~/.enclava/bin/enclava").expanduser())
+    )
+    if not Path(exe).exists() and shutil.which(exe) is None:
+        raise ValueError(
+            f"enclava CLI not found ({exe}); install it or pass --describe-json"
+        )
+    result = subprocess.run(
+        [exe, "describe", origin, "--json"], capture_output=True, text=True, check=False
+    )
+    if result.returncode != 0:
+        raise ValueError(
+            f"enclava describe {origin} failed: {result.stderr.strip()[:400]}"
+        )
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"enclava describe returned invalid JSON: {error}") from None
+
+
+def platform_from_describe(describe: Any, image_digest: str) -> dict[str, str]:
+    """Map a live observation to the six platform fields, refusing drift.
+
+    The observation is evidence about one deployment; it must be the deployment
+    running the digest being released, or the record would pin one image to
+    another image's measurement.
+    """
+    if not isinstance(describe, dict):
+        raise ValueError("describe output must be a JSON object")
+    observed = _get(describe, DESCRIBE_IMAGE_DIGEST)
+    if not isinstance(observed, str) or not re.fullmatch(DIGEST, observed):
+        raise ValueError(f"describe output has no {DESCRIBE_IMAGE_DIGEST}")
+    if observed != image_digest:
+        raise ValueError(
+            f"the deployment runs {observed}, not the image being released "
+            f"({image_digest})"
+        )
+    platform = {field: _get(describe, path) for field, path in DESCRIBE_SOURCES.items()}
+    absent = sorted(field for field, item in platform.items() if item is None)
+    if absent:
+        raise ValueError(
+            "describe output is missing the platform fields: " + ", ".join(absent)
+        )
+    return _validate_shape(
+        platform,
+        OBSERVED_FIELDS,
+        label="observed platform profile",
+        prefix="platform",
+    )
+
+
+def builder_id_from_attestation(image: str, digest: str) -> str:
+    """Read the build run from the image's own Sigstore provenance.
+
+    `provenance_builder_id` is a fact about the build, not about whoever signs
+    the release record, and the verifier checks it against the image's
+    provenance. `invocationId` is exactly the run URL it expects.
+    """
+    gh = shutil.which("gh")
+    if gh is None:
+        raise ValueError(
+            "gh not found; pass --builder-id (the Actions run that built the image)"
+        )
+    result = subprocess.run(
+        [
+            gh,
+            "attestation",
+            "verify",
+            f"oci://{image}@{digest}",
+            "-R",
+            GH_REPOSITORY,
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError(
+            "could not read the image's provenance; pass --builder-id. "
+            f"gh said: {result.stderr.strip()[:400]}"
+        )
+    try:
+        builder = json.loads(result.stdout)[0]["verificationResult"]["statement"][
+            "predicate"
+        ]["runDetails"]["metadata"]["invocationId"]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+        raise ValueError(
+            "the image's provenance has no build invocation; pass --builder-id"
+        ) from None
+    if not isinstance(builder, str) or not re.fullmatch(
+        PLATFORM_FIELDS["provenance_builder_id"], builder
+    ):
+        raise ValueError(f"unexpected provenance builder {builder!r}")
+    return builder
+
+
+def key_from_file(path: str | Path) -> Keys:
+    try:
+        secret = Path(path).expanduser().read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        raise ValueError(f"release signing key not found: {path}") from None
+    try:
+        return Keys.parse(secret)
+    except Exception:
+        raise ValueError(f"not a Nostr secret key: {path}") from None
+
+
+def prepare_release(
+    image_ref: str,
+    origin: str,
+    *,
+    describe: Any,
+    builder_id: str | None = None,
+    not_after: int | None = None,
+) -> tuple[str, str, dict[str, str]]:
+    """Compose the v2 content from one live observation; refuse any drift."""
+    image, digest = split_image_ref(image_ref)
+    platform = platform_from_describe(describe, digest)
+    platform["provenance_builder_id"] = builder_id or builder_id_from_attestation(
+        image, digest
+    )
+    content = release_content(image, digest, platform=platform, not_after=not_after)
+    return content, digest, platform
+
+
+def _describe_from(args: argparse.Namespace) -> Any:
+    if args.describe_json:
+        try:
+            return json.loads(Path(args.describe_json).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise ValueError(
+                f"describe output not found: {args.describe_json}"
+            ) from None
+        except json.JSONDecodeError as error:
+            raise ValueError(f"describe output is not valid JSON: {error}") from None
+    return observe_origin(args.origin, args.enclava_bin)
+
+
+def release_command(args: argparse.Namespace) -> None:
+    """Observe one deployment locally, sign, and publish one 8428."""
+    if not args.image or not args.origin:
+        raise SystemExit("release requires --image and --origin")
+    if args.describe_json is None:
+        print(f"Observing {args.origin} with the enclava CLI")
+    content, digest, platform = prepare_release(
+        args.image,
+        args.origin,
+        describe=_describe_from(args),
+        builder_id=args.builder_id or os.environ.get("ENCLAVA_BUILDER_ID") or None,
+        not_after=args.not_after,
+    )
+    keys = key_from_file(args.key_file)
+    signing_pubkey = keys.public_key().to_hex()
+    expected = args.release_pubkey or os.environ.get("ENCLAVA_RELEASE_PUBKEY")
+    if expected and expected != signing_pubkey:
+        raise ValueError(
+            f"the signing key is {signing_pubkey}, not the expected {expected}"
+        )
+    event = EventBuilder(Kind(8428), content).finalize(keys)
+    ARTIFACT.write_text(event.as_json() + "\n", encoding="utf-8")
+
+    print(f"Origin:      {args.origin}")
+    print(f"Image:       {args.image}")
+    print(f"Measurement: {platform['measurement']}")
+    print(
+        f"Platform:    {platform['runtime_class']} {platform['platform_release_version']}"
+    )
+    print(f"Builder:     {platform['provenance_builder_id']}")
+    print(f"Signer:      {signing_pubkey}")
+    print(f"Event:       {event.id().to_hex()}")
+    print(f"Content:     {content}")
+    print(f"Artifact:    {ARTIFACT}")
+
+    relay = args.relay or os.environ.get("ENCLAVA_RELEASE_RELAY")
+    if args.dry_run:
+        print("Dry run: not published. Check the content above, then drop --dry-run.")
+        return
+    if not relay:
+        raise ValueError(
+            "release needs --relay or ENCLAVA_RELEASE_RELAY to publish "
+            "(or --dry-run to only sign)"
+        )
+    asyncio.run(publish(event, signing_pubkey, relay))
+    print(f"Published 8428 {event.id().to_hex()} to {relay}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["sign", "publish"])
+    parser.add_argument("command", choices=["release", "sign", "publish"])
+    parser.add_argument(
+        "--image",
+        help="deployed image reference, e.g. ghcr.io/routstr/core@sha256:…",
+    )
+    parser.add_argument(
+        "--origin",
+        help="the canonical HTTPS origin whose deployment is observed",
+    )
+    parser.add_argument(
+        "--builder-id",
+        help=(
+            "the Actions run URL that built the image "
+            "(default: read from the image's Sigstore provenance)"
+        ),
+    )
+    parser.add_argument(
+        "--key-file",
+        default=DEFAULT_KEY_FILE,
+        help=f"release signing key, nsec or hex (default: {DEFAULT_KEY_FILE})",
+    )
+    parser.add_argument(
+        "--release-pubkey",
+        help="assert the signing key is this pubkey (default: ENCLAVA_RELEASE_PUBKEY)",
+    )
+    parser.add_argument(
+        "--relay",
+        help="relay to publish to (default: ENCLAVA_RELEASE_RELAY)",
+    )
+    parser.add_argument(
+        "--describe-json",
+        help="use this saved `enclava describe … --json` output instead of observing",
+    )
+    parser.add_argument(
+        "--enclava-bin",
+        help="enclava CLI to run (default: PATH, then ~/.enclava/bin/enclava)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="sign and print, do not publish",
+    )
     parser.add_argument(
         "--platform-json",
         type=Path,
-        help="observed platform profile (required for the v2 record, the default)",
+        help="sign path only: a pre-composed seven-field platform profile",
     )
     parser.add_argument(
         "--not-after",
@@ -204,9 +500,17 @@ def main() -> None:
     parser.add_argument(
         "--legacy-v1",
         action="store_true",
-        help="emit the retired v1 record instead of v2 (explicit only)",
+        help="emit the retired v1 record instead (sign path, explicit only)",
     )
     args = parser.parse_args()
+
+    if args.command == "release":
+        try:
+            release_command(args)
+        except ValueError as error:
+            raise SystemExit(f"error: {error}") from None
+        return
+
     pubkey = os.environ["ENCLAVA_RELEASE_PUBKEY"]
     if args.command == "sign":
         if args.legacy_v1 and (args.platform_json or args.not_after is not None):
