@@ -2,6 +2,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -202,7 +203,7 @@ def test_legacy_v1_refuses_platform_inputs(
 def test_v2_refuses_invalid_platform_profiles(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    value = dict(PLATFORM)
+    value: dict[str, Any] = dict(PLATFORM)
     if case == "missing":
         del value["measurement"]
     elif case == "extra":
@@ -394,7 +395,7 @@ def test_release_observes_with_the_local_cli(
     key, _ = key_file(tmp_path)
     calls: list[list[str]] = []
 
-    def run(argv, **_kwargs):
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
         calls.append(argv)
         return SimpleNamespace(
             returncode=0, stdout=json.dumps(describe_output()), stderr=""
@@ -418,7 +419,7 @@ def test_release_reads_the_builder_from_the_image_provenance(
     describe.write_text(json.dumps(describe_output()))
     calls: list[list[str]] = []
 
-    def run(argv, **_kwargs):
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
         calls.append(argv)
         payload = [
             {
