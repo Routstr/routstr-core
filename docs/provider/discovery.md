@@ -87,6 +87,17 @@ A verifier can check that a fresh proof matches the node's signed claims and,
 separately, the release it trusts. A non-Enclava HTTP or onion endpoint gets
 neither tag.
 
+**Release format.** Clients that read `enclava-node-v1` accept only a
+team-signed `routstr.enclava-image-release.v2` record. v2 adds a required
+`platform` profile to the image and digest: measurement, runtime class, platform
+release, attestation-proxy and caddy digests, policy signing pubkey and
+provenance builder id. The current release workflow and `scripts/enclava_release.py`
+still emit `v1`, so the `EVENT_ID` printed by that workflow is **not** usable by
+these clients until the v2 publisher lands. Until then, point `EVENT_ID` at a
+team-signed v2 event for the same image if one exists. Never fill in image or
+platform values from node configuration: they are the team's statement, not the
+operator's.
+
 **Who supplies what?** Obtain `IMAGE`, `BUILD_ID`, and the team-signed release
 `EVENT_ID` through the trusted release handoff for that image. For the other
 three fields use **your Enclava deployment**, not image CI or a public Nostr

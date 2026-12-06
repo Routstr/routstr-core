@@ -6,7 +6,10 @@ OCI image for Enclava. It is a regular (non-replaceable) Nostr event, with no
 node references the ID in its own signed 38421 listing. The node does not
 issue the release record, and a 38425 review need not change on upgrades.
 
-## Wire format (v1)
+## Wire format
+
+There are two formats. `v1` is what the publishing path described below still
+emits today:
 
 The artifact `enclava-release-event.json` contains one standard signed Nostr
 event (`kind: 8428`, `tags: []`). Its `content` is a JSON **string** whose
@@ -21,6 +24,16 @@ decoded object has these fields:
 }
 ```
 
+`v2` (`routstr.enclava-image-release.v2`) is required by clients that verify a
+node's `enclava-node-v1` claim. It keeps `schema`, `scheme`, `image` and
+`image_digest`, adds an optional `not_after` (integer Unix seconds), and makes a
+`platform` object mandatory: `measurement`, `runtime_class`,
+`platform_release_version`, `attestation_proxy_digest`, `caddy_digest`,
+`policy_signing_pubkey` and `provenance_builder_id`. Unknown release fields are
+refused; a verifier policy or deployment pin does not belong in this record.
+Until the v2 publisher lands, the workflow's `EVENT_ID` is a v1 event and those
+clients will reject it.
+
 `image` is the exact qualified OCI reference, not a mutable tag or Git SHA.
 `image_digest` is the same build output digest (lowercase hex). Consumers must
 verify the event ID and signature, require the independently pinned release
@@ -28,12 +41,14 @@ pubkey, check kind/schema/scheme, and require the image and digest to agree
 with the expected repository and deployment input. The public key in an
 untrusted listing or downloaded artifact is not a trust anchor.
 
-**Not a deployment approval.** The record contains no hostname, deployment ID,
-measurement, TLS key or universal verifier policy. It does not assert the
-image is running, authorize payment, or replace validation of cosign provenance.
-A TEE-required client still needs independently approved verification inputs and
-live evidence bound to the connection that will carry the request. The
-single-deployment policy used to test a node is not a portable release policy.
+**Not a deployment approval.** Neither format contains a hostname, deployment
+ID, TLS key or universal verifier policy, and neither asserts the image is
+running, authorizes payment, or replaces validation of cosign provenance. The
+v2 `platform` profile is a property of the built image and its deployment
+platform, identical for every node running it; it is not a claim about a
+specific node. Node org/app identity is signed separately by the operator in its
+own listing and is attribution, not an endorsement. A TEE-required client still
+needs live evidence bound to the connection that will carry the request.
 
 ## Publish and hand off to deployment
 
