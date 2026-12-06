@@ -71,37 +71,66 @@ never sends `EOSE` makes provider-id lookup fail and pauses stats publication.
 
 ## Enclava deployment handoff (optional)
 
-An Enclava node can add an **origin-specific release claim** to its existing
-38421. A release claim advertises that origin as a `u`, too. It does not change
-node identity, mark a review positive, prove the process is attested, or alter
-other HTTP/onion endpoints' trust. See [the release-team 8428 format](enclava-release.md).
+For each configured origin the node signs two tags in **its own** kind 38421:
 
-```json
-["attestation", "enclava-tee", "https://api.example.com", "<64 lowercase hex event ID>"]
+```text
+["attestation", "enclava-tee", origin, release_event_id]
+["enclava-node-v1", origin, organization_id, application_id, org_keyring_sha256]
 ```
 
-Deployment tooling should take `IMAGE` (the full `ghcr.io/…@sha256:…`
-reference), `BUILD_ID` and `EVENT_ID` **from the same successful trusted release
-job**, plus the operator's HTTPS `ORIGIN`. Never take these from an unverified
-relay search. From the authenticated Enclava project containing `enclava.toml`,
-with those variables and `STORAGE_PASSWORD_FILE` set:
+The first tag references the Routstr team's [8428](enclava-release.md). Multiple
+independent nodes can reference the same release; **no per-node team signature**
+is needed. The second tag says “this is the Enclava org/app/keyring I run at this
+origin.” It is public operator attribution, **not** a Routstr endorsement of the
+org, a platform signing key, an image approval, or proof the enclave is running.
+A verifier can check that a fresh proof matches the node's signed claims and,
+separately, the release it trusts. A non-Enclava HTTP or onion endpoint gets
+neither tag.
+
+**Who supplies what?** Obtain `IMAGE`, `BUILD_ID`, and the team-signed release
+`EVENT_ID` through the trusted release handoff for that image. For the other
+three fields use **your Enclava deployment**, not image CI or a public Nostr
+listing. For an existing node, inspect public observations with:
+
+```sh
+enclava describe "$ORIGIN" --json | jq '{organization_id:.platform.organization_id,
+  application_id:.platform.application_id,
+  org_keyring_sha256:.observed_anchors.org_keyring_sha256}'
+```
+
+Use the canonical origin you operate. Confirm the IDs against your Enclava
+account/app and the fingerprint against your org keyring before publishing;
+`describe` reports observations, not independent approval. For a new deployment,
+if these values aren't available yet, deploy first, then deliver the listing
+config once confirmed. Set `ORG_ID`, `APP_ID`, `KEYRING_SHA256` to the three
+confirmed public values. No secret key or verifier policy goes in this file.
+
+From the authenticated Enclava project containing `enclava.toml`:
 
 ```sh
 set -eu
 : "${IMAGE:?}" "${BUILD_ID:?}" "${EVENT_ID:?}" "${ORIGIN:?}" "${STORAGE_PASSWORD_FILE:?}"
+: "${ORG_ID:?}" "${APP_ID:?}" "${KEYRING_SHA256:?}"
 listing=$(mktemp)
 trap 'rm -f "$listing"' EXIT
 jq -cn --arg build "$BUILD_ID" --arg origin "$ORIGIN" --arg id "$EVENT_ID" \
-  '{build_id:$build, origins:{($origin):$id}}' > "$listing"
+  --arg org "$ORG_ID" --arg app "$APP_ID" --arg keyring "$KEYRING_SHA256" \
+  '{build_id:$build, origins:{($origin):{release_id:$id, organization_id:$org,
+     application_id:$app, org_keyring_sha256:$keyring}}}' > "$listing"
 enclava deploy --no-input --image "$IMAGE" \
   --storage-password-file "$STORAGE_PASSWORD_FILE" \
   --set-file "ROUTSTR_ENCLAVA_LISTING=$listing"
 ```
 
 `origins` maps each canonical public DNS HTTPS origin (no credentials, path,
-trailing slash, or default port) to its own 8428 ID. Include only origins you
-intend to advertise. The Enclava image auto-generates a node identity on first
-boot if needed; no admin or `HTTP_URL` edit is necessary for these origins.
+trailing slash, or default port) to its own claims. IDs are lowercase hyphenated
+UUIDs; the keyring fingerprint and event ID are 64 lowercase hex digits (no
+prefix). A legacy string value still emits **only** the release tag: it will
+not pass clients requiring node attribution. An incomplete or malformed object,
+unexpected claim field or duplicate JSON key invalidates the mapping rather
+than signing a partial or ambiguous claim. The node never fetches an advertised
+URL or substitutes values for the operator. The existing publisher signs any
+change to these values; there is no manual Nostr signing step.
 
 The node reads only the public `ROUTSTR_ENCLAVA_LISTING` config file under
 `/state/.enclava/config`, not the whole directory and not a shell environment

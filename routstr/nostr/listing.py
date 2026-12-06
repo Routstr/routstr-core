@@ -11,6 +11,7 @@ import random
 import re
 import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -60,6 +61,20 @@ def nsec_to_keypair(nsec: str) -> tuple[str, str] | None:
         return None
 
 
+@dataclass(frozen=True)
+class EnclavaNodeClaim:
+    """Public, origin-specific operator attribution, not release authorization."""
+
+    release_id: str
+    organization_id: str
+    application_id: str
+    org_keyring_sha256: str
+
+
+# A legacy string is a release reference only; it cannot imply a node identity.
+EnclavaOrigins = dict[str, str | EnclavaNodeClaim]
+
+
 def create_listing_event(
     private_key_hex: str,
     provider_id: str,
@@ -67,7 +82,7 @@ def create_listing_event(
     mint_urls: list[str] | None = None,
     version: str | None = None,
     metadata: dict[str, Any] | None = None,
-    enclava_origins: dict[str, str] | None = None,
+    enclava_origins: EnclavaOrigins | None = None,
 ) -> dict[str, Any]:
     """
     Create a listing provider announcement event (kind:38421).
@@ -79,7 +94,7 @@ def create_listing_event(
         mint_urls: Optional list of ecash mint URLs for payments
         version: Provider software version
         metadata: Optional metadata dictionary (name, picture, about, etc.)
-        enclava_origins: Validated advertised origins mapped to kind 8428 IDs.
+        enclava_origins: Validated release references and optional node claims per origin.
 
     Returns:
         Complete signed nostr event as a dict ready for publishing
@@ -88,7 +103,19 @@ def create_listing_event(
     for url in endpoint_urls:
         tags.append(["u", url])
         if enclava_origins and url in enclava_origins:
-            tags.append(["attestation", "enclava-tee", url, enclava_origins[url]])
+            claim = enclava_origins[url]
+            release_id = claim if isinstance(claim, str) else claim.release_id
+            tags.append(["attestation", "enclava-tee", url, release_id])
+            if isinstance(claim, EnclavaNodeClaim):
+                tags.append(
+                    [
+                        "enclava-node-v1",
+                        url,
+                        claim.organization_id,
+                        claim.application_id,
+                        claim.org_keyring_sha256,
+                    ]
+                )
     if mint_urls:
         for m in mint_urls:
             if m:
@@ -142,12 +169,14 @@ def events_semantically_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if urls_a != urls_b:
         return False
 
-    def attestation_tags(event: dict[str, Any]) -> list[list[str]]:
+    def enclava_tags(event: dict[str, Any]) -> list[list[str]]:
         return sorted(
-            tag for tag in event.get("tags", []) if tag[:1] == ["attestation"]
+            tag
+            for tag in event.get("tags", [])
+            if tag[:1] in (["attestation"], ["enclava-node-v1"])
         )
 
-    if attestation_tags(a) != attestation_tags(b):
+    if enclava_tags(a) != enclava_tags(b):
         return False
 
     mints_a = set(_get_tag_values(a, "mint"))
@@ -390,7 +419,42 @@ _HTTPS_DNS_ORIGIN = re.compile(
 _enclava_listing_failure: str | None = None
 
 
-def _read_enclava_origins() -> dict[str, str]:
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _unique_listing_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # json.loads normally silently keeps the last of two conflicting claims.
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key in Enclava listing config")
+        obj[key] = value
+    return obj
+
+
+def _parse_enclava_claim(value: Any) -> str | EnclavaNodeClaim:
+    if isinstance(value, str) and _HEX64.fullmatch(value):
+        return value
+    fields = {
+        "release_id": _HEX64,
+        "organization_id": _UUID,
+        "application_id": _UUID,
+        "org_keyring_sha256": _HEX64,
+    }
+    if (
+        not isinstance(value, dict)
+        or value.keys() != fields.keys()
+        or any(
+            not isinstance(value[k], str) or not pattern.fullmatch(value[k])
+            for k, pattern in fields.items()
+        )
+    ):
+        raise ValueError("invalid Enclava release reference or node identity")
+    return EnclavaNodeClaim(**value)
+
+
+def _read_enclava_origins() -> EnclavaOrigins:
     global _enclava_listing_failure
     build_id = os.getenv("ROUTSTR_ENCLAVA_BUILD_ID")
     if not build_id:
@@ -400,14 +464,15 @@ def _read_enclava_origins() -> dict[str, str]:
             raw = handle.read(_MAX_LISTING_BYTES + 1)
         if len(raw) > _MAX_LISTING_BYTES:
             raise ValueError("oversized listing")
-        config = json.loads(raw)
+        config = json.loads(raw, object_pairs_hook=_unique_listing_keys)
         # Config storage survives redeploys. Don't reuse an older image's claim.
         if not isinstance(config, dict) or config.get("build_id") != build_id:
             return {}
         origins = config.get("origins")
         if not isinstance(origins, dict):
             raise ValueError("expected origins map")
-        for origin, event_id in origins.items():
+        claims: EnclavaOrigins = {}
+        for origin, value in origins.items():
             parsed = urlsplit(origin)
             # Accept canonical DNS HTTPS origins (including an optional port),
             # not arbitrary provider paths or URLs containing credentials.
@@ -415,12 +480,11 @@ def _read_enclava_origins() -> dict[str, str]:
                 not _HTTPS_DNS_ORIGIN.fullmatch(origin)
                 or parsed.port == 443
                 or _is_unroutable_url(origin)
-                or not isinstance(event_id, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", event_id)
             ):
-                raise ValueError("invalid origin or event ID")
+                raise ValueError("invalid Enclava origin")
+            claims[origin] = _parse_enclava_claim(value)
         _enclava_listing_failure = None
-        return origins
+        return claims
     except FileNotFoundError:
         _enclava_listing_failure = None
         return {}
@@ -474,7 +538,7 @@ def _resolve_mint_urls() -> list[str] | None:
 async def _sleep_until_next_announcement(
     seconds: float,
     parsed_nsec: str | None,
-    enclava_origins: dict[str, str] | None = None,
+    enclava_origins: EnclavaOrigins | None = None,
 ) -> None:
     """Wake early on a changed NSEC or a newly delivered release mapping.
 
