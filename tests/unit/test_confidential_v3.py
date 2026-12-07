@@ -224,6 +224,50 @@ def test_idle_timeout_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     assert conf.idle_timeout_s({"http": ["1.1"], "h2": H2}) == 900
     monkeypatch.setattr(settings, "confidential_idle_timeout_s", 3)
     assert conf.idle_timeout_s(side) == 10
+    # The smallest sidecar limit served keeps the whole margin: 20 s gives 10.
+    monkeypatch.setattr(settings, "confidential_idle_timeout_s", 900)
+    assert conf.idle_timeout_s({**side, "h2": {**H2, "idle_secs": 20}}) == 10
+    # A block naming no limit is the sidecar's default.
+    no_limit = {k: v for k, v in H2.items() if k != "idle_secs"}
+    assert conf.idle_timeout_s({**side, "h2": no_limit}) == (
+        conf.DEFAULT_SIDECAR_IDLE_S - conf.SIDECAR_IDLE_MARGIN_S
+    )
+
+
+@pytest.mark.parametrize("idle", [19, 10, 0, -1, "300", 20.5, None, True])
+async def test_framing_2_is_not_offered_from_a_sidecar_idle_limit_below_20(
+    monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str], idle: Any
+) -> None:
+    """The node's idle time is at most ``h2.idle_secs - 10`` and at least 10
+    s, which needs ``h2.idle_secs >= 20``. Below that (or not an integer) the
+    node does not offer framing "2" from the sidecar offer, and logs it,
+    rather than shrink the margin; its idle time is then never above the
+    sidecar's limit less the margin, as it never offers that framing."""
+    warned: list[str] = []
+    monkeypatch.setattr(conf.logger, "warning", lambda msg, *a, **k: warned.append(msg))
+    monkeypatch.setattr(conf, "_WARNED", set())
+    side = {"http": ["2", "1.1"], "h2": {**H2, "idle_secs": idle}}
+    offer = await _offer(monkeypatch, side)
+    assert offer["http"] == ["1.1"] and "h2" not in offer
+    assert "h2" not in json.loads(offer["sig_payload"])
+    assert any("idle_secs" in w for w in warned)
+    assert conf.h2_block(side) is None
+    assert conf.sidecar_framings(side) == ["1.1"]
+    # A setup asking for framing "2" from it is refused (``_open_h2_session``
+    # checks ``sidecar_framings``); one that serves only "2" serves nothing.
+    with pytest.raises(conf.OfferRefused):
+        conf.sidecar_framings({"http": ["2"], "h2": {**H2, "idle_secs": idle}})
+
+
+async def test_framing_2_is_offered_from_a_sidecar_idle_limit_of_20(
+    monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str]
+) -> None:
+    monkeypatch.setattr(settings, "confidential_idle_timeout_s", 900)
+    offer = await _offer(
+        monkeypatch, {"http": ["2", "1.1"], "h2": {**H2, "idle_secs": 20}}
+    )
+    assert offer["http"] == ["2", "1.1"] and offer["h2"]["idle_secs"] == 20
+    assert offer["idle_timeout_s"] == 20 - conf.SIDECAR_IDLE_MARGIN_S
 
 
 async def test_offer_lists_images_on_framing_2_only_with_an_images_block(
@@ -1392,10 +1436,15 @@ def test_the_deposit_is_released_when_the_sidecar_socket_ends_unexplained(
 def test_deposit_when_the_node_fails_a_request(
     monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str], http: str
 ) -> None:
-    """Row 6: a request refused with a 5xx is the node's own failure; the
-    connection stays, and if it then ends unused the deposit goes back."""
+    """Row 6: a request refused with a 5xx for a failure of the node's own
+    reservation path; the connection stays, and if it then ends unused the
+    deposit goes back."""
     ledger = _Ledger(
-        monkeypatch, deposit=DEP, reserve_errors={1: RuntimeError("db down")}
+        monkeypatch,
+        deposit=DEP,
+        reserve_errors={
+            1: conf.BillingError("reservation failed", 500, node_fault=True)
+        },
     )
     with _Conn(monkeypatch, http=http) as conn:
         conn.open()
@@ -1404,6 +1453,66 @@ def test_deposit_when_the_node_fails_a_request(
         assert refused["type"] == "request_refused" and refused["status"] == 500
         assert refused["reason"] == "reservation failed"
     assert ledger.calls == ["check", "deposit", "reserve", "release:dep"]
+
+
+# Refusals a request can bring about through what it names: none of them
+# returns the deposit, whatever its status.
+_REQUEST_CAUSED = {
+    "unforeseen": RuntimeError("raised while reading the request"),
+    "unreservable-model": conf.BillingError("model 'm' cannot be reserved now", 503),
+    "credential": conf.BillingError(
+        "the credential could not be checked", 500, credential=True
+    ),
+    "credential-and-fault": conf.BillingError(
+        "x", 503, credential=True, node_fault=True
+    ),
+    "not-served": conf.BillingError("model 'x' is not served confidentially"),
+}
+
+
+@pytest.mark.parametrize("http", ["1.1", "2"])
+@pytest.mark.parametrize("cause", sorted(_REQUEST_CAUSED))
+def test_a_refusal_the_request_brings_about_does_not_return_the_deposit(
+    monkeypatch: pytest.MonkeyPatch,
+    node_identity: tuple[str, str],
+    http: str,
+    cause: str,
+) -> None:
+    """Row 6 needs a failure of the node's own reservation path. A refusal
+    the request caused (its model, parameters, credential), or an exception
+    the node did not foresee, which the request's content may have raised,
+    leaves the connection unused: its deposit is charged (row 12)."""
+    ledger = _Ledger(
+        monkeypatch, deposit=DEP, reserve_errors={1: _REQUEST_CAUSED[cause]}
+    )
+    with _Conn(monkeypatch, http=http) as conn:
+        conn.open()
+        conn.send(_request())
+        assert conn.recv1()["type"] == "request_refused"
+    assert ledger.calls == ["check", "deposit", "reserve", "charge:dep"]
+
+
+def test_a_sidecar_offer_the_node_cannot_fetch_for_a_request_is_its_own_failure(
+    monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str]
+) -> None:
+    """The sidecar offer a request is checked against is unavailable: the
+    node's failure, nothing the request named (row 6)."""
+    ledger = _Ledger(monkeypatch, deposit=DEP)
+    conf._remember_offer(SIG, conf.OfferTerms({}, idle_timeout_s=1))
+
+    async def side() -> dict[str, Any]:
+        raise RuntimeError("sidecar down")
+
+    with _Conn(monkeypatch, http="2") as conn:
+        conn.open()
+        monkeypatch.setattr(cws, "cached_sidecar_offer", side)
+        conn.send(_request())
+        refused = conn.recv1()
+        assert refused["type"] == "request_refused" and refused["status"] == 503
+        closed = conn.recv1()
+    assert closed["type"] == "closed" and closed["reason"] == "idle"
+    assert _deposit(closed) == ("released", "node_failure", DEP)
+    assert ledger.calls == ["check", "deposit", "release:dep"]
 
 
 def test_deposit_when_only_refused_requests_were_sent(
@@ -1423,7 +1532,7 @@ def test_deposit_when_only_refused_requests_were_sent(
     assert ledger.calls == ["check", "deposit", "reserve", "charge:dep"]
 
 
-_NODE_5XX = {1: conf.BillingError("reservation failed", 503)}
+_NODE_5XX = {1: conf.BillingError("reservation failed", 503, node_fault=True)}
 _WALLET_BUSY = {1: conf.BillingError("wallet busy", 503, credential=True)}
 
 

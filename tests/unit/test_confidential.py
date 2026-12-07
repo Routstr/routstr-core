@@ -2439,6 +2439,147 @@ async def test_reserve_uses_the_signed_context_length(billing_db: Any) -> None:
         await conf.release(billing)
 
 
+async def test_reserve_refusals_a_request_can_bring_about_are_not_the_nodes(
+    monkeypatch: pytest.MonkeyPatch, billing_db: Any
+) -> None:
+    """Whatever the request names (its model and that model's catalogue row,
+    its rates, its credential) refuses it without ``node_fault``: only a
+    failure of the node's own reservation path returns a deposit (row 6).
+    Nothing is reserved by any of them."""
+    import routstr.auth as auth_module
+    import routstr.payment.helpers as helpers
+
+    def refused_not_node(exc: Any) -> None:
+        assert exc.value.node_fault is False, exc.value
+
+    # A catalogue model whose context length is bad, under an offer that
+    # signs none for it.
+    conf._remember_offer("ab" * 64, conf.OfferTerms({"ctx-model": dict(RATES)}))
+    billing_db.model.context_length = -5
+    billing_db.model.top_provider.context_length = -5
+    with pytest.raises(conf.BillingError) as exc:
+        await conf.reserve("hk", "ctx-model", 8, "ab" * 64)
+    assert exc.value.status == 503
+    refused_not_node(exc)
+
+    # A model without a context length whose maximum cost cannot be read.
+    billing_db.model.context_length = None
+    billing_db.model.top_provider = None
+    billing_db.model.sats_pricing.max_cost = None
+
+    async def broken_max_cost(*_a: Any, **_k: Any) -> int:
+        raise ValueError("no pricing for this model")
+
+    monkeypatch.setattr(helpers, "get_max_cost_for_model", broken_max_cost)
+    with pytest.raises(conf.BillingError) as exc:
+        await conf.reserve("hk", "ctx-model", 8, "ab" * 64)
+    assert exc.value.status == 503
+    refused_not_node(exc)
+
+    # Rates the reservation cannot be computed from (a signed offer of the
+    # node's, which the request chose by naming the model).
+    conf._remember_offer(
+        "cd" * 64,
+        conf.OfferTerms(
+            {"ctx-model": {"in": math.inf, "cached_in": 1.0, "out": 1.0}},
+            context_lengths={"ctx-model": 1000},
+        ),
+    )
+    with pytest.raises(conf.BillingError) as exc:
+        await conf.reserve("hk", "ctx-model", 8, "cd" * 64)
+    assert exc.value.status == 503
+    refused_not_node(exc)
+
+    # A credential whose check raises something the node did not foresee.
+    async def crashing_bearer(auth: str, session: Any, **_: Any) -> Any:
+        raise ValueError("malformed token")
+
+    monkeypatch.setattr(auth_module, "validate_bearer_key", crashing_bearer)
+    conf._remember_offer(
+        "ef" * 64,
+        conf.OfferTerms({"ctx-model": dict(RATES)}, context_lengths={"ctx-model": 10}),
+    )
+    with pytest.raises(conf.BillingError) as exc:
+        await conf.reserve("hk", "ctx-model", 8, "ef" * 64)
+    assert exc.value.credential is True
+    refused_not_node(exc)
+    assert (await billing_db.key()).reserved_balance == 0
+
+    # A model not served, an unknown offer.
+    for model, sig in (("nope", "ef" * 64), ("ctx-model", "99" * 64)):
+        with pytest.raises(conf.BillingError) as exc:
+            await conf.reserve("hk", model, 8, sig)
+        assert exc.value.status < 500
+        refused_not_node(exc)
+
+
+async def test_reserve_failures_of_the_nodes_own_path_are_marked(
+    monkeypatch: pytest.MonkeyPatch, billing_db: Any
+) -> None:
+    """The reservation write failing, the sidecar offer unavailable, fixed
+    pricing: the node's own failures (``node_fault``). A balance that does
+    not cover the amount is the request's 402."""
+    import routstr.auth as auth_module
+
+    conf._remember_offer(
+        "ab" * 64,
+        conf.OfferTerms({"ctx-model": dict(RATES)}, context_lengths={"ctx-model": 10}),
+    )
+    real_pay = auth_module.pay_for_request
+
+    async def broken_pay(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(auth_module, "pay_for_request", broken_pay)
+    with pytest.raises(conf.BillingError) as exc:
+        await conf.reserve("hk", "ctx-model", 8, "ab" * 64)
+    assert exc.value.status == 500 and exc.value.node_fault is True
+    monkeypatch.setattr(auth_module, "pay_for_request", real_pay)
+
+    with pytest.raises(conf.BillingError) as exc:
+        await conf.reserve("hk", "ctx-model", 4096 * 1000, "ab" * 64)
+    assert exc.value.status == 402 and exc.value.node_fault is False
+
+    async def no_sidecar() -> dict[str, Any]:
+        raise RuntimeError("sidecar down")
+
+    monkeypatch.setattr(conf, "cached_sidecar_offer", no_sidecar)
+    with pytest.raises(conf.BillingError) as exc:
+        await conf.reserve("hk", "ctx-model", 8, "ab" * 64)
+    assert exc.value.status == 503 and exc.value.node_fault is True
+
+    monkeypatch.setattr(settings, "fixed_pricing", True)
+    with pytest.raises(conf.BillingError) as exc:
+        await conf.reserve("hk", "ctx-model", 8, "ab" * 64)
+    assert exc.value.status == 503 and exc.value.node_fault is True
+    # A credential refusal is never the node's, whatever else it says.
+    assert (
+        conf.BillingError("x", 503, credential=True, node_fault=True).node_fault
+        is False
+    )
+
+
+async def test_offer_leaves_out_a_model_with_a_bad_context_length(
+    monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str]
+) -> None:
+    """``reserve`` cannot price a full-context prompt for such a model, so the
+    offer does not list it (a request naming it is refused as not served)."""
+    bad = SimpleNamespace(context_length="many", top_provider=None)
+    good = SimpleNamespace(context_length=8192, top_provider=None)
+    up = _Up("https://api.venice.ai/api/v1")
+    monkeypatch.setattr(conf, "cached_sidecar_offer", _sidecar_v3)
+    monkeypatch.setattr(
+        conf,
+        "offered_models",
+        lambda side: {"b": conf.Candidate(bad, up), "g": conf.Candidate(good, up)},
+    )
+    monkeypatch.setattr(conf, "price_entry", lambda mid, c: dict(RATES))
+    monkeypatch.setattr(settings, "confidential_sidecar_url", "http://127.0.0.1:7443")
+    monkeypatch.setattr(conf, "_LAST_OFFER", {"payload": None, "offer": None})
+    offer = await conf.build_offer()
+    assert set(offer["price_list"]) == {"g"}
+
+
 async def test_offer_lists_no_context_length_for_a_model_without_one(
     monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str]
 ) -> None:

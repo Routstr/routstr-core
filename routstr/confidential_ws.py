@@ -115,6 +115,7 @@ from .confidential import (
     settle_flat,
     sidecar_framings,
     sidecar_headers,
+    sidecar_idle_secs,
     sidecar_last_fetch_failed,
     sign_payload,
     to_ws_url,
@@ -461,8 +462,9 @@ class SessionState:
         # A settlement's billing write failed (or a usage came without an
         # attestation): the node's own failure.
         self.h2_node_failed = False
-        # The node refused a request of this connection with a 5xx and has
-        # accepted none since (cleared by the next ``request_ok``).
+        # The node refused a request of this connection with a 5xx for a
+        # failure of its own (``SetupError.node_fault``) and has accepted
+        # none since (cleared by the next ``request_ok``).
         self.h2_refused_5xx = False
         # The outcome of a deposit released because the setup failed after
         # it was reserved (no slot, the sidecar unreachable).
@@ -511,6 +513,9 @@ class SetupError(Exception):
     fatal = False
     # Refused on the credential the request named (``BillingError.credential``).
     credential = False
+    # A failure of the node's own reservation path (``BillingError.node_fault``):
+    # the only refusal of a request that returns the deposit (row 6).
+    node_fault = False
 
     def __init__(self, status: int, reason: str, detail: Any = None) -> None:
         super().__init__(reason)
@@ -1929,8 +1934,10 @@ async def _open_h2_session(
         raise SetupError(500, "credential check failed") from exc
     state.h2_deposit = deposit
     state.h2_deposit_msat = deposit.reserved_msats if deposit is not None else 0
-    idle = block.get("idle_secs") if block is not None else None
-    if _is_int(idle) and idle > 0:
+    # ``h2_block`` gives a block only with a usable idle limit (at least
+    # ``MIN_SIDECAR_IDLE_S``).
+    idle = sidecar_idle_secs(block) if block is not None else None
+    if idle is not None:
         state.h2_idle_secs = float(idle)
     life = block.get("max_lifetime_s") if block is not None else None
     if _is_int(life) and life > 0:
@@ -1986,7 +1993,9 @@ def _h2_deposit_verdict(state: SessionState, ended: str) -> tuple[bool, str]:
     sidecar's socket was lost (``state.h2_fault``: rows 3, 4, 5); a
     settlement's billing write failed (``node_failure``); the sidecar never
     accepted the setup (``not_started``); the node refused a request with a
-    5xx and accepted none since (``node_failure``); a request reached the
+    5xx for a failure of its own reservation path (``SetupError.node_fault``,
+    never a refusal of what the request names) and accepted none since
+    (``node_failure``); a request reached the
     provider (``request_received``). Charged otherwise:
     the node garbled a key schedule for a connection that carried no request
     (``ended`` says how it ended: ``unused``, ``idle``, ``setup_timeout``; a
@@ -2217,9 +2226,11 @@ def _h2_phase_deadline(state: SessionState, started: float) -> float:
         if state.h2_lifetime is not None:
             deadline = min(deadline, state.h2_lifetime.deadline - SETTLE_GRACE_S)
         return deadline
+    # The sidecar's limit is at least ``MIN_SIDECAR_IDLE_S`` (``h2_block``),
+    # so the margin is never shrunk.
     return state.h2_idle_since + min(
         state.h2_idle_timeout,
-        max(10.0, state.h2_idle_secs - SIDECAR_IDLE_MARGIN_S),
+        state.h2_idle_secs - SIDECAR_IDLE_MARGIN_S,
     )
 
 
@@ -2240,7 +2251,9 @@ async def _h2_reserve(msg: Any, state: SessionState) -> str:
         cap = int(side.get("max_tokens_cap", 4096))
     except Exception as exc:
         logger.warning("confidential ws: sidecar offer unavailable: %s", exc)
-        raise SetupError(503, "confidential sidecar unavailable") from exc
+        unavailable = SetupError(503, "confidential sidecar unavailable")
+        unavailable.node_fault = True
+        raise unavailable from exc
     validate_h2_request(msg, cap, state.h2_n + 1)
     images = msg.get("kind") == "images"
     if images:
@@ -2296,8 +2309,12 @@ async def _h2_reserve(msg: Any, state: SessionState) -> str:
     except BillingError as exc:
         refused = SetupError(exc.status, str(exc), exc.detail)
         refused.credential = exc.credential
+        refused.node_fault = exc.node_fault
         raise refused from exc
     except Exception as exc:
+        # Not one of the reservation path's own failures (those are
+        # ``BillingError`` with ``node_fault``): the request's content may
+        # have brought it about, so it returns no deposit.
         logger.exception("confidential ws: reservation failed")
         raise SetupError(500, "reservation failed") from exc
     state.billing = billing
@@ -2489,14 +2506,17 @@ async def _run_h2_session(
                 except SetupError as exc:
                     state.h2_reserving = False
                     logger.warning("confidential ws: rejecting request: %s", exc)
-                    if exc.status >= 500 and not exc.credential:
-                        # The node's own failure: a connection that then ends
-                        # without a settlement, before another request was
-                        # accepted, gets its deposit back. A 5xx about the
-                        # request's credential (a Cashu token whose mint does
-                        # not answer, the wallet lock its redemption waited
-                        # for) is not: the client chose that credential and
-                        # could otherwise end any connection deposit-free.
+                    if exc.status >= 500 and exc.node_fault and not exc.credential:
+                        # The node's own failure (its database, the sidecar
+                        # offer it could not fetch, its pricing mode): a
+                        # connection that then ends without a settlement,
+                        # before another request was accepted, gets its
+                        # deposit back. A refusal about what the request
+                        # names (its model, parameters, offer, or credential:
+                        # a Cashu token whose mint does not answer, the wallet
+                        # lock its redemption waited for) never does, whatever
+                        # its status: the client chose those and could
+                        # otherwise end any connection deposit-free.
                         state.h2_refused_5xx = True
                     state.h2_refused += 1
                     if not exc.fatal and state.h2_refused > MAX_REFUSED_IN_A_ROW:

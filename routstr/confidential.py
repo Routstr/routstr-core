@@ -112,6 +112,12 @@ DEFAULT_SIDECAR_IDLE_S = 300
 # the connection as idle under a request the client sent in time, which
 # would read as the client abandoning it.
 SIDECAR_IDLE_MARGIN_S = 10
+# The node's idle time is at least ``MIN_IDLE_TIMEOUT_S`` and at most the
+# sidecar's ``h2.idle_secs`` less the margin, so framing "2" needs a sidecar
+# idle limit of at least ``MIN_SIDECAR_IDLE_S``. A sidecar offer below it is
+# not served over framing "2" (the margin is never shrunk to fit).
+MIN_IDLE_TIMEOUT_S = 10
+MIN_SIDECAR_IDLE_S = MIN_IDLE_TIMEOUT_S + SIDECAR_IDLE_MARGIN_S
 MIN_DEFAULT_DEPOSIT_MSAT = 1000
 DEPOSIT_MODEL_ID = "confidential-connection"
 
@@ -192,18 +198,20 @@ def evict_unused_after_s() -> int:
 
 def idle_timeout_s(side: dict[str, Any]) -> int:
     """Seconds without a request in flight after which the node closes a
-    framing-``"2"`` connection: the configured value (at least 10), never
-    above the sidecar's own idle limit when it offers that framing
-    (``side`` is the sidecar offer), less ``SIDECAR_IDLE_MARGIN_S``."""
+    framing-``"2"`` connection: the configured value (at least
+    ``MIN_IDLE_TIMEOUT_S``), never above the sidecar's own idle limit less
+    ``SIDECAR_IDLE_MARGIN_S`` when it serves that framing (``side`` is the
+    sidecar offer). ``h2_block`` serves framing "2" only from a sidecar whose
+    limit is at least ``MIN_SIDECAR_IDLE_S``, so both bounds always hold."""
     try:
-        idle = max(10, int(settings.confidential_idle_timeout_s))
+        idle = max(MIN_IDLE_TIMEOUT_S, int(settings.confidential_idle_timeout_s))
     except (TypeError, ValueError):
         idle = DEFAULT_IDLE_TIMEOUT_S
     block = h2_block(side)
     if block is not None:
-        side_idle = block.get("idle_secs", DEFAULT_SIDECAR_IDLE_S)
-        if _is_int(side_idle) and side_idle > 0:
-            idle = max(10, min(idle, side_idle - SIDECAR_IDLE_MARGIN_S))
+        side_idle = sidecar_idle_secs(block)
+        if side_idle is not None:
+            idle = min(idle, side_idle - SIDECAR_IDLE_MARGIN_S)
     return idle
 
 
@@ -1055,6 +1063,14 @@ def priced_models(
                 problem,
             )
             continue
+        if _has_bad_context_length(getattr(cand, "model", None)):
+            # ``reserve`` cannot price a full-context prompt for it.
+            _warn_once(
+                ("context_length", model_id),
+                "confidential: model %r left out of the offer: invalid context length",
+                model_id,
+            )
+            continue
         entry = usable_price_entry(model_id, cand)
         if entry is not None:
             out[model_id] = (cand, entry)
@@ -1226,14 +1242,47 @@ def sidecar_framings(side: dict[str, Any]) -> list[str]:
         raise OfferRefused("sidecar offer is malformed: http")
     if "2" in http and not isinstance(side.get("h2"), dict):
         raise OfferRefused("sidecar offer is malformed: http lists 2 without h2")
+    if "2" in http and sidecar_idle_secs(side["h2"]) is None:
+        # Too short an idle limit for the node's margin: framing "2" is not
+        # served from this offer at all (``h2_block`` agrees).
+        _warn_once(
+            ("h2_idle_secs", repr(side["h2"].get("idle_secs"))),
+            "confidential: framing 2 not offered: the sidecar's h2.idle_secs "
+            "%r is not an integer of at least %d",
+            side["h2"].get("idle_secs"),
+            MIN_SIDECAR_IDLE_S,
+        )
+        http = [f for f in http if f != "2"]
+        if not http:
+            raise OfferRefused(
+                "sidecar offer serves only framing 2, with h2.idle_secs "
+                f"below {MIN_SIDECAR_IDLE_S}"
+            )
     return list(http)
+
+
+def sidecar_idle_secs(block: dict[str, Any]) -> int | None:
+    """The sidecar's idle limit for a framing-``"2"`` connection (its ``h2``
+    block's ``idle_secs``, ``DEFAULT_SIDECAR_IDLE_S`` when it names none), or
+    ``None`` when it is not an integer of at least ``MIN_SIDECAR_IDLE_S``."""
+    idle = block.get("idle_secs", DEFAULT_SIDECAR_IDLE_S)
+    if not _is_int(idle) or idle < MIN_SIDECAR_IDLE_S:
+        return None
+    return int(idle)
 
 
 def h2_block(side: dict[str, Any]) -> dict[str, Any] | None:
     """The sidecar offer's ``h2`` block while it serves framing ``"2"`` (many
-    sequential requests on one HTTP/2 connection), else ``None``."""
+    sequential requests on one HTTP/2 connection), else ``None``. A block
+    whose idle limit leaves no room for the node's margin
+    (``sidecar_idle_secs``) serves nothing."""
     http, block = side.get("http"), side.get("h2")
-    if isinstance(http, list) and "2" in http and isinstance(block, dict):
+    if (
+        isinstance(http, list)
+        and "2" in http
+        and isinstance(block, dict)
+        and sidecar_idle_secs(block) is not None
+    ):
         return block
     return None
 
@@ -1521,6 +1570,7 @@ class BillingError(Exception):
         status: int = 400,
         detail: Any = None,
         credential: bool = False,
+        node_fault: bool = False,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -1532,6 +1582,13 @@ class BillingError(Exception):
         # caller can bring such a 5xx about at will, so it is no failure of
         # the node's own reservation path.
         self.credential = credential
+        # The refusal is a failure of the node's own reservation path (its
+        # database, the sidecar offer it could not fetch, its pricing mode),
+        # which nothing the request names can bring about. Only such a
+        # refusal returns a connection's deposit (§12.10, ``node_failure``);
+        # a refusal about the request's model, parameters, offer or
+        # credential never does, whatever its status.
+        self.node_fault = node_fault and not credential
 
 
 def _billing_error(exc: HTTPException) -> BillingError:
@@ -1853,6 +1910,8 @@ async def _validate_bearer(auth: str, session: Any, min_cost: int = 0) -> Any:
             min_cost=min_cost,
             wallet_lock_timeout_s=WALLET_LOCK_TIMEOUT_S,
         )
+    except HTTPException:
+        raise
     except WalletBusyError as exc:
         message = "the node's wallet is busy; retry shortly"
         raise BillingError(
@@ -1867,13 +1926,60 @@ async def _validate_bearer(auth: str, session: Any, min_cost: int = 0) -> Any:
             },
             credential=True,
         ) from exc
+    except Exception as exc:
+        # Anything else the check of a caller-chosen credential raises (a
+        # malformed token the parser did not foresee): the credential's
+        # refusal, never the node's failure.
+        logger.warning("confidential: the credential could not be checked: %r", exc)
+        raise BillingError(
+            "the credential could not be checked", 500, credential=True
+        ) from exc
 
 
 def _refuse_fixed_pricing_setup() -> None:
     try:
         refuse_fixed_pricing()
     except FixedPricingRefused as exc:
-        raise BillingError(str(exc), 503) from exc
+        # The node's pricing mode, whatever the request names.
+        raise BillingError(str(exc), 503, node_fault=True) from exc
+
+
+async def _sidecar_offer_for_reservation() -> dict[str, Any]:
+    """The sidecar offer a reservation reads; its absence is the node's."""
+    try:
+        return await cached_sidecar_offer()
+    except BillingError:
+        raise
+    except Exception as exc:
+        logger.warning("confidential: sidecar offer unavailable: %s", exc)
+        raise BillingError(
+            "confidential sidecar unavailable", 503, node_fault=True
+        ) from exc
+
+
+async def _reserve_funds(key: Any, max_cost: int, session: Any) -> Any:
+    """``pay_for_request`` for an amount already computed. Its refusals of
+    the amount (402, an expired key's 403) are the request's; a 5xx it
+    answers, or any failure of the write itself, is the node's own."""
+    from .auth import pay_for_request
+
+    try:
+        return await pay_for_request(key, max_cost, session)
+    except HTTPException as exc:
+        out = _billing_error(exc)
+        out.node_fault = exc.status_code >= 500
+        raise out from exc
+    except Exception as exc:
+        logger.exception("confidential: the reservation could not be written")
+        raise BillingError("reservation failed", 500, node_fault=True) from exc
+
+
+def _unreservable(model_id: str, exc: Exception) -> BillingError:
+    """A model the node cannot compute a reservation for (its catalogue row
+    or rates): a refusal of the model the request named, not the node's
+    failure, so naming such a model never returns a deposit."""
+    logger.warning("confidential: no reservation for model %r: %r", model_id, exc)
+    return BillingError(f"model {model_id!r} cannot be reserved now", 503)
 
 
 async def check_credential(auth: str, offer_sig: str) -> str:
@@ -1981,6 +2087,65 @@ async def reserve_deposit(auth: str, offer_sig: str) -> Billing | None:
         )
 
 
+async def _chat_reservation_msats(
+    model_id: str,
+    cand: Candidate,
+    terms: OfferTerms,
+    rates: dict[str, float],
+    max_tokens: int,
+    session: Any,
+) -> int:
+    """The worst case ``reserve`` holds for a chat request (see there)."""
+    from .payment.helpers import get_max_cost_for_model
+
+    fee, pct = terms.session_fee_msat, terms.rate_surcharge_pct
+    abandon = max(terms.abandon_fee_msat, fee)
+    margin = terms.reserve_margin_tokens
+    # The limit the named offer signed (the client checks the reservation
+    # against it), else the catalogue's: an offer without the field, or a
+    # model it lists none for.
+    limit = terms.context_lengths.get(model_id) or prompt_token_limit(cand.model)
+    if limit is None:
+        if _has_bad_context_length(cand.model):
+            raise BillingError(f"model {model_id!r} has an invalid context length", 503)
+        undiscounted = _undiscounted_max_cost_msats(cand.model)
+        if undiscounted is None:
+            undiscounted = await get_max_cost_for_model(model_id, session, cand.model)
+        # The full maximum (no tolerance discount: the body is opaque),
+        # plus the completion margin, like the context-length branch. The
+        # model's maximum prices the prompt at the input rate; a prompt
+        # the provider bills as cache writes costs more when that rate is
+        # higher, so the maximum is scaled by their ratio. That scales the
+        # completion part too and over-reserves slightly, which is the
+        # safe side: the charge is capped at the reservation. Clients
+        # check the reservation with this exact formula.
+        in_rate = rates["in"]
+        write_rate = rates.get("cache_write", 0.0)
+        ratio = (
+            max(1.0, write_rate / in_rate) if in_rate > 0 and write_rate > 0 else 1.0
+        )
+        max_cost = max(
+            settings.min_request_msat,
+            math.ceil(
+                undiscounted * ratio * (1.0 + pct / 100.0)
+                + margin * rates["out"] / 1000
+            ),
+        )
+    else:
+        max_cost = max(
+            settings.min_request_msat,
+            math.ceil(
+                (
+                    limit * max(rates["in"], rates.get("cache_write", 0.0))
+                    + (max_tokens + margin) * rates["out"]
+                )
+                / 1000
+            ),
+        )
+    max_cost += max(fee, abandon)
+    return int(max_cost)
+
+
 async def reserve(
     auth: str,
     model_id: str,
@@ -2007,12 +2172,10 @@ async def reserve(
     those fees. Everything is frozen from the signed offer ``offer_sig`` names;
     an unknown or expired offer is refused (409).
     """
-    from .auth import pay_for_request
     from .core.db import create_session
-    from .payment.helpers import get_max_cost_for_model
 
     _refuse_fixed_pricing_setup()
-    side = await cached_sidecar_offer()
+    side = await _sidecar_offer_for_reservation()
     cand = offered_models(side).get(model_id)
     if cand is None:
         raise BillingError(f"model {model_id!r} is not served confidentially")
@@ -2038,58 +2201,15 @@ async def reserve(
             key = await _validate_bearer(auth, session)
         except HTTPException as exc:
             raise _credential_error(exc) from exc
-        # The limit the named offer signed (the client checks the reservation
-        # against it), else the catalogue's: an offer without the field, or a
-        # model it lists none for.
-        limit = terms.context_lengths.get(model_id) or prompt_token_limit(cand.model)
-        if limit is None:
-            if _has_bad_context_length(cand.model):
-                raise BillingError(
-                    f"model {model_id!r} has an invalid context length", 503
-                )
-            undiscounted = _undiscounted_max_cost_msats(cand.model)
-            if undiscounted is None:
-                undiscounted = await get_max_cost_for_model(
-                    model_id, session, cand.model
-                )
-            # The full maximum (no tolerance discount: the body is opaque),
-            # plus the completion margin, like the context-length branch. The
-            # model's maximum prices the prompt at the input rate; a prompt
-            # the provider bills as cache writes costs more when that rate is
-            # higher, so the maximum is scaled by their ratio. That scales the
-            # completion part too and over-reserves slightly, which is the
-            # safe side: the charge is capped at the reservation. Clients
-            # check the reservation with this exact formula.
-            in_rate = rates["in"]
-            write_rate = rates.get("cache_write", 0.0)
-            ratio = (
-                max(1.0, write_rate / in_rate)
-                if in_rate > 0 and write_rate > 0
-                else 1.0
-            )
-            max_cost = max(
-                settings.min_request_msat,
-                math.ceil(
-                    undiscounted * ratio * (1.0 + pct / 100.0)
-                    + margin * rates["out"] / 1000
-                ),
-            )
-        else:
-            max_cost = max(
-                settings.min_request_msat,
-                math.ceil(
-                    (
-                        limit * max(rates["in"], rates.get("cache_write", 0.0))
-                        + (max_tokens + margin) * rates["out"]
-                    )
-                    / 1000
-                ),
-            )
-        max_cost += max(fee, abandon)
         try:
-            snapshot = await pay_for_request(key, max_cost, session)
-        except HTTPException as exc:
-            raise _billing_error(exc) from exc
+            max_cost = await _chat_reservation_msats(
+                model_id, cand, terms, rates, max_tokens, session
+            )
+        except BillingError:
+            raise
+        except Exception as exc:
+            raise _unreservable(model_id, exc) from exc
+        snapshot = await _reserve_funds(key, max_cost, session)
         return Billing(
             key.hashed_key,
             model_id,
@@ -2202,11 +2322,10 @@ async def reserve_image(
     session and abandon fees, which the client must have accepted. An unknown
     or expired offer, model or variant is refused (409), like chat.
     """
-    from .auth import pay_for_request
     from .core.db import create_session
 
     _refuse_fixed_pricing_setup()
-    side = await cached_sidecar_offer()
+    side = await _sidecar_offer_for_reservation()
     if images_endpoint(side) is None:
         raise BillingError("this node does not serve confidential images")
     cand = candidate_for(model_id, str(side.get("upstream_host", "")))
@@ -2232,23 +2351,23 @@ async def reserve_image(
         abandon > 0 and accepted_abandon_fee_msat != abandon
     ):
         raise _fee_not_accepted(fee, abandon)
-    suffix = render_image_suffix(
-        model_id,
-        str(terms.images.get("count_key", DEFAULT_IMAGE_COUNT_KEY)),
-        count,
-        terms.images.get("fixed_pins", []),
-        variant.get("pins", []),
-    )
+    try:
+        suffix = render_image_suffix(
+            model_id,
+            str(terms.images.get("count_key", DEFAULT_IMAGE_COUNT_KEY)),
+            count,
+            terms.images.get("fixed_pins", []),
+            variant.get("pins", []),
+        )
+    except Exception as exc:
+        raise _unreservable(model_id, exc) from exc
     async with create_session() as session:
         try:
             key = await _validate_bearer(auth, session)
         except HTTPException as exc:
             raise _credential_error(exc) from exc
         max_cost = per_image * count + max(fee, abandon)
-        try:
-            snapshot = await pay_for_request(key, max_cost, session)
-        except HTTPException as exc:
-            raise _billing_error(exc) from exc
+        snapshot = await _reserve_funds(key, max_cost, session)
         return Billing(
             key.hashed_key,
             model_id,
