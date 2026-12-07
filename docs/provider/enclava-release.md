@@ -67,14 +67,14 @@ has the platform CLI and its login:
 python scripts/enclava_release.py release \
   --image ghcr.io/routstr/core@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
   --origin https://enclava.redsh1ft.com \
-  --relay wss://relay.example
+  --relay wss://relay.example --dry-run
 ```
 
 It observes the origin with `enclava describe --json`, maps the six platform
 facts, reads `provenance_builder_id` from the image's own Sigstore provenance
 (`gh attestation verify` reports the build run as `invocationId`), signs the v2
 content with `~/.enclava/routstr-release-nostr.key`, writes
-`enclava-release-event.json`, and publishes. It prints the origin, image,
+`enclava-release-event.json`. With `--dry-run` it stops there: review the content, then use the printed `publish --release-pubkey … --relay …` command from the same directory to send those exact bytes. Do not rerun `release` to publish a reviewed artifact. Without `--dry-run`, it publishes immediately. It prints the origin, image,
 measurement, runtime class, builder, signer, event ID and content.
 
 Flags that matter:
@@ -83,15 +83,14 @@ Flags that matter:
 | --- | --- |
 | `--dry-run` | sign and print, publish nothing; run this first |
 | `--builder-id URL` | override the provenance lookup with the Actions run that built the image |
-| `--describe-json FILE` | reuse a saved `enclava describe … --json` instead of observing now |
+| `--describe-json FILE` | reuse JSON saved from a live observation of the same origin; historical bundle descriptions are rejected |
 | `--key-file PATH` | sign with a different key (default `~/.enclava/routstr-release-nostr.key`) |
 | `--release-pubkey HEX` | refuse unless the key file holds that pubkey |
 | `--not-after UNIX` | expiry; set it for a record you intend to retire |
 
 The command fails closed on the things that silently corrupt a record: a
 deployment reporting a different `workload.image_digest` than `--image`, a
-missing or malformed platform field, a builder that is not this repository's
-Actions run, or a key that is not the expected signer.
+missing or malformed platform field, a failed or missing evidence authenticity or live-binding check, provenance not signed by the Enclava workflow on `main` (unless `--builder-id` explicitly overrides the lookup), or a key that is not the expected signer.
 
 **Observation is local on purpose.** `enclava describe` needs a platform
 session, and each run describes *one live deployment*. In CI it would mean

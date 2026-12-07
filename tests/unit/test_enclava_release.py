@@ -39,6 +39,20 @@ OBSERVED = {
 def describe_output(image_digest: str = DIGEST) -> dict:
     """The subset of `enclava describe <origin> --json` a release reads."""
     return {
+        "historical": False,
+        "target_origin": ORIGIN,
+        "evidence_authenticity": {
+            "certificate_chain_internally_consistent": True,
+            "report_signature_verifies": True,
+            "vcek_report_binding_verifies": True,
+            "report_data_self_consistent": True,
+            "workload_artifacts_internally_consistent": True,
+            "live_context_matches_bundle": {
+                "target_origin": True,
+                "challenge_nonce": True,
+                "tls_channel_leaf": True,
+            },
+        },
         "workload": {"image_digest": image_digest},
         "amd": {"measurement": OBSERVED["measurement"]},
         "platform": {
@@ -447,12 +461,17 @@ def test_release_reads_the_builder_from_the_image_provenance(
         return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
 
     monkeypatch.setattr(release.subprocess, "run", run)
+    monkeypatch.setenv("ENCLAVA_BUILDER_ID", BUILDER.replace("123456789", "2"))
     monkeypatch.setattr(release.shutil, "which", lambda _name: "/usr/bin/gh")
     release_argv(
         monkeypatch, tmp_path, key, "--describe-json", str(describe), "--dry-run"
     )
     release.main()
     assert calls[0][1:3] == ["attestation", "verify"]
+    assert (
+        calls[0][calls[0].index("--cert-identity") + 1]
+        == "https://github.com/Routstr/routstr-core/.github/workflows/enclava-deploy.yml@refs/heads/main"
+    )
     assert (
         json.loads(Event.from_json(release.ARTIFACT.read_text()).content())["platform"][
             "provenance_builder_id"
@@ -537,3 +556,68 @@ def test_release_refuses_a_key_that_is_not_the_expected_signer(
     with pytest.raises(SystemExit, match="not the expected"):
         release.main()
     assert not release.ARTIFACT.exists()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("historical", True),
+        ("target_origin", "https://other.example"),
+        ("evidence_authenticity.report_signature_verifies", False),
+        ("evidence_authenticity.live_context_matches_bundle.tls_channel_leaf", False),
+        ("evidence_authenticity.live_context_matches_bundle", None),
+    ],
+)
+def test_refuses_unbound_observation(field: str, value: object) -> None:
+    data = describe_output()
+    obj = data
+    *parents, key = field.split(".")
+    for part in parents:
+        obj = obj[part]
+    obj[key] = value
+    with pytest.raises(ValueError):
+        release.prepare_release(
+            f"{IMAGE}@{DIGEST}", ORIGIN, describe=data, builder_id=BUILDER
+        )
+
+
+@pytest.mark.parametrize(
+    "argv", [["publish", "--dry-run"], ["sign", "--image", f"{IMAGE}@{DIGEST}"]]
+)
+def test_refuses_unsupported_flags(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["publisher", *argv])
+    with pytest.raises(SystemExit) as exc:
+        release.main()
+    assert exc.value.code == 2
+
+
+def test_publish_uses_exact_artifact_and_explicit_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event, raw, keys = signed_event(
+        monkeypatch, tmp_path, "--platform-json", str(write_platform(tmp_path))
+    )
+    pubkey = keys.public_key().to_hex()
+    monkeypatch.setenv("ENCLAVA_RELEASE_PUBKEY", "00" * 32)
+    monkeypatch.setenv("ENCLAVA_RELEASE_RELAY", "wss://old.example")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "publisher",
+            "publish",
+            "--release-pubkey",
+            pubkey,
+            "--relay",
+            "wss://new.example",
+        ],
+    )
+    sender = AsyncMock()
+    monkeypatch.setattr(release, "publish", sender)
+    release.main()
+    saved, signer, relay = sender.await_args.args
+    assert saved.id().to_hex() == event.id().to_hex()
+    assert (signer, relay) == (pubkey, "wss://new.example")
+    assert release.ARTIFACT.read_text() == raw

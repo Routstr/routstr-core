@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from datetime import timedelta
@@ -241,8 +242,7 @@ def split_image_ref(value: str) -> tuple[str, str]:
     return image, digest
 
 
-def observe_origin(origin: str, binary: str | None = None) -> dict[str, Any]:
-    """Run the platform CLI locally. This is why observation is not a CI step."""
+def canonical_origin(origin: str) -> str:
     parsed = urlsplit(origin)
     if (
         parsed.scheme != "https"
@@ -253,6 +253,12 @@ def observe_origin(origin: str, binary: str | None = None) -> dict[str, Any]:
         or parsed.fragment
     ):
         raise ValueError("expected a canonical HTTPS origin without path or port")
+    return f"https://{parsed.hostname}"
+
+
+def observe_origin(origin: str, binary: str | None = None) -> dict[str, Any]:
+    """Collect a live observation using the platform CLI."""
+    origin = canonical_origin(origin)
     exe = (
         binary
         or shutil.which("enclava")
@@ -275,7 +281,9 @@ def observe_origin(origin: str, binary: str | None = None) -> dict[str, Any]:
         raise ValueError(f"enclava describe returned invalid JSON: {error}") from None
 
 
-def platform_from_describe(describe: Any, image_digest: str) -> dict[str, str]:
+def platform_from_describe(
+    describe: Any, image_digest: str, origin: str
+) -> dict[str, str]:
     """Map a live observation to the six platform fields, refusing drift.
 
     The observation is evidence about one deployment; it must be the deployment
@@ -284,6 +292,22 @@ def platform_from_describe(describe: Any, image_digest: str) -> dict[str, str]:
     """
     if not isinstance(describe, dict):
         raise ValueError("describe output must be a JSON object")
+    if describe.get("historical") is not False or describe.get(
+        "target_origin"
+    ) != canonical_origin(origin):
+        raise ValueError("expected a live observation of the requested origin")
+    for check in (
+        "certificate_chain_internally_consistent",
+        "report_signature_verifies",
+        "vcek_report_binding_verifies",
+        "report_data_self_consistent",
+        "workload_artifacts_internally_consistent",
+        "live_context_matches_bundle.target_origin",
+        "live_context_matches_bundle.challenge_nonce",
+        "live_context_matches_bundle.tls_channel_leaf",
+    ):
+        if _get(describe, f"evidence_authenticity.{check}") is not True:
+            raise ValueError(f"missing or failed evidence check: {check}")
     observed = _get(describe, DESCRIBE_IMAGE_DIGEST)
     if not isinstance(observed, str) or not re.fullmatch(DIGEST, observed):
         raise ValueError(f"describe output has no {DESCRIBE_IMAGE_DIGEST}")
@@ -326,6 +350,8 @@ def builder_id_from_attestation(image: str, digest: str) -> str:
             f"oci://{image}@{digest}",
             "-R",
             GH_REPOSITORY,
+            "--cert-identity",
+            f"https://github.com/{GH_REPOSITORY}/.github/workflows/enclava-deploy.yml@refs/heads/main",
             "--format",
             "json",
         ],
@@ -374,7 +400,7 @@ def prepare_release(
 ) -> tuple[str, str, dict[str, str]]:
     """Compose the v2 content from one live observation; refuse any drift."""
     image, digest = split_image_ref(image_ref)
-    platform = platform_from_describe(describe, digest)
+    platform = platform_from_describe(describe, digest, origin)
     platform["provenance_builder_id"] = builder_id or builder_id_from_attestation(
         image, digest
     )
@@ -405,7 +431,7 @@ def release_command(args: argparse.Namespace) -> None:
         args.image,
         args.origin,
         describe=_describe_from(args),
-        builder_id=args.builder_id or os.environ.get("ENCLAVA_BUILDER_ID") or None,
+        builder_id=args.builder_id,
         not_after=args.not_after,
     )
     keys = key_from_file(args.key_file)
@@ -432,7 +458,20 @@ def release_command(args: argparse.Namespace) -> None:
 
     relay = args.relay or os.environ.get("ENCLAVA_RELEASE_RELAY")
     if args.dry_run:
-        print("Dry run: not published. Check the content above, then drop --dry-run.")
+        print("Dry run: not published. After review, publish this exact artifact:")
+        print(
+            shlex.join(
+                [
+                    "python",
+                    str(Path(__file__).resolve()),
+                    "publish",
+                    "--release-pubkey",
+                    signing_pubkey,
+                    "--relay",
+                    relay or "wss://YOUR-RELAY",
+                ]
+            )
+        )
         return
     if not relay:
         raise ValueError(
@@ -445,62 +484,37 @@ def release_command(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["release", "sign", "publish"])
-    parser.add_argument(
-        "--image",
-        help="deployed image reference, e.g. ghcr.io/routstr/core@sha256:…",
+    commands = parser.add_subparsers(dest="command", required=True)
+    release = commands.add_parser("release", help="observe and sign a deployment")
+    sign = commands.add_parser("sign", help="sign a pre-composed release")
+    retry = commands.add_parser("publish", help="publish the saved signed artifact")
+    release.add_argument(
+        "--image", required=True, help="deployed image reference by digest"
     )
-    parser.add_argument(
-        "--origin",
-        help="the canonical HTTPS origin whose deployment is observed",
+    release.add_argument(
+        "--origin", required=True, help="canonical HTTPS origin to observe"
     )
-    parser.add_argument(
-        "--builder-id",
-        help=(
-            "the Actions run URL that built the image "
-            "(default: read from the image's Sigstore provenance)"
-        ),
+    release.add_argument(
+        "--builder-id", help="explicitly override the verified build run URL"
     )
-    parser.add_argument(
-        "--key-file",
-        default=DEFAULT_KEY_FILE,
-        help=f"release signing key, nsec or hex (default: {DEFAULT_KEY_FILE})",
+    release.add_argument("--key-file", default=DEFAULT_KEY_FILE)
+    release.add_argument("--describe-json", help="reuse saved live describe JSON")
+    release.add_argument("--enclava-bin", help="enclava CLI path")
+    release.add_argument(
+        "--dry-run", action="store_true", help="sign without publishing"
     )
-    parser.add_argument(
-        "--release-pubkey",
-        help="assert the signing key is this pubkey (default: ENCLAVA_RELEASE_PUBKEY)",
+    for sub in (release, retry):
+        sub.add_argument(
+            "--release-pubkey", help="expected signer (default: ENCLAVA_RELEASE_PUBKEY)"
+        )
+        sub.add_argument("--relay", help="relay URL (default: ENCLAVA_RELEASE_RELAY)")
+    for sub in (release, sign):
+        sub.add_argument("--not-after", type=int, help="v2 expiry in Unix seconds")
+    sign.add_argument(
+        "--platform-json", type=Path, help="pre-composed v2 platform profile"
     )
-    parser.add_argument(
-        "--relay",
-        help="relay to publish to (default: ENCLAVA_RELEASE_RELAY)",
-    )
-    parser.add_argument(
-        "--describe-json",
-        help="use this saved `enclava describe … --json` output instead of observing",
-    )
-    parser.add_argument(
-        "--enclava-bin",
-        help="enclava CLI to run (default: PATH, then ~/.enclava/bin/enclava)",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="sign and print, do not publish",
-    )
-    parser.add_argument(
-        "--platform-json",
-        type=Path,
-        help="sign path only: a pre-composed seven-field platform profile",
-    )
-    parser.add_argument(
-        "--not-after",
-        type=int,
-        help="optional expiry for the v2 record, integer Unix seconds",
-    )
-    parser.add_argument(
-        "--legacy-v1",
-        action="store_true",
-        help="emit the retired v1 record instead (sign path, explicit only)",
+    sign.add_argument(
+        "--legacy-v1", action="store_true", help="sign the retired v1 format"
     )
     args = parser.parse_args()
 
@@ -511,8 +525,8 @@ def main() -> None:
             raise SystemExit(f"error: {error}") from None
         return
 
-    pubkey = os.environ["ENCLAVA_RELEASE_PUBKEY"]
     if args.command == "sign":
+        pubkey = os.environ["ENCLAVA_RELEASE_PUBKEY"]
         if args.legacy_v1 and (args.platform_json or args.not_after is not None):
             parser.error(
                 "--legacy-v1 cannot be combined with --platform-json or --not-after"
@@ -533,8 +547,14 @@ def main() -> None:
         )
         ARTIFACT.write_text(event.as_json() + "\n", encoding="utf-8")
     else:
+        pubkey = args.release_pubkey or os.environ.get("ENCLAVA_RELEASE_PUBKEY")
+        relay = args.relay or os.environ.get("ENCLAVA_RELEASE_RELAY")
+        if not pubkey or not relay:
+            parser.error(
+                "publish requires a release pubkey and relay (flags or environment)"
+            )
         event = Event.from_json(ARTIFACT.read_text(encoding="utf-8"))
-        asyncio.run(publish(event, pubkey, os.environ["ENCLAVA_RELEASE_RELAY"]))
+        asyncio.run(publish(event, pubkey, relay))
         print(f"Acknowledged 8428: {event.id().to_hex()}")
 
 
