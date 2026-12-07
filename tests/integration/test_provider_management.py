@@ -3,6 +3,7 @@ Integration tests for provider management functionality.
 Tests GET /v1/providers/ endpoint for listing and managing providers.
 """
 
+import asyncio
 import json
 import time
 from types import TracebackType
@@ -15,6 +16,7 @@ from nostr_sdk import Keys
 
 from routstr.core.admin import admin_sessions
 from routstr.core.db import UpstreamProviderRow
+from routstr.nostr import discovery
 from routstr.nostr.discovery import _PROVIDERS_CACHE
 from routstr.nostr.sdk import create_signed_event
 
@@ -581,38 +583,64 @@ async def test_providers_endpoint_response_format(
 async def test_providers_endpoint_concurrent_requests(
     integration_client: AsyncClient,
 ) -> None:
-    """Test providers endpoint handles concurrent requests correctly"""
+    url = "https://provider.example"
+    event = _announcement(url)
+    relay_started = asyncio.Event()
+    release_relay = asyncio.Event()
+    all_readers_missed = asyncio.Event()
+    reader_count = 10
+    cache_misses = 0
+    get_cache = discovery.get_cache
 
-    from .utils import ConcurrencyTester
+    async def query_relay(**kwargs: object) -> list[dict[str, Any]]:
+        relay_started.set()
+        await release_relay.wait()
+        return [event]
 
-    mock_events: list[dict[str, Any]] = [
-        {
-            "id": "event1",
-            "content": "Provider: http://concurrent-provider.onion",
-            "created_at": 1234567890,
-        }
-    ]
+    async def observe_cache() -> list[dict[str, Any]]:
+        nonlocal cache_misses
+        cache = await get_cache()
+        if not cache:
+            cache_misses += 1
+            if cache_misses == reader_count:
+                all_readers_missed.set()
+        return cache
 
-    with patch(
-        "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+    with (
+        patch.object(
+            discovery, "_get_discovery_relays", return_value=["wss://relay.example"]
+        ),
+        patch.object(discovery, "get_cache", new=observe_cache),
+        patch.object(
+            discovery, "query_nostr_relay_for_providers", side_effect=query_relay
+        ) as query,
+        patch.object(
+            discovery, "fetch_provider_health", return_value={"status_code": 200}
+        ) as health,
     ):
-        with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
-            mock_fetch.return_value = {"status_code": 200, "json": {"status": "online"}}
+        refresher = asyncio.create_task(discovery.providers_cache_refresher())
+        requests = []
+        try:
+            await asyncio.wait_for(relay_started.wait(), timeout=5)
+            requests = [
+                asyncio.create_task(integration_client.get("/v1/providers/"))
+                for _ in range(reader_count)
+            ]
+            await asyncio.wait_for(all_readers_missed.wait(), timeout=5)
+            release_relay.set()
+            responses = await asyncio.wait_for(asyncio.gather(*requests), timeout=5)
+        finally:
+            refresher.cancel()
+            for request in requests:
+                request.cancel()
+            await discovery.stop_providers_cache_refresh()
+            await asyncio.gather(refresher, *requests, return_exceptions=True)
 
-            # Create concurrent requests
-            requests = [{"method": "GET", "url": "/v1/providers/"} for _ in range(10)]
-
-            tester = ConcurrencyTester()
-            responses = await tester.run_concurrent_requests(
-                integration_client, requests, max_concurrent=5
-            )
-
-            # All should succeed
-            for response in responses:
-                assert response.status_code == 200
-                data = response.json()
-                assert "providers" in data
+    assert query.await_count == 1
+    health.assert_awaited_once_with(url)
+    for response in responses:
+        assert response.status_code == 200
+        assert [item["endpoint_url"] for item in response.json()["providers"]] == [url]
 
 
 @pytest.mark.integration

@@ -387,12 +387,20 @@ async def calculate_discounted_max_cost(
     return finish(max(settings.min_request_msat, adjusted), adjusted)
 
 
+def tool_choice_disables_tools(tool_choice: object) -> bool:
+    return tool_choice == "none" or (
+        isinstance(tool_choice, dict) and tool_choice.get("type") == "none"
+    )
+
+
 def reserved_web_searches(body: dict) -> int:
     """Searches a request's web_search tools may run, for the reservation.
 
-    A tool without a valid ``max_uses`` is uncapped upstream and counts as
-    ``web_search_default_max_uses``.
+    When tools are enabled, a tool without a valid ``max_uses`` counts as
+    ``web_search_default_max_uses`` because it is uncapped upstream.
     """
+    if tool_choice_disables_tools(body.get("tool_choice")):
+        return 0
     tools = body.get("tools")
     if not isinstance(tools, list):
         return 0

@@ -10,7 +10,7 @@ os.environ.setdefault("UPSTREAM_API_KEY", "test")
 
 from routstr.core.terminal_outcomes import TerminalOutcomeContext  # noqa: E402
 from routstr.payment.cost_calculation import CostData  # noqa: E402
-from routstr.upstream.base import BaseUpstreamProvider  # noqa: E402
+from routstr.upstream.base import BaseUpstreamProvider, _parse_sse_events  # noqa: E402
 from routstr.upstream.terminal_outcome_tracking import (  # noqa: E402
     record_x_cashu_terminal_outcome,
 )
@@ -227,7 +227,8 @@ async def _collect_streaming(response: object) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_streaming_includes_cost_sats_in_usage_chunk() -> None:
+@pytest.mark.parametrize("prefix", ["data:", "data: "])
+async def test_streaming_includes_cost_sats_in_usage_chunk(prefix: str) -> None:
     provider = _make_provider()
     cost_data = _make_cost_data(total_msats=7000)
 
@@ -236,9 +237,9 @@ async def test_streaming_includes_cost_sats_in_usage_chunk() -> None:
         "model": "gpt-4o",
         "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
     }
-    content_str = "\n".join([
+    content_str = "\n\n".join([
         'data: {"id":"chatcmpl-123","model":"gpt-4o","choices":[]}',
-        f"data: {json.dumps(usage_chunk)}",
+        f"{prefix}{json.dumps(usage_chunk)}",
         "data: [DONE]",
     ])
 
@@ -261,17 +262,81 @@ async def test_streaming_includes_cost_sats_in_usage_chunk() -> None:
     usage_line = next(
         line for line in full_output.split("\n") if '"usage"' in line and "cost_sats" in line
     )
-    data_json = json.loads(usage_line.lstrip("data: ").strip())
+    data_json = json.loads(usage_line.removeprefix("data:"))
     assert data_json["usage"]["cost_sats"] == 7  # 7000 // 1000
 
 
 @pytest.mark.asyncio
-async def test_streaming_null_usage_chunks_are_skipped() -> None:
+async def test_streaming_multiline_usage_preserves_event_framing() -> None:
+    provider = _make_provider()
+    cost = AsyncMock(return_value=_make_cost_data(total_msats=7000))
+    prefix = ": heartbeat\r\n\r\ndata:42\n\ndata:invalid\r\r"
+    fields = "id: 42\r\nevent: chunk\r\n"
+    middle = ": interleaved comment\r\nretry: 500\r\n"
+    suffix = "\r\ndata:[DONE]"
+    usage = {"prompt_tokens": 10, "completion_tokens": 2}
+    body = (
+        prefix + fields
+        + 'data:{"metadata":\r\n'
+        + middle
+        + 'data: {"usage":{"prompt_tokens":999}}\r\n'
+        + f'data:  ,"model":"real","usage":{json.dumps(usage)}}}\r\n'
+        + suffix
+    )
+
+    with patch.object(provider, "get_x_cashu_cost", new=cost):
+        response = await provider.handle_x_cashu_streaming_response(
+            content_str=body,
+            response=_make_httpx_response(),
+            amount=7000,
+            unit="msat",
+            max_cost_for_model=7000,
+        )
+
+    assert cost.await_args is not None
+    assert cost.await_args.args[0] == {"model": "real", "usage": usage}
+    streamed = "".join(await _collect_streaming(response))
+    start = prefix + fields + "data: "
+    end = "\r\n" + middle + "data:\r\ndata:\r\n" + suffix
+    assert streamed.startswith(start) and streamed.endswith(end)
+    payload = json.loads(streamed[len(start) : -len(end)])
+    assert payload["usage"]["cost_sats"] == 7
+    assert payload["metadata"] == {"usage": {"prompt_tokens": 999}}
+
+
+@pytest.mark.asyncio
+async def test_streaming_mixed_endings_keep_done_event_separate() -> None:
+    provider = _make_provider()
+    body = 'data:{"usage":\rdata:{"prompt_tokens":1}}\n\ndata:[DONE]\n\n'
+
+    with patch.object(provider, "get_x_cashu_cost", new=AsyncMock(return_value=None)):
+        response = await provider.handle_x_cashu_streaming_response(
+            content_str=body,
+            response=_make_httpx_response(),
+            amount=1000,
+            unit="msat",
+            max_cost_for_model=1000,
+        )
+
+    streamed = "".join(await _collect_streaming(response))
+    (_, annotated), (_, done) = _parse_sse_events(streamed)
+    assert json.loads(annotated)["provider"] == "base"
+    assert done == "[DONE]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_event", [
+    'data: {"id":"c","model":"gpt-4o","choices":[{"delta":{"content":"hi"}}],"usage":null}',
+    'data:{"message":\ndata:"warming up"}',
+    'data:{"usage":"pending"}',
+    'data:{"message":{"usage":42}}',
+], ids=["null-usage", "multiline-notice", "scalar-usage", "scalar-message-usage"])
+async def test_streaming_ignores_non_usage_event_before_actual_usage(first_event: str) -> None:
     provider = _make_provider()
     get_cost = AsyncMock(return_value=_make_cost_data(total_msats=200))
     send_refund = AsyncMock(return_value="cashuA_refund_token")
-    content_str = "\n".join([
-        'data: {"id":"c","model":"gpt-4o","choices":[{"delta":{"content":"hi"}}],"usage":null}',
+    content_str = "\n\n".join([
+        first_event,
         'data: {"id":"c","model":"gpt-4o","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}',
         "data: [DONE]",
     ])
@@ -288,12 +353,72 @@ async def test_streaming_null_usage_chunks_are_skipped() -> None:
             max_cost_for_model=10000,
             mint=None,
         )
-        await _collect_streaming(response)
+        streamed = "".join(await _collect_streaming(response))
 
     assert get_cost.await_args is not None
-    assert get_cost.await_args.args[0]["usage"]["prompt_tokens"] == 10
-    assert send_refund.await_args is not None
-    assert send_refund.await_args.args[0] == 9800
+    assert get_cost.await_args.args[0] == {
+        "model": "gpt-4o", "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+    }
+    send_refund.assert_awaited_once_with(9800, "msat", None, request_id=None)
+    assert response.headers["x-cashu"] == "cashuA_refund_token"
+    (_, first), (_, billed), (_, done) = _parse_sse_events(streamed)
+    original = json.loads(_parse_sse_events(first_event)[0][1])
+    first_payload = json.loads(first)
+    assert first_payload.get("usage") == original.get("usage")
+    assert first_payload.get("message") == original.get("message")
+    assert json.loads(billed)["usage"]["cost"]["total_msats"] == 200
+    assert done == "[DONE]"
+
+
+@pytest.mark.asyncio
+async def test_streaming_null_usage_updates_model_for_later_measured_usage() -> None:
+    provider = _make_provider()
+    get_cost = AsyncMock(return_value=None)
+    body = '\n\n'.join([
+        'data:{"model":"model-a"}',
+        'data:{"model":"model-b","usage":null}',
+        'data:{"usage":{"prompt_tokens":10,"completion_tokens":2}}',
+        'data:[DONE]',
+    ])
+
+    with patch.object(provider, "get_x_cashu_cost", new=get_cost):
+        await provider.handle_x_cashu_streaming_response(
+            content_str=body,
+            response=_make_httpx_response(),
+            amount=10000,
+            unit="msat",
+            max_cost_for_model=10000,
+        )
+
+    assert get_cost.await_args is not None
+    assert get_cost.await_args.args[0] == {
+        "model": "model-b", "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+    }
+
+
+@pytest.mark.asyncio
+async def test_streaming_scalar_usage_does_not_reprice_measured_usage() -> None:
+    provider = _make_provider()
+    get_cost = AsyncMock(return_value=None)
+    body = '\n\n'.join([
+        'data:{"model":"model-a","usage":{"prompt_tokens":10,"completion_tokens":2}}',
+        'data:{"model":"model-b","usage":"pending"}',
+        'data:[DONE]',
+    ])
+
+    with patch.object(provider, "get_x_cashu_cost", new=get_cost):
+        await provider.handle_x_cashu_streaming_response(
+            content_str=body,
+            response=_make_httpx_response(),
+            amount=10000,
+            unit="msat",
+            max_cost_for_model=10000,
+        )
+
+    assert get_cost.await_args is not None
+    assert get_cost.await_args.args[0] == {
+        "model": "model-a", "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+    }
 
 
 @pytest.mark.asyncio
@@ -303,7 +428,7 @@ async def test_streaming_non_usage_chunks_unmodified() -> None:
 
     regular_chunk = {"id": "chatcmpl-123", "model": "gpt-4o", "choices": [{"delta": {"content": "hi"}}]}
     usage_chunk = {"id": "chatcmpl-123", "model": "gpt-4o", "usage": {"prompt_tokens": 10}}
-    content_str = "\n".join([
+    content_str = "\n\n".join([
         f"data: {json.dumps(regular_chunk)}",
         f"data: {json.dumps(usage_chunk)}",
         "data: [DONE]",
@@ -358,7 +483,7 @@ async def test_streaming_no_space_error_event_is_not_recorded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_streaming_no_space_lines_keep_existing_billing_parse() -> None:
+async def test_streaming_no_space_lines_are_billed() -> None:
     provider = _make_provider()
     cost = AsyncMock(return_value=None)
     body = 'data:{"usage":{"prompt_tokens":100,"completion_tokens":50}}\n\n'
@@ -374,8 +499,12 @@ async def test_streaming_no_space_lines_keep_existing_billing_parse() -> None:
         )
 
     assert cost.await_args is not None
-    assert cost.await_args.args[0]["usage"] is None
-    assert "".join(await _collect_streaming(response)).strip() == body.strip()
+    assert cost.await_args.args[0]["usage"] == {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+    }
+    streamed = "".join(await _collect_streaming(response)).strip()
+    assert json.loads(streamed[len("data:") :])["provider"] == "base"
 
 
 @pytest.mark.asyncio

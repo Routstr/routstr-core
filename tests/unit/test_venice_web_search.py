@@ -113,6 +113,34 @@ async def test_function_tools_survive_alongside_web_search() -> None:
 
 
 @pytest.mark.asyncio
+async def test_disabled_tools_do_not_enable_venice_search() -> None:
+    provider = VeniceUpstreamProvider(api_key="sk-test")
+    tool_choice = {"type": "none"}
+
+    kwargs = await _dispatch(
+        provider, _body(tools=[WEB_SEARCH_TOOL, FUNCTION_TOOL], tool_choice=tool_choice)
+    )
+
+    assert kwargs["model"] == "openai/deepseek-v4-flash-0731"
+    assert kwargs["tools"] == [FUNCTION_TOOL]
+    assert kwargs["tool_choice"] == tool_choice
+
+
+@pytest.mark.asyncio
+async def test_disabled_search_only_request_skips_domain_validation() -> None:
+    provider = VeniceUpstreamProvider(api_key="sk-test")
+    tool = {**WEB_SEARCH_TOOL, "allowed_domains": ["example.org"]}
+
+    kwargs = await _dispatch(
+        provider, _body(tools=[tool], tool_choice={"type": "none"})
+    )
+
+    assert kwargs["model"] == "openai/deepseek-v4-flash-0731"
+    assert "tools" not in kwargs
+    assert "tool_choice" not in kwargs
+
+
+@pytest.mark.asyncio
 async def test_requests_without_web_search_are_untouched() -> None:
     provider = VeniceUpstreamProvider(api_key="sk-test")
 
@@ -161,7 +189,7 @@ async def test_non_openai_adapter_can_still_handle_search_tool() -> None:
         {
             "type": "web_search_20250305",
             "name": "web_search",
-            "allowed_domains": ["example.com"],
+            "allowed_domains": ["example.org"],
         },
         {"type": "web_search_20250305", "name": "web_search", "blocked_domains": ["x"]},
         {
@@ -176,7 +204,9 @@ def test_constraints_venice_cannot_enforce_are_refused(tool: dict[str, Any]) -> 
     provider = VeniceUpstreamProvider(api_key="sk-test")
 
     with pytest.raises(UpstreamError) as excinfo:
-        provider.adapt_messages_request(_body(tools=[tool]), _model())
+        provider.adapt_messages_request(
+            _body(tools=[tool], tool_choice={"type": "auto"}), _model()
+        )
 
     assert excinfo.value.status_code == 400
     assert excinfo.value.code == "UNSUPPORTED_WEB_SEARCH_OPTION"

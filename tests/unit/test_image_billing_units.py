@@ -172,6 +172,7 @@ def test_a_batch_past_the_reservation_cap_is_refused(body: dict) -> None:
 def test_the_proxy_refuses_an_oversized_batch_on_every_image_upstream() -> None:
     model = _model(UPSCALE_BOOK)
     upstream = MagicMock(base_url="https://api.venice.ai/api/v1")
+    upstream.normalize_image_request_body.side_effect = lambda path, body: body
     for body in ({"prompt": "cat", "n": 11}, {"prompt": "cat", "variants": 11}):
         refused = _price_image_candidate(body, model, upstream, "v1/image/generate")
         assert refused == "n and variants must be at most 10"
