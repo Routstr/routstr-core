@@ -1094,6 +1094,7 @@ async def _proxy(
         model_obj=model_obj,
         path=path,
         pricing_trail=pricing_trail,
+        upstream=candidates[0][1],
     )
 
     check_token_balance(
@@ -1285,6 +1286,7 @@ async def _proxy(
                 model_obj=model_obj,
                 path=path,
                 pricing_trail=candidate_pricing,
+                upstream=upstream,
             )
             if candidate_max > max_cost_for_model:
                 await revert_pay_for_request(

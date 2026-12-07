@@ -10,6 +10,7 @@ class GroqUpstreamProvider(BaseUpstreamProvider):
     """Upstream provider specifically configured for Groq API."""
 
     provider_type = "groq"
+    reads_max_completion_tokens = True
     default_base_url = "https://api.groq.com/openai/v1"
     platform_url = "https://console.groq.com/keys"
     litellm_provider_prefix = "groq/"

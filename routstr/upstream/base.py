@@ -626,6 +626,9 @@ class BaseUpstreamProvider:
 
     supports_anthropic_messages: bool = False
     supports_decisions: bool = False
+    # Whether the upstream's chat/completions applies ``max_completion_tokens``.
+    # Many OpenAI-compatible APIs read only ``max_tokens`` and ignore it.
+    reads_max_completion_tokens: bool = False
     # When None, the prefix is detected from `base_url` at dispatch time
     # (see `get_litellm_provider_prefix`). Subclasses set this to lock the
     # provider regardless of URL.

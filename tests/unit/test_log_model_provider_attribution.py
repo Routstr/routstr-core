@@ -225,6 +225,7 @@ def routing(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         path: str = "",
         *,
         pricing_trail: dict[str, Any] | None = None,
+        upstream: object = None,
     ) -> int:
         return cost
 
