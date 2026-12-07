@@ -709,6 +709,52 @@ def _announcement(url: str) -> dict[str, Any]:
     )
 
 
+@pytest.mark.integration
+async def test_providers_endpoint_keeps_relay_snapshot_outside_sample(
+    integration_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relay_a, relay_b = "wss://a.example", "wss://b.example"
+    urls_a = {f"https://a-{i}.example" for i in range(42)}
+    urls_b = {f"https://b-{i}.example" for i in range(42)}
+    empty = EventQueryResult([], QueryStatus.COMPLETE)
+    results = {
+        relay_a: EventQueryResult(
+            [_announcement(url) for url in urls_a], QueryStatus.COMPLETE
+        ),
+        relay_b: empty,
+    }
+
+    async def query_relay(relay_url: str, **kwargs: object) -> EventQueryResult:
+        return results[relay_url]
+
+    def choose_relay_b_first(providers: list[dict[str, Any]]) -> None:
+        providers.sort(key=lambda provider: provider["endpoint_url"], reverse=True)
+
+    async def listed_urls() -> set[str]:
+        response = await integration_client.get("/v1/providers/")
+        assert response.status_code == 200
+        return {provider["endpoint_url"] for provider in response.json()["providers"]}
+
+    monkeypatch.setattr(discovery.settings, "relays", [relay_a, relay_b])
+    monkeypatch.setattr(discovery, "query_nostr_relay_for_providers", query_relay)
+    monkeypatch.setattr(discovery.random, "shuffle", choose_relay_b_first)
+    with patch.object(
+        discovery, "fetch_provider_health", return_value={"status_code": 200}
+    ):
+        assert await listed_urls() == urls_a
+
+        results[relay_a] = EventQueryResult([], QueryStatus.FAILED)
+        results[relay_b] = EventQueryResult(
+            [_announcement(url) for url in urls_b], QueryStatus.COMPLETE
+        )
+        await discovery.refresh_providers_cache()
+        assert await listed_urls() == urls_b
+
+        results[relay_b] = empty
+        await discovery.refresh_providers_cache()
+        assert await listed_urls() == urls_a
+
+
 class _Relay:
     def __init__(self, events: list[dict[str, Any]]) -> None:
         self.events = events

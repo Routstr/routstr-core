@@ -285,13 +285,8 @@ async def _discover_providers(pubkey: str | None = None) -> _DiscoveredProviders
 
     providers = list(by_endpoint.values())
     random.shuffle(providers)
-    providers = providers[:42]
-    published_endpoints = {p["endpoint_url"] for p in providers}
-    relay_snapshots = {
-        relay: [p for p in snapshot if p["endpoint_url"] in published_endpoints]
-        for relay, snapshot in relay_snapshots.items()
-    }
-    return _DiscoveredProviders(providers, relay_snapshots, has_complete_snapshot)
+    # Keep complete relay snapshots so unsampled providers remain available.
+    return _DiscoveredProviders(providers[:42], relay_snapshots, has_complete_snapshot)
 
 
 def _clear_providers_cache_refresh(task: asyncio.Task[None]) -> None:
