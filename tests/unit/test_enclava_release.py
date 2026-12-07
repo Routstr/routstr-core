@@ -617,7 +617,10 @@ def test_publish_uses_exact_artifact_and_explicit_flags(
     sender = AsyncMock()
     monkeypatch.setattr(release, "publish", sender)
     release.main()
-    saved, signer, relay = sender.await_args.args
+    sender.assert_awaited_once()
+    call = sender.await_args
+    assert call is not None
+    saved, signer, relay = call.args
     assert saved.id().to_hex() == event.id().to_hex()
     assert (signer, relay) == (pubkey, "wss://new.example")
     assert release.ARTIFACT.read_text() == raw

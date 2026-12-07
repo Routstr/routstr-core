@@ -526,7 +526,6 @@ def main() -> None:
         return
 
     if args.command == "sign":
-        pubkey = os.environ["ENCLAVA_RELEASE_PUBKEY"]
         if args.legacy_v1 and (args.platform_json or args.not_after is not None):
             parser.error(
                 "--legacy-v1 cannot be combined with --platform-json or --not-after"
@@ -539,7 +538,7 @@ def main() -> None:
         event = sign_release(
             os.environ["IMAGE_NAME"],
             os.environ["IMAGE_DIGEST"],
-            pubkey,
+            os.environ["ENCLAVA_RELEASE_PUBKEY"],
             os.environ["ENCLAVA_RELEASE_NSEC"],
             platform=platform,
             not_after=args.not_after,
