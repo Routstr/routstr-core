@@ -78,13 +78,27 @@ For each configured origin the node signs two tags in **its own** kind 38421:
 ["enclava-node-v1", origin, organization_id, application_id, org_keyring_sha256]
 ```
 
-The first tag advertises the capability; the second identifies the Enclava
-org/app/keyring the operator claims for that origin. The listing **does not name
-or select a release or release signer**. The client must independently verify a
+The first tag advertises the capability; the second is the operator's
+attribution claim for that origin. `v1` versions this tag's schema; it is not
+the retired v1 kind-8428 release record described in
+[the release format](enclava-release.md).
+
+Clients consume the tuple. The Routstr SDK requires exactly one 5-element
+`enclava-node-v1` tag for the selected origin, validates the org/app UUIDs and
+keyring fingerprint, and rejects the listing (the TEE pin fails closed) if the
+tuple is missing, duplicated, has extra elements, or carries non-canonical
+values. The three values become the expected org/app identity and
+`trusted_org_keyring_sha256` in the verifier policy for the digest the enclave
+attests (SDK: `EnclavaRelease.verifyEnclavaListing`,
+`EnclavaIdentityPolicy.buildEnclavaPolicyForDigest`).
+
+The tuple authorizes nothing on its own. The listing **does not name or select
+a release or release signer**; the client must independently verify a
 [Routstr team release](enclava-release.md) matching the running image and
 verify the fresh channel-bound evidence against both the approved release and
-the operator's claim. No per-node team signature is needed. A non-Enclava HTTP
-or onion endpoint gets neither tag.
+the operator's claim. No per-node team signature is needed. Changing the tuple
+changes the signed event, so the node republishes. A non-Enclava HTTP or onion
+endpoint gets neither tag.
 
 Deploy the intended `IMAGE` by digest. For the listing, use **your Enclava
 deployment**, not image CI or a public Nostr listing. For an existing node,
