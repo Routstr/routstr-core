@@ -908,6 +908,7 @@ def test_a_request_the_node_refuses_leaves_the_connection_and_its_number(
             "n": 1,
             "status": 402,
             "reason": "Insufficient balance",
+            "node_fault": False,
             "detail": detail,
         }
         assert conn.holder["requests"] == []  # never reached the sidecar
@@ -1452,6 +1453,8 @@ def test_deposit_when_the_node_fails_a_request(
         refused = conn.recv1()
         assert refused["type"] == "request_refused" and refused["status"] == 500
         assert refused["reason"] == "reservation failed"
+        # Told to the client, who holds the deposit's outcome to it.
+        assert refused["node_fault"] is True
     assert ledger.calls == ["check", "deposit", "reserve", "release:dep"]
 
 
@@ -1488,8 +1491,53 @@ def test_a_refusal_the_request_brings_about_does_not_return_the_deposit(
     with _Conn(monkeypatch, http=http) as conn:
         conn.open()
         conn.send(_request())
-        assert conn.recv1()["type"] == "request_refused"
+        refused = conn.recv1()
+        assert refused["type"] == "request_refused"
+        assert refused["node_fault"] is False
     assert ledger.calls == ["check", "deposit", "reserve", "charge:dep"]
+
+
+@pytest.mark.parametrize("http", ["1.1", "2"])
+def test_a_database_error_under_a_reservation_is_the_nodes_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    node_identity: tuple[str, str],
+    http: str,
+) -> None:
+    """The node's database failing under a request (a session it could not
+    open, a write that failed) is the node's own failure, whatever the
+    request named: row 6, and the refusal says so (``node_fault``)."""
+    from sqlalchemy.exc import OperationalError
+
+    ledger = _Ledger(
+        monkeypatch,
+        deposit=DEP,
+        reserve_errors={1: OperationalError("select", {}, Exception("locked"))},
+    )
+    with _Conn(monkeypatch, http=http) as conn:
+        conn.open()
+        conn.send(_request())
+        refused = conn.recv1()
+        assert refused["type"] == "request_refused" and refused["status"] == 503
+        assert refused["node_fault"] is True
+    assert ledger.calls == ["check", "deposit", "reserve", "release:dep"]
+
+
+async def test_a_database_error_under_the_credential_check_is_the_nodes_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_validate_bearer``: a database error is the node's (503, ``node_fault``),
+    not a refusal of the credential."""
+    from sqlalchemy.exc import OperationalError
+
+    from routstr import auth
+
+    async def broken(*_a: Any, **_k: Any) -> Any:
+        raise OperationalError("select", {}, Exception("locked"))
+
+    monkeypatch.setattr(auth, "validate_bearer_key", broken)
+    with pytest.raises(conf.BillingError) as err:
+        await conf._validate_bearer("sk-" + "ab" * 32, None)
+    assert err.value.status == 503 and err.value.node_fault and not err.value.credential
 
 
 def test_a_sidecar_offer_the_node_cannot_fetch_for_a_request_is_its_own_failure(
@@ -1509,6 +1557,7 @@ def test_a_sidecar_offer_the_node_cannot_fetch_for_a_request_is_its_own_failure(
         conn.send(_request())
         refused = conn.recv1()
         assert refused["type"] == "request_refused" and refused["status"] == 503
+        assert refused["node_fault"] is True
         closed = conn.recv1()
     assert closed["type"] == "closed" and closed["reason"] == "idle"
     assert _deposit(closed) == ("released", "node_failure", DEP)
@@ -2620,6 +2669,57 @@ async def test_the_idle_time_never_exceeds_the_sidecars(
     assert cws._h2_deadline(st, now - 50) == now + 45 - cws.SIDECAR_IDLE_MARGIN_S
 
 
+async def test_the_first_idle_time_counts_from_the_providers_first_byte() -> None:
+    """A provider's idle timer may run from its handshake: the node counts
+    the connection's first idle time from the provider's first byte
+    (``head_written.since_answer_ms``), so a client that holds
+    ``release_head`` back cannot make the provider's idle close come first
+    (§8.2, §12.10 row 5). Without the figure, from the slot."""
+    loop = asyncio.get_running_loop()
+    for since, expect_from in [(40_000, -40.0), (0, 0.0), (None, "slot"), ("9", "slot"), (True, "slot"), (600_001, "slot")]:
+        st = cws.SessionState()
+        st.h2_slot_at = loop.time() - 100
+        st.h2_idle_timeout, st.h2_idle_secs = 120.0, 300.0
+        frame = {"type": "head_written"}
+        if since is not None:
+            frame["since_answer_ms"] = since
+        out = await cws._on_sidecar_text(json.dumps(frame), None, st)  # type: ignore[arg-type]
+        assert out is not None
+        assert st.h2_idle_since is not None and st.h2_idle_from is not None
+        if expect_from == "slot":
+            assert st.h2_idle_from == st.h2_slot_at, since
+        else:
+            assert abs(st.h2_idle_from - (st.h2_idle_since + expect_from)) < 1e-6, since
+        assert cws._h2_deadline(st, st.h2_slot_at) == st.h2_idle_from + 120
+    # A settlement starts the idle time afresh, from itself.
+    cws._h2_request_done(st)
+    assert st.h2_idle_from == st.h2_idle_since
+
+
+@pytest.mark.parametrize("pending", ["reserving", "queued"])
+async def test_a_provider_close_while_a_request_waits_is_not_row_5(
+    pending: str,
+) -> None:
+    """The session loop keeps no idle deadline while a request of the client
+    waits or is reserved: a reservation the client made slow (a Cashu
+    token whose mint answers late) must not let the provider's idle close
+    release the deposit."""
+    st = cws.SessionState()
+    st.framing = "2"
+    if pending == "reserving":
+        st.h2_reserving = True
+    else:
+        st.h2_requests.put_nowait({"type": "request", "n": 1})
+    closed = {"type": "closed", "reason": "upstream_closed"}
+    await cws._on_sidecar_text(json.dumps(closed), None, st)  # type: ignore[arg-type]
+    assert st.h2_fault is None
+    # Idle, nothing waiting: row 5.
+    st = cws.SessionState()
+    st.framing = "2"
+    await cws._on_sidecar_text(json.dumps(closed), None, st)  # type: ignore[arg-type]
+    assert st.h2_fault == "provider_closed"
+
+
 async def test_request_time_limit_charges_a_released_request(
     monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str]
 ) -> None:
@@ -3415,6 +3515,32 @@ async def test_a_first_request_cut_by_an_eviction_is_released_in_full(
         )
         assert state.h2_unsettled["cost_msats"] == 0
         assert not any(c.startswith("fee:") for c in ledger.calls), ledger.calls
+
+
+async def test_an_evicted_request_without_a_deposit_keeps_the_abandon_fee(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no deposit held (``connection_deposit_msat`` 0) nothing pays for
+    an accepted request an eviction cuts: it keeps the abandon fee, as when
+    its client leaves. Otherwise a client could close its own framing-"1.1"
+    request 1 with a newer setup and pay less than by leaving it."""
+    ledger = _Ledger(monkeypatch, deposit=0, fees=FEES)
+    for framing in ("2", "1.1"):
+        state = cws.SessionState()
+        state.framing, state.sid, state.h2_ready, state.h2_n = framing, SID, True, 1
+        state.billing = await cws.reserve(
+            "sk-x", "test-model", 16, SIG, session_fee_due=True
+        )
+        state.engaged = True
+        cws._evict_for_slot(state, 1)
+        ledger.calls.clear()
+        assert await cws._h2_end_deposit(state, "evicted") is None
+        await cws._finalize(state)
+        out = state.h2_unsettled
+        assert out is not None
+        assert (out["outcome"], out["reason"]) == ("charged", "evicted")
+        assert out["cost_msats"] == max(FEES), out
+        assert any(c.startswith("fee:") for c in ledger.calls), ledger.calls
 
 
 def _const_status(status: str | None) -> Any:

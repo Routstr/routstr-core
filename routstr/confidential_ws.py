@@ -80,6 +80,7 @@ from typing import Any, TypeGuard
 
 import websockets
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy.exc import SQLAlchemyError
 
 from .confidential import (
     FRAMINGS,
@@ -428,6 +429,10 @@ class SessionState:
         # became idle (``head_written`` or the last settlement).
         self.h2_request_at = 0.0
         self.h2_idle_since: float | None = None
+        # Where the idle time counts from: the last settlement, or for the
+        # connection's first idle time the provider's first byte (the head
+        # may have gone out later: ``head_written.since_answer_ms``).
+        self.h2_idle_from: float | None = None
         # The sidecar's idle limit for the connection (the offer's ``h2`` block).
         self.h2_idle_secs = 300.0
         # The lifetime the request in flight's reservation lease was taken on.
@@ -1302,7 +1307,17 @@ async def _on_sidecar_text(
     if kind == "head_written":
         # The connection is open (framing "2": idle; "1.1": request 1 goes
         # on). It stays "unused" until a request reaches the provider.
-        state.h2_idle_since = asyncio.get_running_loop().time()
+        now = asyncio.get_running_loop().time()
+        state.h2_idle_since = now
+        # A provider's idle timer may run from its handshake: a client that
+        # held ``release_head`` back must not make it fire before the
+        # node's own (PROTOCOL-V3.md §8.2, §12.10 row 5). Without the
+        # sidecar's figure, from when the connection took its slot.
+        since = msg.get("since_answer_ms")
+        if isinstance(since, int) and not isinstance(since, bool) and 0 <= since <= 600_000:
+            state.h2_idle_from = now - since / 1000
+        else:
+            state.h2_idle_from = state.h2_slot_at if state.h2_slot_at is not None else now
         state.h2_moved.set()
         return frame
     if kind in ("error", "closed"):
@@ -1313,11 +1328,18 @@ async def _on_sidecar_text(
             if (
                 reason == "upstream_closed"
                 and state.billing is None
+                and not state.h2_reserving
+                and state.h2_requests.empty()
                 and msg.get("after_client_frames") is not True
             ):
                 # The provider closed an idle connection: not the client's
                 # doing. (After control frames of the client on a connection
                 # that carried no request, it may be: the sidecar says so.)
+                # Not while a request of the client waits or is reserved:
+                # the session loop keeps no idle deadline then, and a
+                # reservation the client made slow (a Cashu token whose mint
+                # answers late) would let the provider's idle close come
+                # first.
                 state.h2_fault = state.h2_fault or "provider_closed"
         else:
             fault = _H2_SIDECAR_FAULTS.get(str(msg.get("fault")))
@@ -1809,13 +1831,6 @@ async def _finalize_unsettled(
         # The provider could not be reached or the sidecar failed while
         # the request was open: not the client's doing, nothing is kept.
         reason = state.h2_fault or "sidecar_failure"
-    elif state.h2_evicted and state.h2_settled == 0:
-        # The connection was closed for a newer setup while this, its
-        # first request, was not yet written in full (the node does not
-        # pick a connection with a request in flight, so this is a race).
-        # Not the client's doing: nothing of the request is kept. The
-        # deposit has its own outcome (row 13).
-        reason = "evicted"
     elif state.engaged and _fee(billing, "abandon_fee_msat") > 0:
         # π_WIN never verified, so the upstream never received a complete
         # request, but the sidecar ran the session (armed and never used,
@@ -1823,7 +1838,13 @@ async def _finalize_unsettled(
         # the reservation is released.
         cost = _fee(billing, "abandon_fee_msat")
         outcome = f"charged_abandon_fee:{cost}"
-        reason = "request_abandoned"
+        reason = "evicted" if state.h2_evicted else "request_abandoned"
+    # An evicted connection's request in flight (a framing-"1.1" request 1
+    # still without its ClientHello, ``_request_before_hello``) is paid by
+    # the deposit charged for it (row 13); with no deposit held (an offer
+    # with ``connection_deposit_msat`` 0) it keeps the abandon fee above,
+    # like any request its client left: closing its own connection with a
+    # newer setup must not make a request cheaper than leaving it.
     # Otherwise π_WIN never verified: the upstream never received a complete
     # request. Released in full: the sidecar never accepted it, the deposit is
     # charged for it (row 9, or ``evicted``), or the offer has no abandon fee.
@@ -2193,7 +2214,7 @@ def _h2_request_done(state: SessionState) -> None:
     state.attestation_hash = ""
     state.h2_lifetime = None
     state.h2_settled += 1
-    state.h2_idle_since = asyncio.get_running_loop().time()
+    state.h2_idle_since = state.h2_idle_from = asyncio.get_running_loop().time()
     state.h2_moved.set()
 
 
@@ -2227,8 +2248,10 @@ def _h2_phase_deadline(state: SessionState, started: float) -> float:
             deadline = min(deadline, state.h2_lifetime.deadline - SETTLE_GRACE_S)
         return deadline
     # The sidecar's limit is at least ``MIN_SIDECAR_IDLE_S`` (``h2_block``),
-    # so the margin is never shrunk.
-    return state.h2_idle_since + min(
+    # so the margin is never shrunk. Counted from ``h2_idle_from``: the first
+    # idle time from the provider's first byte, not from the head.
+    idle_from = state.h2_idle_from if state.h2_idle_from is not None else state.h2_idle_since
+    return idle_from + min(
         state.h2_idle_timeout,
         state.h2_idle_secs - SIDECAR_IDLE_MARGIN_S,
     )
@@ -2311,6 +2334,13 @@ async def _h2_reserve(msg: Any, state: SessionState) -> str:
         refused.credential = exc.credential
         refused.node_fault = exc.node_fault
         raise refused from exc
+    except SQLAlchemyError as exc:
+        # The node's database (a session that could not be opened, a write
+        # that failed): the node's own failure, whatever the request named.
+        logger.exception("confidential ws: reservation hit a database error")
+        failed = SetupError(503, "reservation failed")
+        failed.node_fault = True
+        raise failed from exc
     except Exception as exc:
         # Not one of the reservation path's own failures (those are
         # ``BillingError`` with ``node_fault``): the request's content may
@@ -2537,6 +2567,12 @@ async def _run_h2_session(
                         "n": msg.get("n") if isinstance(msg, dict) else None,
                         "status": exc.status,
                         "reason": str(exc),
+                        # Whether this refusal marks the connection for
+                        # §12.10 row 6 (the node's own failure): the client
+                        # holds the deposit's outcome to it.
+                        "node_fault": bool(
+                            exc.status >= 500 and exc.node_fault and not exc.credential
+                        ),
                     }
                     if exc.detail is not None:
                         refused["detail"] = exc.detail

@@ -73,6 +73,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 
 from .core import get_logger
 from .core.settings import settings
@@ -1925,6 +1926,13 @@ async def _validate_bearer(auth: str, session: Any, min_cost: int = 0) -> Any:
                 }
             },
             credential=True,
+        ) from exc
+    except SQLAlchemyError as exc:
+        # The node's database failed under the check: whatever credential
+        # was named, that is the node's own failure (§12.10 row 6).
+        logger.warning("confidential: the credential check hit a database error: %r", exc)
+        raise BillingError(
+            "the node could not check the credential now", 503, node_fault=True
         ) from exc
     except Exception as exc:
         # Anything else the check of a caller-chosen credential raises (a

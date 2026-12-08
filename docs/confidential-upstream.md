@@ -78,8 +78,12 @@ Both use the same messages:
    most it can be charged (an upstream 5xx or a withheld disclosure costs
    exactly this). The request's receipt carries the same `reserved_msats`.
 3. A request the node or the sidecar does not accept is answered with
-   `request_refused {n, status, reason[, detail]}`: nothing is held for it,
-   the connection stays, and the next `request` carries the same `n`. A wrong
+   `request_refused {n, status, reason, node_fault[, detail]}`: nothing is
+   held for it, the connection stays, and the next `request` carries the
+   same `n`. `node_fault: true` marks a 5xx of the node's own reservation
+   path (its database, also under the credential check; the sidecar offer
+   it could not fetch), which releases the deposit if no request is
+   accepted after it (row 6); the clients judge row 6 by this flag alone. A wrong
    `n`, a second request while one is in flight, a second accepted request on
    framing `"1.1"`, or a framing-`"2"` request before `head_written` is a
    protocol error instead: `error`, and the connection ends.
@@ -210,7 +214,8 @@ balance_msats, time}` with `request_outcome_json` (the signed bytes),
 no receipt), `provider_refused` (only from a node before 2026-11-24: the
 session fee of an early provider close; this node never names it),
 `provider_unreachable`, `sidecar_failure`, `request_abandoned` (the abandon
-fee, or released when the deposit is charged for it), `evicted`,
+fee, or released when the deposit is charged for it), `evicted` (released
+when the deposit is charged for it, else the abandon fee),
 `unattested` or `not_started` (the sidecar never accepted it). The clients
 hold each reason to the node's ceiling (`PROTOCOL-V3.md` §12.10; the table
 and its test cases are `crypto/conformance/request-outcome-vectors.json` in
@@ -262,7 +267,7 @@ first matching row:
 | 2 | no session slot, the sidecar unreachable, or it refused the setup | released | `not_started` |
 | 3 | the sidecar reported `fault: "upstream"` (the provider unreachable, `h2` not selected, framing `"2"` withdrawn) | released | `provider_unreachable` |
 | 4 | the sidecar reported `fault: "node"`, or its socket ended without `error` or `closed` | released | `sidecar_failure` |
-| 5 | the provider closed the open, idle connection before any request | released | `provider_closed` |
+| 5 | the provider closed the open, idle connection before any request, with no `request` waiting for or in its reservation | released | `provider_closed` |
 | 6 | the node refused a request of this connection with a 5xx and accepted none after it, or a settlement's billing write failed | released | `node_failure` |
 | 7 | a request was written in full (`body_released`) and never settled | released (the reservation is charged) | `request_received` |
 | 8 | not used since 2026-11-24: an early provider close settles only by a disclosed answer (a settlement), else row 9 | (released, before 2026-11-24) | `provider_refused` |
@@ -395,8 +400,10 @@ signed.
   lease less the 60 s settlement grace); with no request in flight the node
   closes the connection after `idle_timeout_s`
   (`CONFIDENTIAL_IDLE_TIMEOUT_S`, at least 10 s and never more than the
-  sidecar's `h2.idle_secs`), counted from `head_written` or the last
-  settlement, with `{"type":"closed","reason":"idle"}`. After its first
+  sidecar's `h2.idle_secs`), counted from the last settlement or, before
+  the first one, from the provider's first byte (`head_written` less its
+  `since_answer_ms`: a client holding `release_head` back cannot make the
+  provider's idle close come first), with `{"type":"closed","reason":"idle"}`. After its first
   settlement an idle connection holds no reservation.
 - At a time limit the node closes the sidecar's session and hears its last
   frames (5 s) before the money decision, so a `body_released` on its way is
