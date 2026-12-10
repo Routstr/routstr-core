@@ -27,6 +27,37 @@ def test_extract_error_from_json_body() -> None:
     assert error_type == "not_found"
 
 
+def test_extract_error_from_google_list_wrapped_body() -> None:
+    """Google wraps the error envelope in a list."""
+    p = BaseUpstreamProvider("https://api.test.com", "sk-test")
+    body = json.dumps(
+        [
+            {
+                "error": {
+                    "code": 400,
+                    "message": 'Unknown name "store"',
+                    "status": "INVALID_ARGUMENT",
+                }
+            }
+        ]
+    ).encode()
+
+    msg, error_type = p._extract_upstream_error_message(body)
+
+    assert msg == 'Unknown name "store"'
+    assert error_type == "400"
+
+
+def test_extract_error_from_empty_list_body() -> None:
+    """An empty JSON list falls back to the generic message."""
+    p = BaseUpstreamProvider("https://api.test.com", "sk-test")
+
+    msg, error_type = p._extract_upstream_error_message(b"[]")
+
+    assert msg == "Upstream request failed"
+    assert error_type is None
+
+
 def test_extract_error_from_simple_json() -> None:
     """Simple JSON error with direct message key."""
     p = BaseUpstreamProvider("https://api.test.com", "sk-test")

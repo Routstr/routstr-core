@@ -1240,6 +1240,9 @@ class BaseUpstreamProvider:
             return message, upstream_code
         try:
             data = json.loads(body_bytes)
+            # Google wraps the error envelope in a list.
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                data = data[0]
             if isinstance(data, dict):
                 err = data.get("error")
                 if isinstance(err, dict):
