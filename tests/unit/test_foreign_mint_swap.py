@@ -640,16 +640,47 @@ async def test_swap_in_busy_melt_slot_fails_without_consuming_token(
 
 
 @pytest.mark.asyncio
-async def test_swap_in_rejects_replayed_token(
+async def test_swap_in_replays_the_settlement_to_the_key_that_made_it(
     engine: AsyncEngine, session: AsyncSession
 ) -> None:
+    """A retry whose response was lost must get the change back too.
+
+    Answering with only the credited amount would strand the NUT-08 fee reserve
+    on the journal row, where the caller cannot reach it.
+    """
     key = await _make_key(session)
-    foreign = _ForeignWallet()
+    foreign = _ForeignWallet(fee_reserve=5, change_amount=3)
     primary = _PrimaryWallet()
     async with _swap_env(foreign, primary, _token(1000)):
-        await fms.swap_in_and_credit("cashuAonce", key, session)
+        first = await fms.swap_in_and_credit("cashuAonce", key, session)
+        replayed = await fms.swap_in_and_credit("cashuAonce", key, session)
+
+    assert replayed == first
+    assert replayed.change_token is not None
+    assert (replayed.change_amount, replayed.change_unit) == (3, "sat")
+    foreign.melt.assert_awaited_once()
+    primary.mint.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_swap_in_does_not_replay_another_keys_settlement(
+    engine: AsyncEngine, session: AsyncSession
+) -> None:
+    """A token must not be usable to read, or collect, someone else's change."""
+    owner = await _make_key(session)
+    stranger = fms.ApiKey(
+        hashed_key="stranger-key", balance=0, refund_currency="sat"
+    )
+    session.add(stranger)
+    await session.commit()
+
+    foreign = _ForeignWallet(fee_reserve=5, change_amount=3)
+    primary = _PrimaryWallet()
+    async with _swap_env(foreign, primary, _token(1000)):
+        await fms.swap_in_and_credit("cashuAowned", owner, session)
         with pytest.raises(ValueError, match="already spent"):
-            await fms.swap_in_and_credit("cashuAonce", key, session)
+            await fms.swap_in_and_credit("cashuAowned", stranger, session)
+
     foreign.melt.assert_awaited_once()
 
 
