@@ -433,7 +433,7 @@ async def test_post_and_stream_surfaces_shutdown_as_503() -> None:
     assert exc_info.value.status_code == 503
 
 
-def test_prepare_request_body_drops_openai_store_field() -> None:
+def _gemini_provider_and_model() -> tuple[Any, Any]:
     from routstr.upstream.gemini import GeminiUpstreamProvider
 
     provider = GeminiUpstreamProvider(api_key="k")
@@ -441,12 +441,36 @@ def test_prepare_request_body_drops_openai_store_field() -> None:
     model.id = "gemini/gemini-3-flash"
     model.forwarded_model_id = None
     model.canonical_slug = None
+    return provider, model
+
+
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+def test_prepare_request_body_drops_openai_store_field(
+    store: bool, stream: bool
+) -> None:
+    provider, model = _gemini_provider_and_model()
     body = json.dumps(
-        {"model": "gemini-3-flash", "store": False, "messages": []}
+        {"model": "gemini-3-flash", "store": store, "stream": stream, "messages": []}
     ).encode()
     with patch.object(provider, "_apply_reasoning_effort", return_value=False):
-        out = provider.prepare_request_body(body, model)
+        out = provider.prepare_request_body(body, model, include_stream_usage=True)
     assert out is not None
     data = json.loads(out)
     assert "store" not in data
     assert data["model"] == "gemini-3-flash"
+    assert data["stream"] is stream
+
+
+def test_prepare_request_body_without_store_is_untouched() -> None:
+    provider, model = _gemini_provider_and_model()
+    body = json.dumps({"model": "gemini-3-flash", "messages": []}).encode()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        assert provider.prepare_request_body(body, model) == body
+
+
+@pytest.mark.parametrize("body", [None, b"", b"not json", b"[1, 2]"])
+def test_prepare_request_body_passes_through_non_object(body: bytes | None) -> None:
+    provider, model = _gemini_provider_and_model()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        assert provider.prepare_request_body(body, model) == body

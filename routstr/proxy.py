@@ -1270,12 +1270,15 @@ async def _proxy(
         # End that read transaction before waiting on upstream response headers.
         await _finish_read_transaction(session)
 
-    # Tracks request params already removed in response to upstream rejections,
-    # shared across providers so a stripped param stays stripped on failover and
-    # the reactive retry can never loop unboundedly.
-    already_stripped: set[str] = set()
+    # A correction is local to the upstream that rejected the param: each
+    # candidate starts from the client's body, so a fallback that supports the
+    # param still receives it. ``already_stripped`` bounds the retries per
+    # candidate.
+    original_request_body = request_body
 
     for i, (model_obj, upstream) in enumerate(candidates):
+        request_body = original_request_body
+        already_stripped: set[str] = set()
         if i > 0 and request_body_dict:
             # The reservation was sized to the previous candidate's envelope;
             # settlement bills the serving candidate, so a pricier fallback

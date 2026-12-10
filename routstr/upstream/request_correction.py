@@ -205,11 +205,9 @@ def strip_unsupported_param(body: dict, error_message: str) -> tuple[dict, str] 
     overcharge. When the upstream names such a field, decline so the original
     error propagates rather than silently resizing the request's cost.
     """
-    match = (
-        _UNSUPPORTED_PARAM_RE.search(error_message)
-        or _UNSUPPORTED_PARAM_PREFIX_RE.search(error_message)
-        or _UNKNOWN_FIELD_RE.search(error_message)
-    )
+    match = _UNSUPPORTED_PARAM_RE.search(
+        error_message
+    ) or _UNSUPPORTED_PARAM_PREFIX_RE.search(error_message)
     if not match:
         return None
     param = match.group("param")
@@ -226,12 +224,33 @@ def strip_unsupported_param(body: dict, error_message: str) -> tuple[dict, str] 
     return new_body, param
 
 
+# OpenAI bookkeeping fields that never change the response. Only these are
+# dropped on an unknown-field error; a semantic field such as
+# ``response_format`` or ``tools`` surfaces the error instead.
+_UNKNOWN_FIELD_STRIPPABLE = frozenset(
+    {"store", "metadata", "user", "safety_identifier", "prompt_cache_key"}
+)
+
+
+def strip_unknown_field(body: dict, error_message: str) -> tuple[dict, str] | None:
+    """Drop a bookkeeping field Google rejected as an unknown name."""
+    match = _UNKNOWN_FIELD_RE.search(error_message)
+    if not match:
+        return None
+    param = match.group("param")
+    if param not in body or param not in _UNKNOWN_FIELD_STRIPPABLE:
+        return None
+    new_body = {k: v for k, v in body.items() if k != param}
+    return new_body, param
+
+
 # Ordered pipeline of correctors tried on each recoverable rejection.
 # Renaming runs first so a param with a named replacement keeps its value
 # instead of being dropped.
 DEFAULT_CORRECTORS: tuple[Corrector, ...] = (
     rename_unsupported_param,
     strip_unsupported_param,
+    strip_unknown_field,
 )
 
 
