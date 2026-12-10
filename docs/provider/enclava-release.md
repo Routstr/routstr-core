@@ -1,5 +1,9 @@
 # Enclava image release record (kind 8428)
 
+Operators deploying a node should start with
+[Run a node in a confidential enclave](enclava.md). This page is the record
+format and its publication path.
+
 An **8428** is the release team's signed statement that it released a specific
 OCI image for Enclava. It is a regular (non-replaceable) Nostr event, with no
 `d` tag. It is published independently of each node's signed 38421 listing.

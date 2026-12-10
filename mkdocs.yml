@@ -90,6 +90,7 @@ nav:
       - Pricing: provider/pricing.md
       - Advanced Pricing: provider/advanced-pricing.md
       - Discovery: provider/discovery.md
+      - Confidential Enclave (Enclava): provider/enclava.md
       - Tor Support: provider/tor.md
   - Teams (Remote):
       - Overview: teams/index.md
