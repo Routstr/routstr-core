@@ -24,7 +24,7 @@ extra tags in the node's own Nostr listing.
 | | |
 |---|---|
 | Image | `ghcr.io/routstr/core@sha256:…`, built and keyless-signed by this repository's `enclava-deploy.yml` |
-| Runtime | AMD SEV-SNP guest; the platform reports a launch measurement bound to the image digest |
+| Runtime | AMD SEV-SNP guest; the platform reports a launch measurement and a signed descriptor naming the image digest |
 | Origin | `https://<app>.<id>.enclava.run`, or your own domain |
 | Node | normal Routstr node: same dashboard, same wallet, same upstreams |
 | Extra | two tags in your kind-38421 listing, signed by **your** node key |
@@ -41,12 +41,12 @@ extra tags in the node's own Nostr listing.
   image by digest.
 - Optional: a domain you control, if you do not want the platform subdomain.
 - Optional: `cosign`, or the GitHub CLI, if you want to verify the image
-  signature from your own machine (the build's provenance is also reachable with
-  plain `curl`).
+  signature from your own machine. The GitHub CLI needs a GitHub account
+  (`gh auth login`); `cosign` and the plain `curl` read below do not.
 
-You do **not** need a GitHub account. The image is public, its signature and
-provenance are public, and nothing on this page requires authenticating to
-GitHub.
+You do **not** need a GitHub account to deploy or to verify the image with
+`cosign` or `curl`. The image, its signature and its provenance are all public
+reads.
 
 ---
 
@@ -58,6 +58,7 @@ archive for your platform (`enclava-linux-x86_64.tar.gz`,
 `enclava-macos-aarch64.tar.gz`, …) and check it against `SHA256SUMS.txt`:
 
 ```sh
+set -eu
 VERSION=0.1.22
 BASE="https://github.com/enclava-labs/cap/releases/download/v${VERSION}"
 PLATFORM=linux-x86_64          # or macos-aarch64, linux-aarch64, ...
@@ -97,17 +98,24 @@ enclava login --approve-logs    # --approve-logs is what lets you read workload 
 enclava whoami                  # confirm the active organization
 ```
 
-Then create the organization's signing authority and **back it up**:
+Then create the organization's signing authority. `key setup` **requires
+`--backup-out`**: it writes the encrypted recovery backup before it changes any
+remote state, so the backup is not a separate step.
 
 ```sh
-enclava key setup
-enclava key backup              # encrypted recovery-seed export
+enclava key setup --backup-out ~/.enclava/routstr-core-org-backup.json
 ```
 
-`enclava key backup` is the one irreversible step. It is what survives a lost
-laptop: the organization keyring and the deployment keys derive from it. Keep
-the passphrase and the backup file in different places, and do not store either
-on a machine that also holds the deployment's storage password.
+That backup is the one irreversible step. It is what survives a lost laptop: the
+organization keyring and the deployment keys derive from it. Keep the passphrase
+and the backup file in different places, and do not store either on a machine
+that also holds the deployment's storage password.
+
+Re-export later (for example to a second medium) with the required `--out`:
+
+```sh
+enclava key backup --out ~/.enclava/routstr-core-org-backup-2.json
+```
 
 !!! note "Session scope"
     `enclava logs` needs the `apps:logs` scope. `enclava login --approve-logs`
@@ -149,13 +157,16 @@ cosign verify \
   "$IMAGE"
 ```
 
-With the GitHub CLI (no Python toolchain needed):
+With the GitHub CLI — this one needs a GitHub account (`gh auth login`), and no
+Python toolchain:
 
 ```sh
 gh attestation verify "oci://$IMAGE" -R Routstr/routstr-core
 ```
 
-With neither — anonymous registry reads, no account, no token:
+With neither — anonymous registry reads, no account and no token. This path
+reads the attestation, so compare what you see against the expected values
+rather than treating it as a local signature check:
 
 ```sh
 DIGEST="${IMAGE#*@}"
@@ -194,12 +205,22 @@ print(json.load(sys.stdin)["layers"][0]["digest"])')
 curl -sL -H "$AUTH" "https://ghcr.io/v2/routstr/core/blobs/$blob" \
   | python3 -c 'import json,sys
 d=json.load(sys.stdin)
+internal=d["predicate"]["buildDefinition"]["internalParameters"]
 print(d["predicateType"])
-print(d["predicate"]["runDetails"]["builder"]["id"])'
+print(d["predicate"]["runDetails"]["builder"]["id"])
+print(internal["github_workflow_ref"])'
 ```
 
-The last line must name this repository's `enclava-deploy.yml` on `main`. All
-three methods check the same facts, and none of them need a GitHub account.
+The first line is `https://slsa.dev/provenance/v1`. The second is the build run
+(`…/actions/runs/<id>/attempts/<n>`) — an audit trail, not an identity you can
+compare against a constant. **The third line is the one to check:** it must be
+`Routstr/routstr-core/.github/workflows/enclava-deploy.yml@refs/heads/main`, the
+same string you pass to `--signer-subject`. `runDetails.builder.id` is a run URL
+and never names the workflow.
+
+`cosign` and `gh` appraise the signature locally against the identity you give
+them; the `curl` path only reads the public attestation. All three agree on the
+same facts, and only `gh` needs an account.
 
 ---
 
@@ -222,11 +243,14 @@ deploying. Four entries are load-bearing:
 | `[resources] cpu = "1"` | only `"1"` has been observed to negotiate; `"2"` returns `unsupported_cpu_shape` |
 | `[egress] mode = "public_internet"` | the node talks to mints, relays, upstreams and BTC price feeds that cannot be enumerated in advance. `restricted` (the default) blocks all of it. |
 
-!!! danger "[egress] is create-time only"
-    The network posture is fixed when the app is created. Changing it later means
-    **destroy + recreate**. The storage volume and its password can be reused, so
-    `/data` — and therefore the node's npub — survives; the deployment id does
-    not.
+!!! danger "[egress] is create-time only, and getting it wrong costs the volume"
+    The network posture is fixed when the app is created (`create` sends it and
+    later `deploy` calls do not re-send it). Changing it later means
+    **destroy + recreate** — and `destroy` deletes the app's Kubernetes
+    namespace, which deletes its storage volumes. `/data` does **not** survive a
+    destroy, so neither does the node's npub or its wallet. Get `[egress]
+    mode = "public_internet"` right on the first `create`, or accept a new
+    identity.
 
 ---
 
@@ -254,17 +278,53 @@ install -m 600 /dev/null ~/.enclava/routstr-storage-password
 Every restart needs it. Losing it means losing `/data`, which means a **new
 npub** and, with `AUTO_GENERATE_NSEC=true`, a silently minted new identity.
 
+`create` only creates the app; it does not deploy it. The command prints the
+next step (`Next: run enclava deploy …`). Do not deploy yet: the node has to be
+created with logging configured so you can read the password it prints on first
+boot. Steps 6–8 handle that ordering.
+
 ---
 
-## 6. Read the bootstrap password and rotate it
+## 6. Generate a log key, then deploy for the first time
 
-The node generates an admin password on first boot and prints it **once**. It is
-Routstr's own log line, in the workload log — read it with the CLI so the
-plaintext never leaves the enclave's log key:
+The bootstrap admin password is printed **once**, to the node's own stdout, and
+only a scrypt hash is stored. To read it you need a tenant-held log key **before
+the first deploy**: without one, `enclava logs` returns
+`encrypted_logs_required` (501) and the CLI exits without printing anything, so
+you are locked out of `/admin` with no recovery path inside the enclave.
 
 ```sh
-enclava logs --app routstr-core | grep -i admin
+enclava log-key generate --app routstr-core \
+  --key-id routstr-core-logs \
+  --private-key-file ~/.enclava/routstr-core-logs.key
 ```
+
+`--key-id` is required. The private key stays on your machine (the platform
+stores only its public half); back it up with the rest of your secrets, because
+the plaintext log exists nowhere else. A key generated **after** a deployment
+does not retroactively cover it — it applies from the next deploy.
+
+Now deploy. `log-key generate` already registered the key for the app (it
+activates on the next deploy unless you passed `--no-activate`), so the deploy
+command itself takes no log key:
+
+```sh
+enclava deploy --no-input \
+  --image "$IMAGE" \
+  --storage-password-file ~/.enclava/routstr-storage-password
+```
+
+A first password-mode deploy auto-claims the storage volume, so the storage
+password file must already exist (step 5). Then read the password:
+
+```sh
+enclava logs --app routstr-core --log-private-key-file ~/.enclava/routstr-core-logs.key \
+  | grep -i admin
+```
+
+`ENCLAVA_LOG_PRIVATE_KEY_BASE64URL` works instead of the file flag. A session
+created without `--approve-logs` cannot read logs at all; re-run
+`enclava login --approve-logs`.
 
 Sign in at `https://<your-origin>/admin`, then
 **Settings → Admin Settings → Change Admin Password**. Do not run a public node
@@ -300,19 +360,27 @@ record unproxied so renewals keep working.
 the enclave and signs the claim into its own kind-38421. You are not editing
 events by hand, and you do not repeat this on later image deploys.
 
-For each origin you operate, the listing carries two tags:
+For each origin **named in that file**, the listing carries two tags:
 
 ```text
 ["attestation", "enclava-tee", origin]
 ["enclava-node-v1", origin, organization_id, application_id, org_keyring_sha256]
 ```
 
-The first advertises the capability. The second is **your** attribution claim:
-your org, your app, your org keyring fingerprint. It is signed by your node key,
-not by Routstr, and it is not an endorsement by anyone. A client that pins your
-coordinate and origin checks that a fresh proof matches this claim.
+Every origin in the file is also advertised as a `u` endpoint, whatever
+`http_url` says. Only the origins in the file get the tags — so if the node also
+advertises a platform subdomain, an onion URL or a second domain that a client
+might pin, list it too. A TEE client that pins an untagged origin fails closed
+with `ENCLAVA_IDENTITY_MISMATCH`. The simplest safe shape is one origin in the
+file, matching `http_url`.
 
-Get the three values from your own deployment:
+The first tag advertises the capability. The second is **your** attribution
+claim: your org, your app, your org keyring fingerprint. It is signed by your
+node key, not by Routstr, and it is not an endorsement by anyone. A client that
+pins your coordinate and origin checks that a fresh proof matches this claim.
+
+Get the three values from your own deployment — this needs the node from step 6
+to be running and serving the origin you will claim:
 
 ```sh
 ORIGIN=https://your-origin
@@ -324,7 +392,8 @@ enclava describe "$ORIGIN" --json | jq '{
 ```
 
 Confirm them against your Enclava account and org keyring — `describe` reports
-observations, not approval. Then supply the file on deploy:
+observations, not approval. Because §6 already deployed, deliver the listing on a
+later `deploy` (a new digest or the same one) rather than on `create`:
 
 ```sh
 set -eu
@@ -342,19 +411,42 @@ enclava deploy --no-input --image "$IMAGE" \
   --set-file "ROUTSTR_ENCLAVA_LISTING=$listing"
 ```
 
-How it reaches the node: `--set-file` delivers the content into the workload's
-config directory (`/state/.enclava/config/`), not into process environment
-variables, because the platform writes configuration as files. The node polls
-`/state/.enclava/config/ROUTSTR_ENCLAVA_LISTING`, validates it, and republishes
-when it changes — **no restart needed**, including for a file delivered after
-boot.
+How it reaches the node: `--set-file` writes the content into the workload's
+config store, which the platform delivers as a file under
+`/state/.enclava/config/`, not as a process environment variable.
+
+On the node side, the behavior below is what this repository implements and
+tests: the worker polls `/state/.enclava/config/ROUTSTR_ENCLAVA_LISTING`,
+validates it, and republishes when the content changes — **no node restart and
+no hand-edited event**. On the platform side, the store is documented as
+applying a key at the workload's next boot (the CLI prints that note itself:
+*“config values apply to the workload at its next boot … a running app may keep
+using previously-consumed values until then”*). Treat a value delivered after
+boot as taking effect on the next boot unless you have confirmed otherwise for
+your platform release, and the safe default is to deliver the listing with the
+deploy that starts the node.
+
+The store persists across deployments, so you can also add or correct the
+listing later without rebuilding the image — allow for one boot cycle:
+
+```sh
+enclava config set --app routstr-core "ROUTSTR_ENCLAVA_LISTING=$(cat "$listing")"
+```
+
+The platform keeps only the key name, not the value. The inline form above puts
+content in the process argument list, so prefer `--set-file` on a deploy or a
+hosted value file if your shell history is recorded.
 
 Validation is strict and fails closed: `origins` is the only top-level key,
 each entry has exactly the three fields above, UUIDs are lowercase hyphenated,
 the fingerprint is 64 lowercase hex digits, duplicate JSON keys invalidate the
 whole mapping, and an origin must be a canonical public HTTPS origin (no
-credentials, path, trailing slash or default port). A malformed file produces
-**no new claims** rather than a partial one.
+credentials, path, trailing slash or default port). A malformed file never
+yields a partial claim: the node treats the whole mapping as empty and
+republishes **without either tag**. That is a withdrawal, not a no-op — a typo
+silently drops TEE from a live listing on the next announce tick, so re-check
+the tags after any edit. (If the node is left with no endpoint at all it idles
+instead, and the previously published event stays on the relays it reached.)
 
 Config is reusable: an unchanged identity can be reused when the image changes.
 To stop claiming TEE for a node you still advertise, deploy `origins:{}` and
@@ -368,9 +460,27 @@ curl -s https://<your-origin>/v1/info | jq '{npub, http_url}'
 
 Then read its latest kind-38421 from the relays it publishes to and confirm the
 two tags are present, each exactly once, for your origin and with your three
-values. A client does this for you: the Routstr daemon's
-`GET /providers/tee` reports `{ok: true, listingId}` once the signed listing
-validates, or the failing code and reason.
+values:
+
+```sh
+RELAY=wss://relay.routstr.com
+NPUB=$(curl -s https://<your-origin>/v1/info | jq -r .npub)
+nak req -k 38421 -a "$NPUB" "$RELAY" \
+  | jq -c '{created_at, tags: [.tags[] | select(.[0] == "attestation" or .[0] == "enclava-node-v1")]}'
+```
+
+(`nak` is one reader; any Nostr client that returns raw events works.) Each tag
+must appear exactly once. Exactly once matters: the SDK rejects a listing with a
+duplicated tuple, zero tuples, or a tuple with extra elements — it does not take
+the first one it finds.
+
+A client can do this for you, but not with `routstrd providers tee` alone. That
+command reports the **daemon's** mode plus a local check of the pins in its own
+`config.json`; `checkEnclavaPinListing` performs no I/O and no appraisal, and the
+daemon documents that passing it is not a successful live appraisal. It only
+validates an origin you already pinned and that discovery already stored — it
+will not validate an arbitrary origin you name, and it has no CLI subcommand for
+that. Until it does, use the `nak` read above.
 
 ---
 
@@ -380,19 +490,26 @@ Nothing here changes because it is an enclave. Follow
 [Quick Start](quickstart.md) phases 2–4:
 
 - **Back up first.** `/data` holds the SQLite database, the vault key that
-  decrypts the node nsec, the wallet, and the terminal-loss journal. Back it up
-  with the storage password before you configure anything. A lost `/data` is a
-  lost npub and a lost wallet; `AUTO_GENERATE_NSEC=true` will mint a new identity
-  silently rather than warn you.
+  decrypts the node nsec, the wallet, and the terminal-loss journal. The CLI has
+  no export or snapshot command: treat `/data` as backed up only if you can
+  reproduce it outside the enclave (keep your own copy of the storage password
+  and of anything the node cannot regenerate). A lost `/data` is a lost npub and
+  a lost wallet; `AUTO_GENERATE_NSEC=true` will mint a new identity silently
+  rather than warn you.
 - Add an **upstream** (OpenAI, Anthropic, OpenRouter, …) and enable models.
-- Set **`http_url`** to your canonical origin. The listing worker skips
-  publishing until it is set, so a fresh node that never sets it publishes
-  nothing.
+- Set **`http_url`** to your canonical origin. With no listing origins
+  configured, the listing worker publishes nothing until it is set. With a
+  listing file, every origin in that file is advertised regardless — so keep
+  `http_url` equal to the origin you claim, or you advertise an unattested
+  endpoint alongside an attested one.
 - Send **one small paid request** and confirm it debits and settles.
 
-The nsec is not exportable: it is encrypted at rest (`encrypted_nsec` under
-`/data/routstr_secret.key`) and the admin API can only *set* it. Identity
-continuity is exactly volume continuity.
+The admin API redacts the nsec and can only *set* it, but it is not
+unrecoverable: it is stored as `encrypted_nsec` in the database, encrypted with
+the vault key at `/data/routstr_secret.key`. `scripts/reveal_nsec.py` decrypts it
+when given that key. So the nsec survives exactly as long as `/data` does —
+identity continuity is volume continuity, and the vault key is the thing to
+protect.
 
 ---
 
@@ -429,10 +546,17 @@ required fact is `INCONCLUSIVE`, never a pass.
 ## 11. What this does and does not prove
 
 **Proves.** That the TLS connection terminates in a SEV-SNP guest whose launch
-measurement commits to a particular image digest; that the image digest is the
-one this repository built in a pinned GitHub Actions workflow (cosign + SLSA);
-that the guest's policy is not in debug mode and meets the TCB floor you pinned;
-and that the origin's own node key signed the org/app/keyring claim you see.
+measurement matches the one you pinned, and whose signed deployment descriptor
+names a particular image digest; that this image digest is the one this
+repository built in a pinned GitHub Actions workflow (cosign + SLSA, matching the
+`--signer-subject` identity); that the guest's policy is not in debug mode and
+meets the TCB floor you pinned; and that the origin's own node key signed the
+org/app/keyring claim you see.
+
+The measurement and the digest are **independent** committed values, pinned
+separately: `amd.allowed_measurements` holds the 48-byte SNP launch measurement,
+while the image is bound by `target.image_digests` plus `supply_chain.image_policy`
+against the signed descriptor. Do not read either as proving the other.
 
 **Does not prove.** That the node is honest about model pricing, that its
 upstream serves what it claims, that the operator will pay out, or that the
@@ -482,14 +606,18 @@ Auto-unlock is not available; `enclava auto-unlock enable` refuses by design.
 ### Logs
 
 ```sh
-enclava logs --app routstr-core
+enclava logs --app routstr-core \
+  --log-private-key-file ~/.enclava/routstr-core-logs.key
 ```
 
-Hosted log encryption uses a per-app key. `enclava log-key generate` creates a
-tenant-held private key and registers only its public half;
-`enclava log-key list` shows what is registered, `select` picks the key for
-future deploys, and `revoke` retires one. The plaintext log does not exist
-anywhere else, so back up the private key with the rest of your secrets.
+`enclava logs` has no key of its own: it needs either that flag or
+`ENCLAVA_LOG_PRIVATE_KEY_BASE64URL`. Hosted log encryption uses a per-app key.
+`enclava log-key generate --key-id <ID>` creates a tenant-held private key and
+registers only its public half; `log-key list` shows what is registered,
+`select --key-id <ID>` picks the key for future deploys, and `revoke --key-id
+<ID>` retires one. The plaintext log does not exist anywhere else, so back up the
+private key with the rest of your secrets. A key rotated after a deployment only
+takes effect for the log lines written from the next deploy onward.
 
 ### Upgrading the image
 
@@ -500,7 +628,8 @@ enclava deploy --no-input --image ghcr.io/routstr/core@sha256:<new digest> \
 
 `/data` is preserved, so the node keeps its npub and wallet. Your listing config
 does not need to change. Redeploying by digest — rather than by tag — is what
-keeps the evidence honest.
+keeps the evidence honest. A new digest normally needs a new team-signed
+kind-8428 record before a TEE-required client will accept it (see §11).
 
 ### Diagnostics worth knowing
 
@@ -511,12 +640,16 @@ keeps the evidence honest.
 | node locked after a restart | storage is password-encrypted: run `enclava unlock` |
 | `Published listing announcement to 0/3 relays` | egress is `restricted` (create-time), or relays are unreachable |
 | `[Errno 101] Network is unreachable` from upstream calls | same: egress posture |
-| `portable_verification_material_unavailable` on create | the image is unsigned or the `--signer-subject` does not match its Fulcio identity |
+| `cosign_verification_failed` on deploy | the image is unsigned, or the pinned `--signer-subject` is not its Fulcio identity |
+| `portable_verification_material_unavailable` on deploy | the signature verified but its portable attestation material is missing — typically a build that did not push the index-bound provenance |
+| `enclava logs` prints `encrypted_logs_required` and exits | no encrypted log key was registered for the app; the first-boot admin password is unrecoverable, start over with a log key (§6) |
+| `enclava logs` fails with `missing_scope` | the session lacks `apps:logs`; run `enclava login --approve-logs` |
 | client refuses with `ENCLAVA_RELEASE_NOT_FOUND` | no kind-8428 record from the pinned signer matches your `(digest, measurement)` |
 | client refuses with `ENCLAVA_ATTESTATION_REJECTED` | appraisal failed — a proxy/CDN terminating TLS in front of the enclave, a changed platform release, or a policy older than the deployment |
 | client refuses with `ENCLAVA_POLICY_MISMATCH` | the attested digest or measurement is not what the client's record pins |
 | client refuses with `tee_requires_restart` (409) | the client's on-disk pins changed after it loaded its trust; restart the client |
-| node publishes nothing | `http_url` unset, or no reachable endpoint |
+| node publishes nothing | no `http_url` **and** no listing origins, or no reachable endpoint |
+| listing lost its two tags after an edit | the listing file was rejected as a whole; the node republished without either tag |
 | new npub after a restart | `/data` was lost or the storage password changed |
 
 ---

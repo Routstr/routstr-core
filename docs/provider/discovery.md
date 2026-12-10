@@ -151,9 +151,14 @@ keys invalidate the entire mapping rather than signing a partial claim.
 The node reads only the public `ROUTSTR_ENCLAVA_LISTING` file under
 `/state/.enclava/config`. It never fetches an advertised URL or substitutes
 values for the operator. The worker polls for config delivered after boot and
-signs changes automatically — **no restart, and no manual event editing**. An
+signs changes automatically — **no node restart, and no manual event editing**
+(the platform's config store applies a key at the workload's next boot, so allow
+one boot cycle for a value delivered to a running app). An
 unchanged node identity config can be reused when the image changes, so this is
-a first-deploy step, not a per-deploy one. Missing/invalid config produces no new Enclava claims.
+a first-deploy step, not a per-deploy one. Missing/invalid config produces no new
+Enclava claims — and because the invalid mapping is treated as empty, the next
+announcement omits both tags, so an edit that fails validation retracts a live
+claim rather than leaving it in place.
 To stop claiming TEE
 for a node that will still be advertised, deploy `origins:{}` with a regular
 HTTP/onion endpoint configured. As with any ordinary node, if no endpoints
