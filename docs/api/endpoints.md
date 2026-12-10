@@ -631,6 +631,64 @@ token. The change fields are omitted when the mint returns no change. Change is
 only returned when the swap completes within the request (HTTP 200); a swap
 that answers 409 and is finished later by the node does not return change.
 
+Replaying a token this key already deposited is answered from the ledger with
+the same `msats` — and, for a foreign-mint deposit, the same `change_token` —
+instead of being refused as already spent. Replaying a token from a **different**
+key is still refused.
+
+### Check a Top-Up's Outcome
+
+Did this node credit this deposit, and to which key? Use this after a deposit
+whose response was lost (timeout, dropped connection, cancelled request).
+
+```http
+POST /v1/balance/topup/status
+Authorization: Bearer sk-...
+Content-Type: application/json
+```
+
+`/v1/wallet/topup/status` is a deprecated alias.
+
+**Request Body:**
+
+```json
+{
+  "cashu_token": "cashuAeyJ0..."
+}
+```
+
+**Response:**
+
+```json
+{
+  "status": "credited",
+  "api_key": "sk-abc...",
+  "credited_msats": 5000000,
+  "credited_at": 1770000000
+}
+```
+
+| `status` | What the caller may conclude |
+|----------|------------------------------|
+| `credited` | This deposit credited this key. The fields above are its receipt. Do not deposit again and do not reclaim the token. |
+| `pending` | The node has a matching operation with no final receipt yet. Keep your recovery state and ask again; do not deposit again. |
+| `ambiguous` | The node has a matching record that does not prove either outcome. Keep your recovery state and let the node's reconciliation finish. |
+| `not_seen` | No record is visible **for this key, now**. This is not proof that nothing was dispatched, that the token is unspent, or that no deposit was credited elsewhere. |
+
+The query is read-only: it never redeems, credits, refunds or contacts the mint,
+and the status of an undeposited token is unaffected by asking. It is scoped to
+the credential presented — a `sk-` key or a `cashu` token — so a token cannot be
+used to read another key's deposits.
+
+The answer is exact-token only: the same serialized string that was submitted to
+`POST /topup`, minus whitespace. An equivalent re-encoding of the same proofs is
+a different token for this query, and a deposit this node recorded before row
+ids were derived from the token answers `not_seen`. Both cases are why
+`not_seen` is not evidence of non-payment.
+
+A node that does not implement this endpoint answers `404`/`405`; treat that as
+"unsupported", not as `not_seen`, and fall back to the mint's proof states.
+
 ### Refund Balance
 
 Pay out the current balance. The key remains valid at zero balance and can be topped up again. The payout goes to a Lightning address when one is given (in the request or stored on the key), otherwise a Cashu token is returned.

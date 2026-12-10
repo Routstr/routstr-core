@@ -174,7 +174,11 @@ async def test_topup_with_spent_token(  # type: ignore[no-untyped-def]
     testmint_wallet: Any,
     db_snapshot,
 ) -> None:
-    """Test topping up with an already spent token"""
+    """Replaying a deposit answers with its original receipt, exactly once.
+
+    A client that retries after losing the response must not be told "spent"
+    (it cannot tell that from "never credited") and must not be credited twice.
+    """
 
     # Generate and use a token
     amount = 300
@@ -185,23 +189,52 @@ async def test_topup_with_spent_token(  # type: ignore[no-untyped-def]
         "/v1/wallet/topup", params={"cashu_token": token}
     )
     assert response.status_code == 200
+    first_msats = response.json()["msats"]
 
     # Capture state after first use
     await db_snapshot.capture()
 
-    # Try to use the same token again - should fail
+    # Replay the same token - answered from the ledger, not from the mint
     response = await authenticated_client.post(
         "/v1/wallet/topup", params={"cashu_token": token}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["msats"] == first_msats
+
+    # Verify no additional balance changes
+    diff = await db_snapshot.diff()
+    assert len(diff["api_keys"]["modified"]) == 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_topup_with_spent_token_from_another_key_still_fails(  # type: ignore[no-untyped-def]
+    integration_client: AsyncClient,
+    authenticated_client: AsyncClient,
+    testmint_wallet: Any,
+    create_api_key,
+) -> None:
+    """A token must not be replayed by a key that did not make the deposit."""
+    amount = 200
+    token = await testmint_wallet.mint_tokens(amount)
+    assert (
+        await authenticated_client.post(
+            "/v1/wallet/topup", params={"cashu_token": token}
+        )
+    ).status_code == 200
+
+    other_key, _ = await create_api_key(integration_client, testmint_wallet, 50)
+    response = await integration_client.post(
+        "/v1/wallet/topup",
+        params={"cashu_token": token},
+        headers={"Authorization": f"Bearer {other_key}"},
     )
 
     assert response.status_code == 400
     detail = response.json()["detail"]
     message = detail["error"]["message"] if isinstance(detail, dict) else detail
     assert "spent" in message.lower()
-
-    # Verify no additional balance changes
-    diff = await db_snapshot.diff()
-    assert len(diff["api_keys"]["modified"]) == 0
 
 
 @pytest.mark.integration
@@ -292,11 +325,21 @@ async def test_transaction_history_tracking(  # type: ignore[no-untyped-def]
     # Verify token is tracked as spent in testmint wallet
     assert len(testmint_wallet.spent_tokens) > 0
 
-    # Try to reuse - should fail
+    # Reusing it reaches the ledger first, so the same key gets its receipt
+    # back instead of a "spent" error it cannot interpret.
     response = await authenticated_client.post(
         "/v1/wallet/topup", params={"cashu_token": token}
     )
-    assert response.status_code == 400
+    assert response.status_code == 200
+    assert response.json()["msats"] == 250 * 1000
+
+    # The mint-side refusal is still what any other key gets.
+    other = await integration_client.post(
+        "/v1/wallet/topup",
+        params={"cashu_token": token},
+        headers={"Authorization": "Bearer sk-" + "0" * 64},
+    )
+    assert other.status_code in (400, 401)
 
 
 @pytest.mark.integration

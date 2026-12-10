@@ -316,6 +316,65 @@ async def _prior_swap_for_token(token_hash: str) -> CashuSwap | None:
         return result.first()
 
 
+def _credited_msats(swap: CashuSwap) -> int:
+    return swap.destination_amount * (1000 if swap.destination_unit == "sat" else 1)
+
+
+async def _replay_prior_credit(prior: CashuSwap, key: ApiKey) -> SwapInResult:
+    """Re-answer a deposit this key already completed, change included.
+
+    A client that lost the response to a cross-mint top-up retries the same
+    token. Answering with only the credited amount would drop the NUT-08 fee
+    reserve change stored on the journal row, which the caller cannot get any
+    other way. Only the key that made the deposit is answered; anyone else
+    still gets "already spent", so a token cannot be replayed to read another
+    key's settlement.
+    """
+    if prior.api_key_hashed_key != key.hashed_key:
+        raise ValueError("Cashu token already spent")
+    credited = _credited_msats(prior)
+    change_token = prior.change_token
+    change_amount = 0
+    change_unit: str | None = None
+    if change_token:
+        # The journal stores the change token, not its amount, so read the
+        # amount back out of the token itself instead of guessing.
+        try:
+            # Imported here, not taken from this module's namespace: the swap
+            # path patches that name in tests and elsewhere, and decoding a
+            # genuine stored token must not run through a patched decoder.
+            from cashu.wallet.helpers import (
+                deserialize_token_from_string as _decode_change_token,
+            )
+
+            change = _decode_change_token(change_token)
+            change_amount = int(change.amount)
+            change_unit = str(change.unit)
+        except Exception as error:
+            # Still answer the credit: the caller keeps the token it already
+            # holds, and a change it cannot parse is logged for the operator.
+            logger.error(
+                "Stored swap change token could not be decoded for a replay",
+                extra={"swap_id": prior.id, "error": str(error)},
+            )
+    logger.info(
+        "Cross-mint swap already credited; replaying its settlement",
+        extra={
+            "event": "cashu_swap_replayed",
+            "swap_id": prior.id,
+            "key_hash": key.hashed_key[:8],
+            "credited_msats": credited,
+            "has_change": bool(change_token),
+        },
+    )
+    return SwapInResult(
+        credited_msats=credited,
+        change_token=change_token,
+        change_amount=change_amount,
+        change_unit=change_unit,
+    )
+
+
 def _raise_for_prior_swap(prior: CashuSwap) -> None:
     if prior.status in SWAP_OPEN_STATUSES:
         raise SwapPendingError("A swap for this token is already in progress")
@@ -447,6 +506,8 @@ async def swap_in_and_credit(
     token_hash = hashlib.sha256(cashu_token.encode()).hexdigest()
     prior = await _prior_swap_for_token(token_hash)
     if prior is not None:
+        if prior.status == "credited":
+            return await _replay_prior_credit(prior, key)
         _raise_for_prior_swap(prior)
 
     source_amount = int(token_obj.amount)
@@ -457,6 +518,8 @@ async def swap_in_and_credit(
         # the unique token hash below closes it across worker processes.
         prior = await _prior_swap_for_token(token_hash)
         if prior is not None:
+            if prior.status == "credited":
+                return await _replay_prior_credit(prior, key)
             _raise_for_prior_swap(prior)
 
         source_wallet = await get_wallet(source_mint, source_unit, load=False)

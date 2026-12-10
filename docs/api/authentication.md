@@ -113,12 +113,30 @@ Content-Type: application/json
 
 Response:
 {
-  "old_balance": 8546,
-  "added_amount": 5000,
-  "new_balance": 13546,
-  "transaction_id": "txn_789"
+  "msats": 5000000
 }
 ```
+
+If the response is lost, ask rather than retry blindly:
+
+```bash
+POST /v1/wallet/topup/status
+Authorization: Bearer sk-...
+
+{ "cashu_token": "cashuAeyJ0b2tlbiI6W3..." }
+
+Response:
+{
+  "status": "credited",
+  "api_key": "sk-abc...",
+  "credited_msats": 5000000,
+  "credited_at": 1770000000
+}
+```
+
+`status` is `credited`, `pending`, `ambiguous` or `not_seen`. Only `credited`
+is a receipt; `not_seen` means no record for this key now, not that the token is
+unspent. See [Endpoints](endpoints.md#check-a-top-ups-outcome).
 
 ### List Transactions
 

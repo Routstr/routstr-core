@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Answer "did my top-up land?" from the ledger instead of leaving the client to
+  guess. A deposit whose response is lost is the one case a client cannot
+  resolve on its own: retrying risks a double charge, and the mint's "already
+  spent" cannot be told apart from "never credited". New
+  `POST /v1/balance/topup/status` (alias `/v1/wallet/topup/status`, matching the
+  deprecated deposit path) reports `credited` with the key, amount and time the
+  deposit actually recorded; `pending`/`ambiguous` while the node holds a
+  matching operation without a receipt; and `not_seen` for a miss. It is
+  read-only — no redemption, no balance change, no ledger write, no mint call —
+  and scoped to the presented credential, so a token cannot read another key's
+  deposits. `not_seen` is documented as "no record for this key now", never as
+  evidence that a token is unspent.
+- Give a deposit's ledger row a deterministic primary key,
+  `sha256("in\0" + token)`, assigned inside the same transaction that moves the
+  balance. The status lookup becomes a primary-key read, and the existing
+  duplicate-write guard in that transaction now also makes "one receipt per
+  deposit" a database invariant rather than a convention.
+- Replay a deposit instead of failing it. `POST /topup` for a token this key
+  already deposited returns the original `msats` from the ledger, and for a
+  foreign-mint deposit the stored `change_token` too, re-read from the journal
+  row. Previously a retry hit the mint as already spent, so a client that lost
+  the response could not distinguish a lost receipt from a lost deposit, and
+  change the node was holding became unreachable. Another key replaying the same
+  token is still refused, and an unanswerable lookup falls back to the previous
+  behaviour rather than blocking a first deposit.
 - Make the periodic routing-map rebuild configurable. It was a hardcoded 60s
   loop started unconditionally, so setting `MODELS_REFRESH_INTERVAL_SECONDS=0`
   to pause model refresh still left every worker rebuilding the full mapping

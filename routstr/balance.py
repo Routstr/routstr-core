@@ -24,10 +24,12 @@ from .core.settings import settings
 from .foreign_mint_swap import swap_in_and_credit
 from .lightning import lightning_router
 from .payment import x_cashu_settlement
+from .topup_status import lookup_topup_status
 from .wallet import (
     classify_redemption_error,
     credit_balance,
     is_trusted_source_mint,
+    known_credit,
     recieve_token,
     token_mint_url,
 )
@@ -148,6 +150,53 @@ class TopupRequest(BaseModel):
     cashu_token: str
 
 
+class TopupStatusRequest(BaseModel):
+    cashu_token: str
+
+
+async def _topup_status_requester(
+    authorization: Annotated[str | None, Header()] = None,
+    x_cashu: Annotated[str | None, Header()] = None,
+) -> str:
+    """The key hash the caller is asking on behalf of, or a refusal.
+
+    Deliberately not ``get_key_from_header``: that redeems a first-use ``cashu``
+    credential (a money movement), rejects a rotated one, and would let a status
+    probe touch key state. This dependency only hashes what the caller
+    presented, so it cannot create, redeem, prune or invalidate anything and
+    needs no database session.
+
+    The hash is used as the ledger scope. Possession of ``sk-<hash>`` *is* the
+    credential, so a key whose row was pruned can still be answered for
+    deposits it made; and a caller who presents some other credential simply
+    matches no deposit of theirs, which is the same ``not_seen`` a miss gets.
+    """
+    bearer: str | None = None
+    if authorization and authorization.startswith("Bearer "):
+        bearer = authorization[7:]
+    for credential in (bearer, x_cashu):
+        if not credential:
+            continue
+        if credential.startswith("sk-"):
+            return credential[3:]
+        if credential.startswith("cashu"):
+            # Bounded before hashing: reachable pre-authentication.
+            if len(credential) > 12 * 1024:
+                break
+            return hashlib.sha256(credential.encode()).hexdigest()
+        break
+    raise HTTPException(
+        status_code=401,
+        detail={
+            "error": {
+                "message": "Present the API key or Cashu token that made the deposit.",
+                "type": "invalid_request_error",
+                "code": "missing_api_key",
+            }
+        },
+    )
+
+
 def _error_chain(error: BaseException) -> list[dict[str, str]]:
     chain: list[dict[str, str]] = []
     current: BaseException | None = error
@@ -201,6 +250,24 @@ async def topup_wallet_endpoint(
                     change_unit=str(swap_result.change_unit),
                 )
         else:
+            # A retry of a deposit this key already made is answered from the
+            # ledger. Without this the mint refuses the token as already spent,
+            # and the caller cannot tell that from "never credited". Checked
+            # here rather than inside credit_balance: that function's job is
+            # redemption, and reporting the deposit is this endpoint's.
+            replayed = await known_credit(cashu_token, billing_key, session)
+            if replayed is not None:
+                logger.info(
+                    "Cashu wallet top-up replayed from the ledger",
+                    extra={
+                        "event": "cashu_topup_replayed",
+                        "source_mint": source_mint,
+                        "credited_msats": replayed,
+                        "key_hash": billing_key.hashed_key[:8],
+                    },
+                )
+                response["msats"] = replayed
+                return response
             amount_msats = await credit_balance(cashu_token, billing_key, session)
     except Exception as e:
         # Shared taxonomy so top-up matches the bearer/X-Cashu paths (503 for an
@@ -243,6 +310,30 @@ async def topup_wallet_endpoint(
     )
     response["msats"] = amount_msats
     return response
+
+
+@router.post("/topup/status")
+async def topup_status_endpoint(
+    status_request: TopupStatusRequest,
+    requester_key_hash: str = Depends(_topup_status_requester),
+) -> dict[str, str | int | None]:
+    """Report whether this node credited this deposit, and to which key.
+
+    Read-only: no proofs are touched, no balance moves, no journal or ledger row
+    is written, and the mint is never contacted. A client that lost the
+    response to ``POST /topup`` uses this to tell "credited" (settle locally,
+    do not deposit again) from "no receipt yet" (keep the recovery state).
+
+    It cannot tell the caller the token is safe to spend again. ``not_seen``
+    means only that nothing is visible for *this* key now, which is also what an
+    older node that stored this deposit under a random row id answers.
+
+    Deliberately a separate route from ``POST /topup``: clients of the deposit
+    endpoint treat any ``2xx`` as a settled deposit, so a ``202 pending`` there
+    would silently clear guards on deployed SDKs.
+    """
+    status = await lookup_topup_status(status_request.cashu_token, requester_key_hash)
+    return status.as_payload()
 
 
 async def _lookup_key_no_create(
