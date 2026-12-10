@@ -444,20 +444,29 @@ def _gemini_provider_and_model() -> tuple[Any, Any]:
     return provider, model
 
 
-@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("store", False),
+        ("store", True),
+        ("metadata", {"session": "s1"}),
+        ("safety_identifier", "user-hash"),
+        ("prompt_cache_key", "conversation-1"),
+    ],
+)
 @pytest.mark.parametrize("stream", [False, True])
-def test_prepare_request_body_drops_openai_store_field(
-    store: bool, stream: bool
+def test_prepare_request_body_drops_openai_bookkeeping_fields(
+    field: str, value: Any, stream: bool
 ) -> None:
     provider, model = _gemini_provider_and_model()
     body = json.dumps(
-        {"model": "gemini-3-flash", "store": store, "stream": stream, "messages": []}
+        {"model": "gemini-3-flash", field: value, "stream": stream, "messages": []}
     ).encode()
     with patch.object(provider, "_apply_reasoning_effort", return_value=False):
         out = provider.prepare_request_body(body, model, include_stream_usage=True)
     assert out is not None
     data = json.loads(out)
-    assert "store" not in data
+    assert field not in data
     assert data["model"] == "gemini-3-flash"
     assert data["stream"] is stream
 

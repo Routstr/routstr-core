@@ -74,8 +74,10 @@ class GeminiUpstreamProvider(BaseUpstreamProvider):
         """
         return model_id.rsplit("/", 1)[-1]
 
-    # OpenAI fields Gemini's compat surface rejects with a 400.
-    _UNSUPPORTED_FIELDS = ("store",)
+    # OpenAI bookkeeping fields Gemini's compat surface rejects with a 400.
+    # Dropped up front because X-Cashu and image requests skip the reactive
+    # correction retry. `user` is accepted on chat, so it stays.
+    _UNSUPPORTED_FIELDS = ("store", "metadata", "safety_identifier", "prompt_cache_key")
 
     def prepare_request_body(
         self,
@@ -108,9 +110,7 @@ class GeminiUpstreamProvider(BaseUpstreamProvider):
         """
         return self.base_url.rstrip("/").removesuffix("/openai") + "/openai"
 
-    def get_request_base_url(
-        self, path: str, model_obj: "Model | None" = None
-    ) -> str:
+    def get_request_base_url(self, path: str, model_obj: "Model | None" = None) -> str:
         """Route every proxied request to the OpenAI-compat surface.
 
         Required because the stored ``base_url`` typically points at the
