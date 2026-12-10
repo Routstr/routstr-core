@@ -431,3 +431,22 @@ async def test_post_and_stream_surfaces_shutdown_as_503() -> None:
                 "https://gemini.example", "key", {"model": "m"}, None
             )
     assert exc_info.value.status_code == 503
+
+
+def test_prepare_request_body_drops_openai_store_field() -> None:
+    from routstr.upstream.gemini import GeminiUpstreamProvider
+
+    provider = GeminiUpstreamProvider(api_key="k")
+    model = MagicMock()
+    model.id = "gemini/gemini-3-flash"
+    model.forwarded_model_id = None
+    model.canonical_slug = None
+    body = json.dumps(
+        {"model": "gemini-3-flash", "store": False, "messages": []}
+    ).encode()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        out = provider.prepare_request_body(body, model)
+    assert out is not None
+    data = json.loads(out)
+    assert "store" not in data
+    assert data["model"] == "gemini-3-flash"

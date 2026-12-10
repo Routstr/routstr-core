@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 from . import gemini_messages
@@ -72,6 +73,30 @@ class GeminiUpstreamProvider(BaseUpstreamProvider):
             ``gemini/google/gemini-3.1-flash-lite-preview``
         """
         return model_id.rsplit("/", 1)[-1]
+
+    # OpenAI fields Gemini's compat surface rejects with a 400.
+    _UNSUPPORTED_FIELDS = ("store",)
+
+    def prepare_request_body(
+        self,
+        body: bytes | None,
+        model_obj: "Model",
+        include_stream_usage: bool = False,
+    ) -> bytes | None:
+        body = super().prepare_request_body(body, model_obj, include_stream_usage)
+        if not body:
+            return body
+        try:
+            data = json.loads(body)
+        except Exception:
+            return body
+        if not isinstance(data, dict) or not any(
+            field in data for field in self._UNSUPPORTED_FIELDS
+        ):
+            return body
+        for field in self._UNSUPPORTED_FIELDS:
+            data.pop(field, None)
+        return json.dumps(data).encode()
 
     @property
     def compat_base_url(self) -> str:

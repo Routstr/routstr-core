@@ -440,3 +440,46 @@ class TestEndToEndChaining:
         decoded = json.loads(body)
         assert "temperature" not in decoded and "top_p" not in decoded
         assert applied == {"temperature", "top_p"}
+
+
+# Gemini compat error body for an OpenAI `store` field.
+GOOGLE_UNKNOWN_STORE_BODY = json.dumps(
+    [
+        {
+            "error": {
+                "code": 400,
+                "message": 'Invalid JSON payload received. Unknown name "store": '
+                "Cannot find field.",
+                "status": "INVALID_ARGUMENT",
+            }
+        }
+    ]
+).encode()
+
+
+class TestGoogleUnknownField:
+    def test_message_unwrapped_from_array_envelope(self) -> None:
+        assert error_message_from_body(GOOGLE_UNKNOWN_STORE_BODY) == (
+            'Invalid JSON payload received. Unknown name "store": Cannot find field.'
+        )
+
+    def test_strips_unknown_store(self) -> None:
+        body = _body(model="gemini-3-flash", store=False, messages=[])
+        result = correct_request(
+            body, error_message_from_body(GOOGLE_UNKNOWN_STORE_BODY), set()
+        )
+        assert isinstance(result, Correction)
+        assert result.label == "store"
+        assert json.loads(result.body) == {"model": "gemini-3-flash", "messages": []}
+
+    def test_nested_unknown_field_not_stripped(self) -> None:
+        body = _body(model="m", store=False, messages=[])
+        msg = (
+            'Invalid JSON payload received. Unknown name "store" at '
+            "'generation_config': Cannot find field."
+        )
+        assert strip_unsupported_param(json.loads(body), msg) is None
+
+    def test_unknown_spend_param_not_stripped(self) -> None:
+        msg = 'Unknown name "max_tokens": Cannot find field.'
+        assert strip_unsupported_param({"max_tokens": 5}, msg) is None
