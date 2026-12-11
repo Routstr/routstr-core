@@ -1,6 +1,8 @@
 """Destination checks on the URLs fetch_provider_health takes from announcements."""
 
+import asyncio
 import socket
+from collections.abc import AsyncIterator
 from typing import Any, Callable
 
 import httpx
@@ -182,3 +184,41 @@ async def test_onion_redirect_off_onion_is_refused(
 
     assert health["endpoint"] == "error"
     assert set(upstream.hosts) == {"provider.onion"}
+
+
+@pytest.mark.parametrize(
+    ("response_path", "expected_endpoint", "expected_paths"),
+    [
+        ("/v1/models", "models", ["/v1/info", "/v1/models"]),
+        ("/", "root", ["/v1/info", "/v1/models", "/"]),
+        (None, "error", ["/v1/info", "/v1/models", "/"]),
+    ],
+)
+async def test_each_health_path_gets_its_own_deadline(
+    upstream: _Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    response_path: str | None,
+    expected_endpoint: str,
+    expected_paths: list[str],
+) -> None:
+    class StalledBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'{"name":'
+            await asyncio.Event().wait()
+
+    _resolve(monkeypatch, lambda host: PUBLIC_ADDRESS)
+    endpoint_url = "https://provider.example"
+    for path in expected_paths:
+        upstream.routes[f"{endpoint_url}{path}"] = (
+            _json({"name": "provider"})
+            if path == response_path
+            else lambda request: httpx.Response(200, stream=StalledBody())
+        )
+    monkeypatch.setattr(discovery, "_PROVIDER_HEALTH_ATTEMPT_TIMEOUT", 0.1)
+
+    async with asyncio.timeout(2):
+        health = await fetch_provider_health(endpoint_url)
+
+    assert [request.url.path for request in upstream.requests] == expected_paths
+    assert health["endpoint"] == expected_endpoint
+    assert health["status_code"] == (500 if response_path is None else 200)
