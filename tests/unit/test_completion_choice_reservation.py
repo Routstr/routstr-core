@@ -94,6 +94,8 @@ async def test_reservation_covers_n_capped_completions() -> None:
         ({"n": -2}, 1),
         ({"n": "many"}, 1),
         ({"n": float("inf")}, 1),
+        ({"n": 1e308}, 2**20),
+        ({"n": 10**400}, 2**20),
         ({"n": None, "best_of": [2]}, 1),
     ],
 )
@@ -136,3 +138,11 @@ def test_prompt_batching_does_not_affect_other_completion_endpoints() -> None:
     assert generated_completion_count(body, "chat/completions") == 4
     assert generated_completion_count(body, "responses") == 4
     assert generated_completion_count(body, "messages") == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", [1e308, 10**400])
+async def test_absurd_n_yields_finite_reservation(n: Any) -> None:
+    reserved = await _reservation({"model": "gpt-4o", "max_tokens": 1000, "n": n})
+
+    assert reserved >= 2**20 * 1000 * COMPLETION_SATS * 1000

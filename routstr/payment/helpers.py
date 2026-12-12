@@ -476,6 +476,10 @@ def reserved_web_searches(body: dict) -> int:
     return total
 
 
+# Far above anything fundable; keeps float hold arithmetic finite for absurd ``n``.
+MAX_COMPLETION_CHOICES = 2**20
+
+
 def completion_choice_count(body: dict) -> int:
     """Number of completions the upstream may generate: the larger of ``n`` and ``best_of``."""
     count = 1
@@ -487,7 +491,7 @@ def completion_choice_count(body: dict) -> int:
             count = max(count, int(raw))
         except (TypeError, ValueError, OverflowError):
             continue
-    return count
+    return min(count, MAX_COMPLETION_CHOICES)
 
 
 def legacy_completion_prompt_count(body: dict, path: str) -> int:
