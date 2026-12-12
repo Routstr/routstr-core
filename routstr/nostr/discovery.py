@@ -2,12 +2,14 @@ import asyncio
 import json
 import random
 import string
+from contextvars import Context
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 import websockets
 from fastapi import APIRouter, HTTPException
+from nostr_sdk import Event
 
 from ..core.logging import get_logger
 from ..core.settings import settings
@@ -21,6 +23,14 @@ providers_router = APIRouter(prefix="/v1/providers")
 # In-memory providers cache and lock
 _PROVIDERS_CACHE: list[dict[str, Any]] = []
 _PROVIDERS_CACHE_LOCK = asyncio.Lock()
+_PROVIDERS_CACHE_REFRESH_TASK: asyncio.Task[None] | None = None
+
+
+def _is_signed(event: Any) -> bool:
+    try:
+        return bool(Event.from_json(json.dumps(event)).verify())
+    except Exception:
+        return False
 
 
 def generate_subscription_id() -> str:
@@ -65,6 +75,8 @@ async def query_nostr_relay_for_providers(
 
                     if data[0] == "EVENT" and data[1] == sub_id:
                         event = data[2]
+                        if not _is_signed(event):
+                            continue
                         logger.debug(
                             f"Found provider announcement: {event['id'][:6]}...{event['id'][-6:]}"
                         )
@@ -262,7 +274,39 @@ async def _discover_providers(pubkey: str | None = None) -> list[dict[str, Any]]
     return providers[:42]
 
 
+def _clear_providers_cache_refresh(task: asyncio.Task[None]) -> None:
+    global _PROVIDERS_CACHE_REFRESH_TASK
+    if _PROVIDERS_CACHE_REFRESH_TASK is task:
+        _PROVIDERS_CACHE_REFRESH_TASK = None
+
+
 async def refresh_providers_cache(pubkey: str | None = None) -> None:
+    """Share unfiltered directory refreshes between callers in this worker."""
+    global _PROVIDERS_CACHE_REFRESH_TASK
+    if pubkey:
+        await _refresh_providers_cache(pubkey)
+        return
+
+    task = _PROVIDERS_CACHE_REFRESH_TASK
+    if task is None or task.done():
+        task = asyncio.create_task(
+            _refresh_providers_cache(), name="provider-cache-refresh", context=Context()
+        )
+        _PROVIDERS_CACHE_REFRESH_TASK = task
+        task.add_done_callback(_clear_providers_cache_refresh, context=Context())
+    # A timed-out or disconnected request must not cancel other callers' refresh.
+    await asyncio.shield(task)
+
+
+async def stop_providers_cache_refresh() -> None:
+    """Cancel and wait for active discovery work during application shutdown."""
+    task = _PROVIDERS_CACHE_REFRESH_TASK
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _refresh_providers_cache(pubkey: str | None = None) -> None:
     try:
         providers = await _discover_providers(pubkey=pubkey)
 
@@ -417,7 +461,7 @@ async def get_providers(
 
     cache = await get_cache()
     if not cache:
-        await refresh_providers_cache(pubkey=pubkey)
+        await refresh_providers_cache()
         cache = await get_cache()
     if pubkey:
         cache = [c for c in cache if c.get("provider", {}).get("pubkey") == pubkey]

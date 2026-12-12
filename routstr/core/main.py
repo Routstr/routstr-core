@@ -34,7 +34,7 @@ from ..nostr.analytics_runtime import (
     run_analytics,
     shutdown_analytics,
 )
-from ..nostr.discovery import providers_router
+from ..nostr.discovery import providers_router, stop_providers_cache_refresh
 from ..payment.models import models_router, update_sats_pricing
 from ..payment.price import update_prices_periodically
 from ..payment.x_cashu_settlement import (
@@ -332,8 +332,9 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
             if x_cashu_recovery_task is not None:
                 tasks_to_wait.append(x_cashu_recovery_task)
 
-            if tasks_to_wait:
-                await asyncio.gather(*tasks_to_wait, return_exceptions=True)
+            await asyncio.gather(
+                stop_providers_cache_refresh(), *tasks_to_wait, return_exceptions=True
+            )
             logger.info("Background tasks stopped successfully")
         except Exception as e:
             logger.error(

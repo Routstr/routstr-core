@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from fastapi.responses import Response
 
 from routstr.upstream.request_correction import (
@@ -18,6 +19,7 @@ from routstr.upstream.request_correction import (
     error_message_from_body,
     extract_error_message,
     rename_unsupported_param,
+    strip_unknown_field,
     strip_unsupported_param,
 )
 
@@ -440,3 +442,81 @@ class TestEndToEndChaining:
         decoded = json.loads(body)
         assert "temperature" not in decoded and "top_p" not in decoded
         assert applied == {"temperature", "top_p"}
+
+
+def _google_error(message: str) -> bytes:
+    return json.dumps(
+        [{"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}}]
+    ).encode()
+
+
+def _unknown(name: str) -> str:
+    return f'Invalid JSON payload received. Unknown name "{name}": Cannot find field.'
+
+
+class TestGoogleErrorBody:
+    def test_message_unwrapped_from_list_envelope(self) -> None:
+        assert error_message_from_body(_google_error(_unknown("store"))) == _unknown(
+            "store"
+        )
+
+    def test_empty_list_yields_no_message(self) -> None:
+        assert error_message_from_body(b"[]") == ""
+
+    def test_list_of_non_dicts_yields_no_message(self) -> None:
+        assert error_message_from_body(b'["oops"]') == ""
+
+
+class TestStripUnknownField:
+    @pytest.mark.parametrize(
+        "field",
+        ["store", "metadata", "user", "safety_identifier", "prompt_cache_key"],
+    )
+    def test_strips_bookkeeping_field(self, field: str) -> None:
+        body = {"model": "m", field: "x", "messages": []}
+        result = strip_unknown_field(body, _unknown(field))
+        assert result == ({"model": "m", "messages": []}, field)
+        assert field in body
+
+    @pytest.mark.parametrize(
+        "field",
+        ["response_format", "tools", "tool_choice", "temperature", "max_tokens"],
+    )
+    def test_keeps_semantic_field(self, field: str) -> None:
+        body = {"model": "m", field: "x", "messages": []}
+        assert strip_unknown_field(body, _unknown(field)) is None
+
+    def test_absent_field_declines(self) -> None:
+        assert strip_unknown_field({"model": "m"}, _unknown("store")) is None
+
+    def test_nested_field_declines(self) -> None:
+        msg = (
+            'Invalid JSON payload received. Unknown name "store" at '
+            "'generation_config': Cannot find field."
+        )
+        assert strip_unknown_field({"store": False}, msg) is None
+
+    def test_other_wording_declines(self) -> None:
+        assert strip_unknown_field({"store": False}, "store is invalid") is None
+
+    def test_generic_stripper_ignores_unknown_name(self) -> None:
+        body = {"response_format": {"type": "json_object"}}
+        assert strip_unsupported_param(body, _unknown("response_format")) is None
+
+
+class TestCorrectRequestGoogle:
+    def test_strips_store_from_google_error(self) -> None:
+        body = _body(model="gemini-3-flash", store=False, messages=[])
+        message = error_message_from_body(_google_error(_unknown("store")))
+        result = correct_request(body, message, set())
+        assert isinstance(result, Correction)
+        assert result.label == "store"
+        assert json.loads(result.body) == {"model": "gemini-3-flash", "messages": []}
+
+    def test_store_not_stripped_twice(self) -> None:
+        body = _body(model="m", store=False)
+        assert correct_request(body, _unknown("store"), {"store"}) is None
+
+    def test_response_format_is_not_corrected(self) -> None:
+        body = _body(model="m", response_format={"type": "json_object"})
+        assert correct_request(body, _unknown("response_format"), set()) is None

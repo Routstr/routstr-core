@@ -153,7 +153,9 @@ async def test_discounted_max_cost_floors_at_min_request_msat() -> None:
         patch.object(settings, "tolerance_percentage", 0),
         patch.object(settings, "min_request_msat", 1000),
     ):
-        cost = await calculate_discounted_max_cost(150_000, body, model_obj)
+        cost = await calculate_discounted_max_cost(
+            150_000, body, model_obj, path="v1/chat/completions"
+        )
 
     assert cost == 1000
 
@@ -601,14 +603,19 @@ async def test_discounted_max_cost_body_max_output_tokens_fallback() -> None:
         patch.object(settings, "tolerance_percentage", 0),
         patch.object(settings, "min_request_msat", 1000),
     ):
-        cost = await calculate_discounted_max_cost(100_000, body, model_obj)
+        cost = await calculate_discounted_max_cost(
+            100_000, body, model_obj, path="v1/responses"
+        )
 
     assert cost == 80_000
 
 
 async def test_discounted_max_cost_body_max_completion_tokens_fallback() -> None:
-    """Body ``max_completion_tokens`` (modern chat) is honored as a completion cap."""
+    """Body ``max_completion_tokens`` is a cap only for an upstream that reads it."""
     from routstr.payment.helpers import calculate_discounted_max_cost
+    from routstr.upstream.deepseek import DeepSeekUpstreamProvider
+    from routstr.upstream.ollama import OllamaUpstreamProvider
+    from routstr.upstream.openai import OpenAIUpstreamProvider
 
     pricing = Mock()
     pricing.prompt = 0.001
@@ -628,9 +635,20 @@ async def test_discounted_max_cost_body_max_completion_tokens_fallback() -> None
         patch.object(settings, "tolerance_percentage", 0),
         patch.object(settings, "min_request_msat", 1000),
     ):
-        cost = await calculate_discounted_max_cost(100_000, body, model_obj)
-
-    assert cost == 80_000
+        for upstream, expected in (
+            (OpenAIUpstreamProvider(api_key="k"), 80_000),
+            (OllamaUpstreamProvider(), 100_000),
+            (DeepSeekUpstreamProvider(api_key="k"), 100_000),
+            (None, 100_000),
+        ):
+            cost = await calculate_discounted_max_cost(
+                100_000,
+                body,
+                model_obj,
+                path="v1/chat/completions",
+                upstream=upstream,
+            )
+            assert cost == expected
 
 
 async def test_discounted_max_cost_uses_largest_completion_cap() -> None:
@@ -664,14 +682,16 @@ async def test_discounted_max_cost_uses_largest_completion_cap() -> None:
         patch.object(settings, "tolerance_percentage", 0),
         patch.object(settings, "min_request_msat", 1000),
     ):
-        cost = await calculate_discounted_max_cost(100_000, body, model_obj)
+        cost = await calculate_discounted_max_cost(
+            100_000, body, model_obj, path="v1/chat/completions"
+        )
 
     # 80_000 is the largest declared cap: 100.0 - 80.0 = 20 sats discount.
     assert cost == 80_000
 
 
 async def test_discounted_max_cost_invalid_completion_cap_ignored() -> None:
-    """Unparseable caps yield no completion discount rather than under-reserving."""
+    """A cap the upstream may not apply yields no completion discount."""
     from routstr.payment.helpers import calculate_discounted_max_cost
 
     pricing = Mock()
@@ -691,18 +711,25 @@ async def test_discounted_max_cost_invalid_completion_cap_ignored() -> None:
         patch.object(settings, "min_request_msat", 1000),
     ):
         # No valid cap at all -> no completion discount.
-        cost = await calculate_discounted_max_cost(
-            100_000, {"max_completion_tokens": "sixty-four-k"}, model_obj
-        )
-        assert cost == 100_000
+        for cap in ("sixty-four-k", 0, -100_000_000, False, "80000", 80_000.0, 10**400):
+            cost = await calculate_discounted_max_cost(
+                100_000,
+                {"max_tokens": cap},
+                model_obj,
+                path="v1/chat/completions",
+            )
+            assert cost == 100_000
 
-        # An invalid sibling does not poison a valid cap on another field.
-        cost = await calculate_discounted_max_cost(
-            100_000,
+        # An unreadable sibling may leave the upstream uncapped, and chat
+        # does not read max_output_tokens.
+        for body in (
             {"max_tokens": "bad", "max_completion_tokens": 80_000},
-            model_obj,
-        )
-        assert cost == 80_000
+            {"max_output_tokens": 80_000},
+        ):
+            cost = await calculate_discounted_max_cost(
+                100_000, body, model_obj, path="v1/chat/completions"
+            )
+            assert cost == 100_000
 
 
 def _responses_file_image(detail: str | None) -> list[dict[str, Any]]:

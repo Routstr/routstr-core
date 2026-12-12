@@ -9,6 +9,7 @@ import typing
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from dataclasses import replace
+from io import StringIO
 from typing import Any, Mapping, Self, cast
 
 import httpx
@@ -118,6 +119,7 @@ from .terminal_outcome_tracking import (
     record_x_cashu_terminal_outcome,
     terminal_outcome_context,
 )
+from .tinfoil_trailer import _strip_hop_by_hop_headers
 
 if typing.TYPE_CHECKING:
     from .ehbp import ConfidentialInferenceProfile, EHBPForwardingTarget
@@ -464,6 +466,18 @@ def _apply_estimated_usage(
     response_json["usage"] = estimated
 
 
+def _sse_event_lines(content: str) -> Iterator[list[str]]:
+    """Group physical SSE lines, retaining their original endings and separators."""
+    lines: list[str] = []
+    for line in StringIO(content, newline=""):
+        lines.append(line)
+        if line in ("\n", "\r", "\r\n"):
+            yield lines
+            lines = []
+    if lines:
+        yield lines
+
+
 def _parse_sse_events(content: str) -> list[tuple[list[str], str]]:
     """Split a buffered SSE body into ``(field_lines, data)`` pairs.
 
@@ -475,11 +489,11 @@ def _parse_sse_events(content: str) -> list[tuple[list[str], str]]:
     without its blank-line terminator is still returned.
     """
     events: list[tuple[list[str], str]] = []
-    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-    for raw_event in normalized.split("\n\n"):
+    for lines in _sse_event_lines(content):
         field_lines: list[str] = []
         data_lines: list[str] = []
-        for line in raw_event.split("\n"):
+        for raw_line in lines:
+            line = raw_line.rstrip("\r\n")
             if line.startswith("data:"):
                 data_lines.append(line[len("data:") :].lstrip(" "))
             elif line and not line.startswith(":"):
@@ -626,6 +640,9 @@ class BaseUpstreamProvider:
 
     supports_anthropic_messages: bool = False
     supports_decisions: bool = False
+    # Whether the upstream's chat/completions applies ``max_completion_tokens``.
+    # Many OpenAI-compatible APIs read only ``max_tokens`` and ignore it.
+    reads_max_completion_tokens: bool = False
     # When None, the prefix is detected from `base_url` at dispatch time
     # (see `get_litellm_provider_prefix`). Subclasses set this to lock the
     # provider regardless of URL.
@@ -892,7 +909,7 @@ class BaseUpstreamProvider:
         response_json["cost"]["remaining_balance_msats"] = key.balance
 
     def prepare_headers(self, request_headers: dict) -> dict:
-        """Prepare headers for upstream request by removing proxy-specific headers and adding authentication.
+        """Prepare headers for upstream request by removing proxy-specific and hop-by-hop headers and adding authentication.
 
         Args:
             request_headers: Original request headers from the client
@@ -908,7 +925,7 @@ class BaseUpstreamProvider:
             },
         )
 
-        headers = dict(request_headers)
+        headers = _strip_hop_by_hop_headers(request_headers)
         removed_headers = []
 
         for header in [
@@ -1093,8 +1110,24 @@ class BaseUpstreamProvider:
             return True
         return "openrouter.ai" in (self.base_url or "")
 
-    def check_image_request(self, body: dict) -> None:
+    def normalize_image_request_body(self, path: str, body: dict) -> dict:
+        """Return the original image request body or a normalized copy."""
+        return body
+
+    def check_image_request(self, body: dict, model: Model) -> None:
         """Raise ``ImageRequestRefused`` for options the image quote does not cover."""
+
+    def adapt_image_request(
+        self, path: str, body: bytes | None, model_obj: Model | None
+    ) -> tuple[str, bytes | None]:
+        """The upstream path and body for an image request sent to ``path``."""
+        return path, body
+
+    def adapt_image_response(
+        self, client_path: str, request_body: bytes | None, content: bytes
+    ) -> bytes:
+        """An image response in the shape the route the client called answers in."""
+        return content
 
     def _apply_reasoning_effort(self, data: dict, model_obj: Model) -> bool:
         return apply_reasoning_effort(data, model_obj)
@@ -1210,6 +1243,9 @@ class BaseUpstreamProvider:
             return message, upstream_code
         try:
             data = json.loads(body_bytes)
+            # Google wraps the error envelope in a list.
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                data = data[0]
             if isinstance(data, dict):
                 err = data.get("error")
                 if isinstance(err, dict):
@@ -2678,7 +2714,7 @@ class BaseUpstreamProvider:
         headers["X-Routstr-Image-Count"] = str(usage.image_count)
 
         return Response(
-            content=content,
+            content=self.adapt_image_response(path, request_body, content),
             status_code=response.status_code,
             headers=headers,
             media_type=content_type,
@@ -4092,6 +4128,7 @@ class BaseUpstreamProvider:
         completion_path = _openai_completion_path(path)
         # Classify on the client route: providers may remap it upstream.
         image_generation = is_image_generation_path(path)
+        client_path = path
         path = self.normalize_request_path(path, model_obj)
         terminal_outcome = terminal_outcome_context(
             getattr(request.state, "request_id", None), model_obj
@@ -4125,8 +4162,6 @@ class BaseUpstreamProvider:
                 terminal_outcome=terminal_outcome,
             )
 
-        url = self.build_request_url(path, model_obj)
-
         original_model_id = (
             (model_obj.forwarded_model_id or model_obj.id) if model_obj else None
         )
@@ -4136,6 +4171,11 @@ class BaseUpstreamProvider:
             model_obj,
             include_stream_usage=completion_path is not None,
         )
+        if image_generation:
+            path, transformed_body = self.adapt_image_request(
+                path, transformed_body, model_obj
+            )
+        url = self.build_request_url(path, model_obj)
 
         logger.debug(
             "Forwarding request to upstream",
@@ -4377,7 +4417,7 @@ class BaseUpstreamProvider:
                         model_obj,
                         reservation_snapshot=reservation_snapshot,
                         request_body=request_body,
-                        path=path,
+                        path=client_path,
                         terminal_outcome=terminal_outcome,
                     )
                 finally:
@@ -5073,40 +5113,54 @@ class BaseUpstreamProvider:
         settlement_failed = False
         outcome_state = TerminalOutcomeState()
 
-        # Stats observe both SSE prefix forms; billing keeps its existing parse.
-        observe_terminal_sse_bytes(
-            outcome_state, bytearray(), content_str.encode(), final=True
-        )
-        lines = content_str.strip().split("\n")
-        for line in lines:
-            if line.startswith("data: "):
+        events: list[tuple[list[str], dict | None]] = []
+        for lines in _sse_event_lines(content_str):
+            data_lines = [
+                line[5:].removeprefix(" ").rstrip("\r\n")
+                for line in lines
+                if line.startswith("data:")
+            ]
+            data_json = None
+            if data_lines:
                 try:
-                    data_json = json.loads(line[6:])
-                    # OpenAI format: usage and model at top level
-                    if "usage" in data_json:
-                        usage_data = {
-                            **(usage_data or {}),
-                            **(data_json["usage"] or {}),
-                        }
-                        model = data_json.get("model") or model
-                    elif "model" in data_json and not model:
-                        model = data_json["model"]
-                    # Anthropic format: model and input usage inside "message" key
-                    if "message" in data_json:
-                        msg = data_json["message"]
-                        if not model and msg.get("model"):
-                            model = msg["model"]
-                        if msg.get("usage") and not usage_data:
-                            usage_data = msg["usage"]
-                        elif msg.get("usage") and usage_data:
-                            # Merge: message_start has input_tokens, message_delta has output_tokens
-                            merged = dict(usage_data)
-                            for k, v in msg["usage"].items():
-                                merged[k] = merged.get(k, 0) + v
-                            usage_data = merged
+                    payload = json.loads("\n".join(data_lines))
                 except json.JSONDecodeError:
-                    continue
-                usage_estimator.observe(data_json)
+                    pass
+                else:
+                    if isinstance(payload, dict):
+                        data_json = payload
+            events.append((lines, data_json))
+            if data_json is None:
+                continue
+            # Terminal tracking excludes upstream Routstr cost summaries.
+            if not any(
+                line.startswith("event:") and line[6:].strip() == "cost"
+                for line in lines
+            ):
+                outcome_state.observe(data_json)
+            # OpenAI format: usage and model at top level
+            usage = data_json.get("usage")
+            if "usage" in data_json and (usage is None or isinstance(usage, dict)):
+                if isinstance(usage, dict):
+                    usage_data = {**(usage_data or {}), **usage}
+                model = data_json.get("model") or model
+            elif "model" in data_json and not model:
+                model = data_json["model"]
+            # Anthropic format: model and input usage inside "message" key
+            msg = data_json.get("message")
+            if isinstance(msg, dict):
+                if not model and msg.get("model"):
+                    model = msg["model"]
+                if isinstance(message_usage := msg.get("usage"), dict) and message_usage:
+                    if not usage_data:
+                        usage_data = message_usage
+                    else:
+                        # Merge: message_start has input_tokens, message_delta has output_tokens
+                        merged = dict(usage_data)
+                        for k, v in message_usage.items():
+                            merged[k] = merged.get(k, 0) + v
+                        usage_data = merged
+            usage_estimator.observe(data_json)
 
         if not usage_data:
             usage_data = usage_estimator.estimated_usage(model)
@@ -5240,28 +5294,29 @@ class BaseUpstreamProvider:
                 )
 
         provider_seen: str | None = None
-        for i, line in enumerate(lines):
-            if line.startswith("data: "):
-                try:
-                    data_json = json.loads(line[6:])
-                    if not isinstance(data_json, dict):
-                        continue
-                    provider_before = data_json.get("provider")
-                    provider_seen = self._stamp_streamed_provider(
-                        data_json, provider_seen
-                    )
-                    changed = data_json.get("provider") != provider_before
-                    if cost_data and "usage" in data_json and data_json["usage"]:
-                        _inject_cost_into_usage(data_json, cost_data)
-                        changed = True
-                    if changed:
-                        lines[i] = "data: " + json.dumps(data_json)
-                except json.JSONDecodeError:
-                    pass
+        for lines, data_json in events:
+            if data_json is None:
+                continue
+            provider_before = data_json.get("provider")
+            provider_seen = self._stamp_streamed_provider(
+                data_json, provider_seen
+            )
+            changed = data_json.get("provider") != provider_before
+            if cost_data and isinstance(usage := data_json.get("usage"), dict) and usage:
+                _inject_cost_into_usage(data_json, cost_data)
+                changed = True
+            if changed:
+                replacement = "data: " + json.dumps(data_json)
+                for i, line in enumerate(lines):
+                    if line.startswith("data:"):
+                        ending = line[len(line.rstrip("\r\n")) :]
+                        lines[i] = replacement + ending
+                        # Keep subsequent fields so adjacent CR and LF cannot fuse.
+                        replacement = "data:"
 
         async def generate() -> AsyncGenerator[bytes, None]:
-            for line in lines:
-                yield (line + "\n").encode("utf-8")
+            for lines, _ in events:
+                yield "".join(lines).encode("utf-8")
 
         return ClosingStreamingResponse(
             generate(),

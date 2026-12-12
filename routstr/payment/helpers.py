@@ -5,7 +5,7 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from io import BytesIO
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 import httpx
 from fastapi import HTTPException, Response
@@ -42,7 +42,24 @@ from .responses_input import (
 )
 from .usage_multipliers import pricing_dimensions, usage_multiplier
 
+if TYPE_CHECKING:
+    from ..upstream.base import BaseUpstreamProvider
+
 logger = get_logger(__name__)
+
+# A completion cap's spellings, and the ones each text endpoint reads. An
+# upstream drops a spelling its API does not have (OpenRouter ignores fields
+# it does not know), so a cap only bounds it when the upstream reads one.
+# On chat, ``max_completion_tokens`` counts only for an upstream that reads it
+# (``reads_max_completion_tokens``): Ollama, DeepSeek and others read only
+# ``max_tokens``.
+_COMPLETION_CAP_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_ENDPOINT_CAP_FIELDS: dict[str, tuple[str, ...]] = {
+    "chat/completions": ("max_tokens",),
+    "completions": ("max_tokens",),
+    "responses": ("max_output_tokens",),
+    "messages": ("max_tokens",),
+}
 
 
 def check_token_balance(
@@ -242,12 +259,13 @@ async def calculate_discounted_max_cost(
     path: str = "",
     *,
     pricing_trail: dict | None = None,
+    upstream: "BaseUpstreamProvider | None" = None,
 ) -> int:
     """Calculate the discounted max cost for a request using model pricing when available.
 
     Completion discounts are trimmed from the largest declared cap among
-    ``max_tokens`` and ``max_completion_tokens`` (chat/completions) or
-    ``max_output_tokens`` (responses).
+    ``max_tokens``, ``max_completion_tokens`` and ``max_output_tokens``, when
+    ``upstream`` reads one of those sent on this endpoint.
     """
 
     def finish(required: int, adjusted: int | None = None) -> int:
@@ -347,27 +365,21 @@ async def calculate_discounted_max_cost(
     # (Responses API). When a request declares more than one, reserve against
     # the largest: upstream precedence between the fields varies by provider,
     # so the smaller cap may not be honored and the reservation must never
-    # under-cover what the upstream could bill.
-    max_tokens_int: int | None = None
-    for cap_field in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
-        cap_raw = body.get(cap_field)
-        if cap_raw is None:
-            continue
-        try:
-            cap_int = int(cap_raw)
-        except (TypeError, ValueError):
-            logger.warning(
-                "Invalid completion token cap; ignoring in cost adjustment",
-                extra={
-                    "field": cap_field,
-                    "value": str(cap_raw)[:64],
-                    "model": model,
-                },
-            )
-            continue
-        max_tokens_int = (
-            cap_int if max_tokens_int is None else max(max_tokens_int, cap_int)
-        )
+    # under-cover what the upstream could bill. For the same reason a cap
+    # counts only when the upstream reads one of the names sent and every
+    # value is a positive 64-bit integer (no upstream takes a larger count).
+    endpoint = path.strip("/").removeprefix("v1/")
+    read_fields = _ENDPOINT_CAP_FIELDS.get(endpoint, ())
+    if (
+        endpoint == "chat/completions"
+        and upstream is not None
+        and upstream.reads_max_completion_tokens
+    ):
+        read_fields += ("max_completion_tokens",)
+    caps = [body[f] for f in _COMPLETION_CAP_FIELDS if body.get(f) is not None]
+    valid = [cap for cap in caps if type(cap) is int and 0 < cap < 2**63]
+    read = any(body.get(f) is not None for f in read_fields)
+    max_tokens_int = max(valid) if read and len(valid) == len(caps) else None
 
     discounts["completion_cap_used"] = max_tokens_int
     if max_tokens_int is not None:
@@ -425,12 +437,20 @@ async def calculate_discounted_max_cost(
     return finish(max(settings.min_request_msat, adjusted), adjusted)
 
 
+def tool_choice_disables_tools(tool_choice: object) -> bool:
+    return tool_choice == "none" or (
+        isinstance(tool_choice, dict) and tool_choice.get("type") == "none"
+    )
+
+
 def reserved_web_searches(body: dict) -> int:
     """Searches a request's web_search tools may run, for the reservation.
 
-    A tool without a valid ``max_uses`` is uncapped upstream and counts as
-    ``web_search_default_max_uses``.
+    When tools are enabled, a tool without a valid ``max_uses`` counts as
+    ``web_search_default_max_uses`` because it is uncapped upstream.
     """
+    if tool_choice_disables_tools(body.get("tool_choice")):
+        return 0
     tools = body.get("tools")
     if not isinstance(tools, list):
         return 0

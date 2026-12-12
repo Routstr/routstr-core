@@ -84,6 +84,17 @@ async def test_uncapped_search_tool_reserves_the_configured_default() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", ["none", {"type": "none"}])
+async def test_disabled_tools_reserve_no_search_fees(
+    tool_choice: str | dict[str, str],
+) -> None:
+    body = _body({"type": "web_search_20250305", "name": "web_search"})
+    body["tool_choice"] = tool_choice
+
+    assert await _search_share(body) == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("max_uses", [0, -1, True, "5", None, 2.5])
 async def test_invalid_max_uses_falls_back_to_the_default(max_uses: Any) -> None:
     body = _body(

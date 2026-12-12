@@ -34,7 +34,8 @@ simply waits — nothing is published.
 
 Only the generated `npub` is logged at startup; the `nsec` is stored encrypted at
 rest and never printed. Retrieve it when you need to back it up with
-`python scripts/reveal_nsec.py` (requires `ROUTSTR_SECRET_KEY`). It is the node's
+`docker compose exec routstr /.venv/bin/python scripts/reveal_nsec.py` (add
+`-f compose.node.yml` on the private stack). It is the node's
 identity: back up the database and the master key together. A node that already has
 an identity — a provided `NSEC` seed or an nsec saved in the dashboard — is never
 regenerated, and an identity you intentionally clear in the dashboard stays cleared.
@@ -66,6 +67,96 @@ If not configured, Routstr publishes to and reads from:
 
 A relay belongs in this list only while it completes reads: one relay that
 never sends `EOSE` makes provider-id lookup fail and pauses stats publication.
+
+---
+
+## Enclava deployment handoff (optional)
+
+For each configured origin the node signs two tags in **its own** kind 38421:
+
+```text
+["attestation", "enclava-tee", origin]
+["enclava-node-v1", origin, organization_id, application_id, org_keyring_sha256]
+```
+
+The first tag advertises the capability; the second is the operator's
+attribution claim for that origin. `v1` versions this tag's schema; it is not
+the retired v1 kind-8428 release record described in
+[the release format](enclava-release.md).
+
+Clients consume the tuple. The Routstr SDK requires exactly one 5-element
+`enclava-node-v1` tag for the selected origin, validates the org/app UUIDs and
+keyring fingerprint, and rejects the listing (the TEE pin fails closed) if the
+tuple is missing, duplicated, has extra elements, or carries non-canonical
+values. The three values become the expected org/app identity and
+`trusted_org_keyring_sha256` in the verifier policy for the digest the enclave
+attests (SDK: `EnclavaRelease.verifyEnclavaListing`,
+`EnclavaIdentityPolicy.buildEnclavaPolicyForDigest`).
+
+The tuple authorizes nothing on its own. The listing **does not name or select
+a release or release signer**; the client must independently verify a
+[Routstr team release](enclava-release.md) matching the running image and
+verify the fresh channel-bound evidence against both the approved release and
+the operator's claim. No per-node team signature is needed. Changing the tuple
+changes the signed event, so the node republishes. A non-Enclava HTTP or onion
+endpoint gets neither tag.
+
+Deploy the intended `IMAGE` by digest. For the listing, use **your Enclava
+deployment**, not image CI or a public Nostr listing. For an existing node,
+inspect public observations with:
+
+```sh
+enclava describe "$ORIGIN" --json | jq '{organization_id:.platform.organization_id,
+  application_id:.platform.application_id,
+  org_keyring_sha256:.observed_anchors.org_keyring_sha256}'
+```
+
+Use the canonical origin you operate. Confirm the IDs against your Enclava
+account/app and the fingerprint against your org keyring before publishing;
+`describe` reports observations, not independent approval. For a new deployment,
+if these values aren't available yet, deploy first, then deliver the listing
+config once confirmed. Set `ORG_ID`, `APP_ID`, `KEYRING_SHA256` to the three
+confirmed public values. No secret key or verifier policy goes in this file.
+
+From the authenticated Enclava project containing `enclava.toml`:
+
+```sh
+set -eu
+: "${IMAGE:?}" "${ORIGIN:?}" "${STORAGE_PASSWORD_FILE:?}"
+: "${ORG_ID:?}" "${APP_ID:?}" "${KEYRING_SHA256:?}"
+listing=$(mktemp)
+trap 'rm -f "$listing"' EXIT
+jq -cn --arg origin "$ORIGIN" \
+  --arg org "$ORG_ID" --arg app "$APP_ID" --arg keyring "$KEYRING_SHA256" \
+  '{origins:{($origin):{organization_id:$org,
+     application_id:$app, org_keyring_sha256:$keyring}}}' > "$listing"
+enclava deploy --no-input --image "$IMAGE" \
+  --storage-password-file "$STORAGE_PASSWORD_FILE" \
+  --set-file "ROUTSTR_ENCLAVA_LISTING=$listing"
+```
+
+`origins` maps each canonical public DNS HTTPS origin (no credentials, path,
+trailing slash, or default port) to its own claims. IDs are lowercase hyphenated
+UUIDs; the keyring fingerprint is 64 lowercase hex digits (no prefix). The
+only top-level field is `origins`, and each entry requires exactly the three
+fields shown above. **Migration:** replace the old build-scoped config with
+the object above. Origin entries that are bare release IDs or include release
+IDs/keys are rejected, not carried forward. Invalid entries or duplicate JSON
+keys invalidate the entire mapping rather than signing a partial claim.
+
+The node reads only the public `ROUTSTR_ENCLAVA_LISTING` file under
+`/state/.enclava/config`. It never fetches an advertised URL or substitutes
+values for the operator. The worker polls for config delivered after boot and
+signs changes automatically. An unchanged node identity config can be reused
+when the image changes. Missing/invalid config produces no new Enclava claims.
+To stop claiming TEE
+for a node that will still be advertised, deploy `origins:{}` with a regular
+HTTP/onion endpoint configured. As with any ordinary node, if no endpoints
+remain the publisher idles; it does not erase previously cached relay events.
+
+Only the node signs 38421. Clients must independently verify the release
+signature, approved policy and fresh channel-bound evidence before using a
+route that requires TEE. Ordinary nodes need none of this configuration.
 
 ---
 

@@ -172,6 +172,7 @@ def test_a_batch_past_the_reservation_cap_is_refused(body: dict) -> None:
 def test_the_proxy_refuses_an_oversized_batch_on_every_image_upstream() -> None:
     model = _model(UPSCALE_BOOK)
     upstream = MagicMock(base_url="https://api.venice.ai/api/v1")
+    upstream.normalize_image_request_body.side_effect = lambda path, body: body
     for body in ({"prompt": "cat", "n": 11}, {"prompt": "cat", "variants": 11}):
         refused = _price_image_candidate(body, model, upstream, "v1/image/generate")
         assert refused == "n and variants must be at most 10"
@@ -259,6 +260,12 @@ def test_megapixel_book_prices_the_requested_area() -> None:
     assert output_megapixels({"size": "2048x2048"}) == pytest.approx(4.194304)
     assert output_megapixels({"width": 1024, "height": 768}) == pytest.approx(0.786432)
     assert output_megapixels({"resolution": "4K"}) == 16.0
+    # Upstreams read size or width/height, so both sent prices the larger.
+    big = pytest.approx(4.194304)
+    assert output_megapixels({"size": "1x1", "width": 2048, "height": 2048}) == big
+    assert output_megapixels({"size": "2048x2048", "width": 1, "height": 1}) == big
+    assert output_megapixels({"width": 2048.0, "height": "2048"}) == big
+    assert output_megapixels({"size": "4096x4096x1", "width": 2048}) == big
     assert per_image_sats(model, {}) == pytest.approx(30.0)
     assert per_image_sats(model, {"resolution": "2K"}) == pytest.approx(120.0)
     assert per_image_sats(model, {"width": 1024, "height": 768}) == pytest.approx(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 from . import gemini_messages
@@ -73,6 +74,32 @@ class GeminiUpstreamProvider(BaseUpstreamProvider):
         """
         return model_id.rsplit("/", 1)[-1]
 
+    # OpenAI bookkeeping fields Gemini's compat surface rejects with a 400.
+    # Dropped up front because X-Cashu and image requests skip the reactive
+    # correction retry. `user` is accepted on chat, so it stays.
+    _UNSUPPORTED_FIELDS = ("store", "metadata", "safety_identifier", "prompt_cache_key")
+
+    def prepare_request_body(
+        self,
+        body: bytes | None,
+        model_obj: "Model",
+        include_stream_usage: bool = False,
+    ) -> bytes | None:
+        body = super().prepare_request_body(body, model_obj, include_stream_usage)
+        if not body:
+            return body
+        try:
+            data = json.loads(body)
+        except Exception:
+            return body
+        if not isinstance(data, dict) or not any(
+            field in data for field in self._UNSUPPORTED_FIELDS
+        ):
+            return body
+        for field in self._UNSUPPORTED_FIELDS:
+            data.pop(field, None)
+        return json.dumps(data).encode()
+
     @property
     def compat_base_url(self) -> str:
         """Gemini's OpenAI-compat surface, regardless of what's stored.
@@ -83,9 +110,7 @@ class GeminiUpstreamProvider(BaseUpstreamProvider):
         """
         return self.base_url.rstrip("/").removesuffix("/openai") + "/openai"
 
-    def get_request_base_url(
-        self, path: str, model_obj: "Model | None" = None
-    ) -> str:
+    def get_request_base_url(self, path: str, model_obj: "Model | None" = None) -> str:
         """Route every proxied request to the OpenAI-compat surface.
 
         Required because the stored ``base_url`` typically points at the

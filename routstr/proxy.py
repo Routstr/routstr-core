@@ -266,8 +266,9 @@ def _price_image_candidate(
     node's per-request budget is refused like one that cannot be bounded.
     """
     try:
+        body = upstream.normalize_image_request_body(path, body)
         requested_image_count(body)
-        upstream.check_image_request(body)
+        upstream.check_image_request(body, model)
         if is_openrouter_base_url(upstream.base_url):
             model = quote_image_endpoint(body, model, path)
     except ImageRequestRefused as refused:
@@ -1092,6 +1093,12 @@ async def _proxy(
         # not charge for it, so no second provider is tried and no 5xx is
         # re-sent: one candidate, one POST, settle or refund.
         candidates = candidates[:1]
+        normalized_body = candidates[0][1].normalize_image_request_body(
+            path, request_body_dict
+        )
+        if normalized_body is not request_body_dict:
+            request_body_dict = normalized_body
+            request_body = json.dumps(normalized_body).encode()
 
     # Price every candidate for this request, but preserve the catalog's routing
     # order whenever the caller can fund its preferred candidate. A lower-ranked
@@ -1113,6 +1120,7 @@ async def _proxy(
                 model_obj=candidate_model,
                 path=path,
                 pricing_trail=candidate_pricing,
+                upstream=candidate_upstream,
             )
         request_priced_candidates.append(
             (
@@ -1326,12 +1334,15 @@ async def _proxy(
         # End that read transaction before waiting on upstream response headers.
         await _finish_read_transaction(session)
 
-    # Tracks request params already removed in response to upstream rejections,
-    # shared across providers so a stripped param stays stripped on failover and
-    # the reactive retry can never loop unboundedly.
-    already_stripped: set[str] = set()
+    # A correction is local to the upstream that rejected the param: each
+    # candidate starts from the client's body, so a fallback that supports the
+    # param still receives it. ``already_stripped`` bounds the retries per
+    # candidate.
+    original_request_body = request_body
 
     for i, (model_obj, upstream) in enumerate(candidates):
+        request_body = original_request_body
+        already_stripped: set[str] = set()
         if i > 0 and request_body_dict:
             # The reservation was sized to the previous candidate's envelope;
             # settlement bills the serving candidate, so a pricier fallback

@@ -8,9 +8,13 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from nostr_sdk import Event
 
@@ -57,6 +61,18 @@ def nsec_to_keypair(nsec: str) -> tuple[str, str] | None:
         return None
 
 
+@dataclass(frozen=True)
+class EnclavaNodeClaim:
+    """Public, origin-specific operator attribution, not release authorization."""
+
+    organization_id: str
+    application_id: str
+    org_keyring_sha256: str
+
+
+EnclavaOrigins = dict[str, EnclavaNodeClaim]
+
+
 def create_listing_event(
     private_key_hex: str,
     provider_id: str,
@@ -64,6 +80,7 @@ def create_listing_event(
     mint_urls: list[str] | None = None,
     version: str | None = None,
     metadata: dict[str, Any] | None = None,
+    enclava_origins: EnclavaOrigins | None = None,
 ) -> dict[str, Any]:
     """
     Create a listing provider announcement event (kind:38421).
@@ -75,6 +92,7 @@ def create_listing_event(
         mint_urls: Optional list of ecash mint URLs for payments
         version: Provider software version
         metadata: Optional metadata dictionary (name, picture, about, etc.)
+        enclava_origins: Validated operator identity claims per origin.
 
     Returns:
         Complete signed nostr event as a dict ready for publishing
@@ -82,6 +100,18 @@ def create_listing_event(
     tags = [["d", provider_id]]
     for url in endpoint_urls:
         tags.append(["u", url])
+        if enclava_origins and url in enclava_origins:
+            claim = enclava_origins[url]
+            tags.append(["attestation", "enclava-tee", url])
+            tags.append(
+                [
+                    "enclava-node-v1",
+                    url,
+                    claim.organization_id,
+                    claim.application_id,
+                    claim.org_keyring_sha256,
+                ]
+            )
     if mint_urls:
         for m in mint_urls:
             if m:
@@ -133,6 +163,16 @@ def events_semantically_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
     urls_a = set(_get_tag_values(a, "u"))
     urls_b = set(_get_tag_values(b, "u"))
     if urls_a != urls_b:
+        return False
+
+    def enclava_tags(event: dict[str, Any]) -> list[list[str]]:
+        return sorted(
+            tag
+            for tag in event.get("tags", [])
+            if tag[:1] in (["attestation"], ["enclava-node-v1"])
+        )
+
+    if enclava_tags(a) != enclava_tags(b):
         return False
 
     mints_a = set(_get_tag_values(a, "mint"))
@@ -361,6 +401,94 @@ def _is_unroutable_url(url: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified
 
 
+# The config store delivers values as files, not as process environment.
+ENCLAVA_LISTING_FILE = Path("/state/.enclava/config/ROUTSTR_ENCLAVA_LISTING")
+_MAX_LISTING_BYTES = 16_384
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_HTTPS_DNS_ORIGIN = re.compile(
+    rf"https://(?:{_DNS_LABEL}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?(?::[1-9][0-9]{{0,4}})?"
+)
+
+
+# Last failure reported for the Enclava listing config, so a persistently bad
+# file warns once instead of on every IDENTITY_POLL_SECONDS tick (~2880/day).
+_enclava_listing_failure: str | None = None
+
+
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _unique_listing_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # json.loads normally silently keeps the last of two conflicting claims.
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key in Enclava listing config")
+        obj[key] = value
+    return obj
+
+
+def _parse_enclava_claim(value: Any) -> EnclavaNodeClaim:
+    fields = {
+        "organization_id": _UUID,
+        "application_id": _UUID,
+        "org_keyring_sha256": _HEX64,
+    }
+    if (
+        not isinstance(value, dict)
+        or value.keys() != fields.keys()
+        or any(
+            not isinstance(value[k], str) or not pattern.fullmatch(value[k])
+            for k, pattern in fields.items()
+        )
+    ):
+        raise ValueError("invalid Enclava node identity")
+    return EnclavaNodeClaim(**value)
+
+
+def _read_enclava_origins() -> EnclavaOrigins:
+    global _enclava_listing_failure
+    try:
+        with ENCLAVA_LISTING_FILE.open("rb") as handle:
+            raw = handle.read(_MAX_LISTING_BYTES + 1)
+        if len(raw) > _MAX_LISTING_BYTES:
+            raise ValueError("oversized listing")
+        config = json.loads(raw, object_pairs_hook=_unique_listing_keys)
+        if not isinstance(config, dict) or config.keys() != {"origins"}:
+            raise ValueError("expected only an origins map")
+        origins = config.get("origins")
+        if not isinstance(origins, dict):
+            raise ValueError("expected origins map")
+        claims: EnclavaOrigins = {}
+        for origin, value in origins.items():
+            parsed = urlsplit(origin)
+            # Accept canonical DNS HTTPS origins (including an optional port),
+            # not arbitrary provider paths or URLs containing credentials.
+            if (
+                not _HTTPS_DNS_ORIGIN.fullmatch(origin)
+                or parsed.port == 443
+                or _is_unroutable_url(origin)
+            ):
+                raise ValueError("invalid Enclava origin")
+            claims[origin] = _parse_enclava_claim(value)
+        _enclava_listing_failure = None
+        return claims
+    except FileNotFoundError:
+        _enclava_listing_failure = None
+        return {}
+    except (OSError, ValueError, RecursionError) as error:
+        # Repeat failures are expected while the file is bad or mid-write;
+        # log once per distinct failure so a poll loop cannot flood the log.
+        failure = f"{type(error).__name__}: {error}"
+        if failure != _enclava_listing_failure:
+            _enclava_listing_failure = failure
+            logger.warning("Ignoring unreadable or invalid Enclava listing config")
+        else:
+            logger.debug("Ignoring unreadable or invalid Enclava listing config")
+        return {}
+
+
 def _resolve_endpoint_urls() -> list[str]:
     """Endpoints to advertise: a public HTTP URL and/or an onion URL."""
     endpoint_urls: list[str] = []
@@ -397,9 +525,11 @@ def _resolve_mint_urls() -> list[str] | None:
 
 
 async def _sleep_until_next_announcement(
-    seconds: float, parsed_nsec: str | None
+    seconds: float,
+    parsed_nsec: str | None,
+    enclava_origins: EnclavaOrigins | None = None,
 ) -> None:
-    """Sleep up to ``seconds``, returning early if the configured NSEC changes.
+    """Wake early on a changed NSEC or a changed Enclava node identity mapping.
 
     Without the early wake, a node runner who replaces the NSEC in the admin UI
     would wait out the whole re-announce interval before the new identity (and,
@@ -408,6 +538,8 @@ async def _sleep_until_next_announcement(
     remaining = float(seconds)
     while remaining > 0:
         if (settings.nsec or "").strip() != (parsed_nsec or ""):
+            return
+        if enclava_origins is not None and _read_enclava_origins() != enclava_origins:
             return
         chunk = min(float(IDENTITY_POLL_SECONDS), remaining)
         await asyncio.sleep(chunk)
@@ -492,7 +624,17 @@ async def announce_provider() -> None:
                 await asyncio.sleep(DISABLED_POLL_SECONDS)
                 continue
 
-            endpoint_urls = _resolve_endpoint_urls()
+            enclava_origins = _read_enclava_origins()
+            # Normalise the trailing slash before de-duplicating: HTTP_URL
+            # "https://x.com/" and the canonical attestation origin
+            # "https://x.com" are the same endpoint, and publishing both would
+            # leave one `u` tag without an attestation claim.
+            endpoint_urls = list(
+                dict.fromkeys(
+                    url.rstrip("/")
+                    for url in [*_resolve_endpoint_urls(), *enclava_origins]
+                )
+            )
             if not endpoint_urls:
                 logger.warning(
                     "No valid endpoints configured (HTTP_URL/ONION_URL). "
@@ -520,6 +662,7 @@ async def announce_provider() -> None:
                 mint_urls=_resolve_mint_urls(),
                 version=get_app_version(),
                 metadata=metadata,
+                enclava_origins=enclava_origins,
             )
 
             # Fetch existing events for this provider_id
@@ -576,9 +719,9 @@ async def announce_provider() -> None:
                     f"{success_count}/{len(publish_relays)} relays"
                 )
 
-            # Re-announce periodically; wakes early if the NSEC changes.
+            # Re-announce periodically; also detect identity or node-claim updates.
             await _sleep_until_next_announcement(
-                ANNOUNCEMENT_INTERVAL_SECONDS, parsed_nsec
+                ANNOUNCEMENT_INTERVAL_SECONDS, parsed_nsec, enclava_origins
             )
 
         except asyncio.CancelledError:
