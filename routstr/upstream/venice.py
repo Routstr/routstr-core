@@ -302,6 +302,7 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
     """
 
     provider_type = "venice"
+    reads_max_completion_tokens = True
     default_base_url = "https://api.venice.ai/api/v1"
     platform_url = "https://venice.ai/settings/api"
 

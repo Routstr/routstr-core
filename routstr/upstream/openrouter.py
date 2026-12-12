@@ -70,6 +70,7 @@ class OpenRouterUpstreamProvider(BaseUpstreamProvider):
     """Upstream provider specifically configured for OpenRouter API."""
 
     provider_type = "openrouter"
+    reads_max_completion_tokens = True
     default_base_url = "https://openrouter.ai/api/v1"
     platform_url = "https://openrouter.ai/settings/keys"
     supports_anthropic_messages = True

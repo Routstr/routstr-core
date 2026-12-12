@@ -11,6 +11,7 @@ class AzureUpstreamProvider(BaseUpstreamProvider):
     """Upstream provider specifically configured for Azure OpenAI Service."""
 
     provider_type = "azure"
+    reads_max_completion_tokens = True
     default_base_url = None
     platform_url = "https://portal.azure.com/"
     litellm_provider_prefix = "azure/"

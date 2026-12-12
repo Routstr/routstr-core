@@ -10,6 +10,7 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
     """Upstream provider specifically configured for Fireworks.ai API."""
 
     provider_type = "fireworks"
+    reads_max_completion_tokens = True
     default_base_url = "https://api.fireworks.ai/inference/v1"
     platform_url = "https://app.fireworks.ai/settings/users/api-keys"
     litellm_provider_prefix = "fireworks_ai/"
