@@ -212,9 +212,12 @@ def _first_affordable_candidate_index(
 ) -> int:
     """Preserve routing order while skipping candidates the caller cannot fund."""
     return next(
-        index
-        for index, (_, _, reservation_msats, _) in enumerate(candidates)
-        if reservation_msats <= available_msats
+        (
+            index
+            for index, (_, _, reservation_msats, _) in enumerate(candidates)
+            if reservation_msats <= available_msats
+        ),
+        0,
     )
 
 

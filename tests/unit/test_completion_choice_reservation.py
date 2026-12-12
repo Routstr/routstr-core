@@ -93,6 +93,7 @@ async def test_reservation_covers_n_capped_completions() -> None:
         ({"n": 0}, 1),
         ({"n": -2}, 1),
         ({"n": "many"}, 1),
+        ({"n": float("inf")}, 1),
         ({"n": None, "best_of": [2]}, 1),
     ],
 )

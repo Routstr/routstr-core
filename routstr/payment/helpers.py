@@ -485,7 +485,7 @@ def completion_choice_count(body: dict) -> int:
             continue
         try:
             count = max(count, int(raw))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return count
 
