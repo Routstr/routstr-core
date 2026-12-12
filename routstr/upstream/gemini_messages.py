@@ -116,12 +116,13 @@ _FINISH_TO_STOP = {
 }
 
 
-def inject_thought_signatures(messages: list[dict]) -> None:
+def inject_thought_signatures(messages: list[dict]) -> bool:
     """Add ``extra_content.google.thought_signature`` to every tool_call.
 
     Mutates ``messages`` in place. Idempotent: existing signatures are not
-    overwritten.
+    overwritten. Returns True when at least one signature was added.
     """
+    added = False
     for msg in messages:
         tool_calls = msg.get("tool_calls")
         if not isinstance(tool_calls, list):
@@ -135,7 +136,10 @@ def inject_thought_signatures(messages: list[dict]) -> None:
             google_cfg = extra.get("google")
             if not isinstance(google_cfg, dict):
                 google_cfg = extra["google"] = {}
-            google_cfg.setdefault("thought_signature", DUMMY_THOUGHT_SIGNATURE)
+            if "thought_signature" not in google_cfg:
+                google_cfg["thought_signature"] = DUMMY_THOUGHT_SIGNATURE
+                added = True
+    return added
 
 
 def _translate_anthropic_to_openai(body: dict, model: str) -> dict:
