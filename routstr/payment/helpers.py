@@ -488,7 +488,9 @@ def completion_choice_count(body: dict) -> int:
         if raw is None:
             continue
         try:
-            count = max(count, int(raw))
+            # Round fractional values up so the hold never under-reserves.
+            value = math.ceil(raw) if isinstance(raw, float) else int(raw)
+            count = max(count, value)
         except (TypeError, ValueError, OverflowError):
             continue
     return min(count, MAX_COMPLETION_CHOICES)
