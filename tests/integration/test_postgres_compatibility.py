@@ -806,6 +806,35 @@ async def db_bound_to_postgres(
 
 
 @pytest.mark.asyncio
+async def test_provider_refresh_with_one_connection(
+    pg_session: AsyncSession, migrated_postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from routstr.core import db
+    from routstr.upstream.base import BaseUpstreamProvider
+    from routstr.upstream.helpers import init_upstreams
+
+    from .test_shared_model_catalog import CATALOG, _provider_row
+
+    provider_id = await _provider_row(pg_session)
+    await pg_session.commit()
+    engine = create_async_engine(
+        migrated_postgres, pool_size=1, max_overflow=0, pool_timeout=1
+    )
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(
+        BaseUpstreamProvider, "fetch_models", AsyncMock(return_value=CATALOG)
+    )
+    try:
+        (provider,) = await init_upstreams()
+        assert {m.id for m in provider.get_cached_models()} == {"alpha", "beta"}
+        assert await pg_session.get(db.UpstreamModelSnapshot, provider_id) is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_cashu_transaction_write_is_idempotent(db_bound_to_postgres: Any) -> None:
     """The retry path reuses a deterministic id, so a replay must not duplicate."""
     db_module = db_bound_to_postgres
