@@ -5,7 +5,10 @@ per key, a persisted melt quote before the melt is dispatched, and a
 reconciler that never restores a balance whose payout may have settled.
 """
 
+import asyncio
+import fcntl
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 from unittest.mock import AsyncMock, patch
 
@@ -26,7 +29,7 @@ from routstr.core.db import (
     total_user_liability,
 )
 from routstr.payment.lnurl import LNURLError, MeltOutcomeAmbiguousError
-from routstr.wallet import with_withdrawable_balances
+from routstr.wallet import _WALLET_OPERATION_LOCK, with_withdrawable_balances
 
 KEY_HASH = "refundclaimkey"
 ADDRESS = "user@ln.example.com"
@@ -645,6 +648,28 @@ async def test_endpoint_refund_while_ambiguous_returns_409(
     assert exc_info.value.status_code == 409
     send.assert_not_awaited()
     assert (await _load_key(integration_session)).balance == 2_000_000
+
+
+@pytest.mark.asyncio
+async def test_cancel_queued_cashu_refund_leaves_balance_available(
+    integration_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    session = integration_session
+    await _seed_key(session)
+    _WALLET_OPERATION_LOCK.parent.mkdir(exist_ok=True)
+    with _WALLET_OPERATION_LOCK.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(1):
+                await refund_wallet_endpoint(
+                    authorization=f"Bearer sk-{KEY_HASH}", session=session
+                )
+
+    await session.rollback()
+    key = await _load_key(session)
+    assert key.balance == BALANCE_MSATS
+    assert await refund.latest_open(session, key) is None
 
 
 @pytest.mark.asyncio
