@@ -429,7 +429,8 @@ async def refund_wallet_endpoint(
     if open_claim := await refund.latest_open(session, key):
         raise refund.refund_in_progress_error(open_claim)
 
-    if key.total_balance <= 0:
+    # A full reservation leaves zero available but still needs the lease check below.
+    if not key.reserved_balance and key.balance <= 0:
         paid = await refund.latest_terminal(session, key)
         if paid and paid.status == "stuck":
             raise refund.refund_in_progress_error(paid)

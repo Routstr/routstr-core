@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from sqlmodel import select
 
 from routstr import refund
+from routstr.auth import pay_for_request, release_reservation
 from routstr.balance import RefundRequest, refund_wallet_endpoint
 from routstr.core.db import (
     ApiKey,
@@ -734,6 +735,32 @@ async def _refund_cashu(
         )
     assert isinstance(body, dict)
     return body
+
+
+@pytest.mark.asyncio
+async def test_full_reservation_blocks_replay_of_previous_payout(
+    integration_session: AsyncSession,
+) -> None:
+    session = integration_session
+    key = await _seed_key(session)
+    previous = await refund.open_claim(
+        session, key, method="lightning", destination=ADDRESS
+    )
+    await refund.settle(session, previous)
+    await _topup(session)
+    key = await _load_key(session)
+    hold = await pay_for_request(key, BALANCE_MSATS, session)
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await refund_wallet_endpoint(
+                authorization=f"Bearer sk-{KEY_HASH}", session=session
+            )
+        assert exc.value.status_code == 400
+        assert isinstance(exc.value.detail, dict)
+        assert exc.value.detail["error"]["code"] == "refund_ongoing_requests"
+        assert (await _load_key(session)).reserved_balance == BALANCE_MSATS
+    finally:
+        await release_reservation(hold, session, BALANCE_MSATS)
 
 
 @pytest.mark.asyncio
