@@ -441,6 +441,8 @@ async def refund_wallet_endpoint(
 
     if key.total_balance <= 0:
         paid = await refund.latest_terminal(session, key)
+        if paid and paid.status == "stuck":
+            raise refund.refund_in_progress_error(paid)
         if paid and paid.method == "lightning":
             return refund.describe(paid)
         if paid and paid.token:
@@ -455,8 +457,6 @@ async def refund_wallet_endpoint(
             return persisted
         if paid:
             return refund.describe(paid)
-        if stuck := await refund.latest_stuck(session, key):
-            raise refund.refund_in_progress_error(stuck)
 
     if key.reserved_balance > 0:
         # Release only durable reservations old enough to be stale. A newer

@@ -825,10 +825,18 @@ async def test_open_claim_is_reported_over_an_older_paid_claim(
 
 
 @pytest.mark.asyncio
-async def test_stuck_claim_is_reported_instead_of_no_balance(
-    integration_session: AsyncSession, patched_db_engine: None
+@pytest.mark.parametrize("older_paid", [False, True])
+async def test_stuck_claim_takes_precedence_over_replay(
+    integration_session: AsyncSession, older_paid: bool
 ) -> None:
     key = await _seed_key(integration_session)
+    if older_paid:
+        previous = await refund.open_claim(
+            integration_session, key, method="lightning", destination=ADDRESS
+        )
+        await refund.settle(integration_session, previous)
+        await _topup(integration_session)
+        key = await _load_key(integration_session)
     claim = await refund.open_claim(
         integration_session, key, method="cashu", destination=None
     )
