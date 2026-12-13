@@ -8,6 +8,7 @@ reconciler that never restores a balance whose payout may have settled.
 import time
 from typing import Any, Awaitable, Callable
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -15,7 +16,12 @@ from fastapi import HTTPException
 from sqlmodel import select
 
 from routstr import refund
-from routstr.balance import RefundRequest, refund_wallet_endpoint
+from routstr.balance import (
+    RefundClaimRequest,
+    RefundRequest,
+    claim_refund,
+    refund_wallet_endpoint,
+)
 from routstr.core.db import (
     ApiKey,
     AsyncSession,
@@ -121,6 +127,23 @@ async def test_claim_from_second_session_hits_the_index(
                 other, other_key, method="lightning", destination=ADDRESS
             )
     assert exc_info.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_resend_keeps_the_claim_recoverable(
+    integration_session: AsyncSession,
+) -> None:
+    session = integration_session
+    key = await _seed_key(session)
+    session.expunge(key)
+    claim = await refund.open_claim(session, key, method="cashu", destination=None)
+    with pytest.raises(HTTPException) as error:
+        await refund.open_claim(
+            session, key, method="cashu", destination=None, claim_id=claim.id
+        )
+    detail = error.value.detail
+    assert isinstance(detail, dict) and detail["error"]["code"] == "refund_in_progress"
+    assert (await _load_key(session)).balance == 0
 
 
 @pytest.mark.asyncio
@@ -734,6 +757,65 @@ async def _refund_cashu(
         )
     assert isinstance(body, dict)
     return body
+
+
+@pytest.mark.asyncio
+async def test_claim_replays_only_its_token_after_topup(
+    integration_session: AsyncSession, patched_db_engine: None
+) -> None:
+    session = integration_session
+    await _seed_key(session)
+    auth = f"Bearer sk-{KEY_HASH}"
+    request = RefundClaimRequest(request_id=uuid4(), expected_msats=BALANCE_MSATS)
+    recover = RefundClaimRequest(request_id=request.request_id)
+    with (
+        patch("routstr.refund.send_token", AsyncMock(return_value="cashuAfirst")),
+        patch("routstr.refund.token_mint_url", lambda token, mint: mint),
+    ):
+        first = await claim_refund(request, auth, session)
+    # Even an automatic resend of the original POST with an identical new
+    # balance is a replay, as is an explicit recovery with no amount.
+    await _topup(session)
+    for retry in (request, recover):
+        assert (await claim_refund(retry, auth, session))["token"] == first["token"]
+        assert (await _load_key(session)).balance == BALANCE_MSATS
+    await _refund_cashu(session, "cashuAsecond", ledger=True)
+    assert (await claim_refund(recover, auth, session))["token"] == first["token"]
+    assert (await claim_refund(RefundClaimRequest(request_id=None), auth, session))[
+        "token"
+    ] == "cashuAsecond"
+
+    tx = (
+        await session.exec(
+            select(CashuTransaction).where(CashuTransaction.token == first["token"])
+        )
+    ).one()
+    tx.swept = True
+    await session.commit()
+    with pytest.raises(HTTPException) as error:
+        await claim_refund(recover, auth, session)
+    assert error.value.status_code == 410
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_body", "status"),
+    [
+        (RefundClaimRequest(request_id=uuid4(), expected_msats=BALANCE_MSATS), 409),
+        (RefundClaimRequest(request_id=uuid4()), 404),
+        (RefundClaimRequest(request_id=None), 409),
+        (RefundClaimRequest(request_id=None, expected_msats=7_000_000), 409),
+    ],
+)
+async def test_claim_never_debits_on_mismatch_or_unknown_recovery(
+    integration_session: AsyncSession, request_body: RefundClaimRequest, status: int
+) -> None:
+    await _seed_key(integration_session, balance=7_000_000)
+    with pytest.raises(HTTPException) as error:
+        await claim_refund(request_body, f"Bearer sk-{KEY_HASH}", integration_session)
+    assert error.value.status_code == status
+    assert (await _load_key(integration_session)).balance == 7_000_000
+    assert not (await integration_session.exec(select(Refund))).all()
 
 
 @pytest.mark.asyncio

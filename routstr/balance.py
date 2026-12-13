@@ -4,7 +4,7 @@ from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import UUID4, BaseModel, Field
 from sqlmodel import col, select, update
 
 from . import refund
@@ -16,6 +16,7 @@ from .core.db import (
     ApiKey,
     AsyncSession,
     CashuTransaction,
+    Refund,
     get_session,
     release_stale_reservations,
 )
@@ -286,8 +287,38 @@ async def _get_persisted_api_key_refund(
     return persisted
 
 
+async def _replay_paid(
+    session: AsyncSession, key: ApiKey, paid: Refund
+) -> dict[str, str]:
+    # Match the ledger row to this claim so swept tokens stay unavailable.
+    if paid.token and (
+        persisted := await _get_persisted_api_key_refund(key, session, paid.token)
+    ):
+        return persisted
+    return refund.describe(paid)
+
+
 class RefundRequest(BaseModel):
     lightning_address: str | None = None
+
+
+class RefundClaimRequest(RefundRequest):
+    request_id: UUID4 | None
+    expected_msats: int | None = Field(default=None, strict=True, gt=0)
+
+
+@router.post("/refund/claim")
+async def claim_refund(
+    request: RefundClaimRequest,
+    authorization: Annotated[str, Header()],
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, str]:
+    """Use one UUID per withdrawal. Omit expected_msats for recovery only.
+
+    A null request_id can only recover a legacy receipt at zero balance.
+    A distinct route prevents older nodes from ignoring the conditions.
+    """
+    return await _refund_api_key(request, authorization, session)
 
 
 def _raise_unsettled_x_cashu_refund(in_tx: CashuTransaction) -> NoReturn:
@@ -415,6 +446,14 @@ async def refund_wallet_endpoint(
             body["msats"] = str(out_tx.amount)
         return JSONResponse(content=body, headers={"X-Cashu": out_tx.token})
 
+    return await _refund_api_key(refund_request, authorization, session)
+
+
+async def _refund_api_key(
+    refund_request: RefundRequest | None,
+    authorization: str | None,
+    session: AsyncSession,
+) -> dict[str, str]:
     if authorization is None or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=401,
@@ -435,21 +474,35 @@ async def refund_wallet_endpoint(
             },
         )
 
-    # Check for an open claim before any replay or destination lookup.
+    guarded = refund_request if isinstance(refund_request, RefundClaimRequest) else None
+    claim_id = None
+    if guarded and guarded.request_id is not None:
+        # Scope the client UUID to this key. The existing primary key makes
+        # duplicate inserts roll back the debit, even after a fresh top-up.
+        identity = f"{key.hashed_key}:{guarded.request_id}"
+        claim_id = hashlib.sha256(identity.encode()).hexdigest()[:32]
+        previous = await session.get(Refund, claim_id)
+        if previous and previous.api_key_hashed_key == key.hashed_key:
+            if previous.status == "failed":
+                raise HTTPException(
+                    status_code=409, detail="Refund failed. Check your balance."
+                )
+            if previous.status != "paid":
+                raise refund.refund_in_progress_error(previous)
+            return await _replay_paid(session, key, previous)
+    elif guarded and (guarded.expected_msats is not None or key.total_balance > 0):
+        raise HTTPException(
+            status_code=409,
+            detail="Without a withdrawal ID, only a zero balance allows recovery.",
+        )
+
     if open_claim := await refund.latest_open(session, key):
         raise refund.refund_in_progress_error(open_claim)
 
-    if key.total_balance <= 0:
+    if key.total_balance <= 0 and claim_id is None:
         paid = await refund.latest_terminal(session, key)
-        if paid and paid.method == "lightning":
-            return refund.describe(paid)
-        if paid and paid.token:
-            # Match the ledger row to this claim's token, not the latest one.
-            if persisted := await _get_persisted_api_key_refund(
-                key, session, paid.token
-            ):
-                return persisted
-            return refund.describe(paid)
+        if paid and (paid.method == "lightning" or paid.token):
+            return await _replay_paid(session, key, paid)
         # Legacy payouts predate the claim row, so fall back to the ledger.
         if persisted := await _get_persisted_api_key_refund(key, session):
             return persisted
@@ -457,6 +510,9 @@ async def refund_wallet_endpoint(
             return refund.describe(paid)
         if stuck := await refund.latest_stuck(session, key):
             raise refund.refund_in_progress_error(stuck)
+
+    if guarded and guarded.expected_msats is None:
+        raise HTTPException(status_code=404, detail="Refund not found")
 
     if key.reserved_balance > 0:
         # Release only durable reservations old enough to be stale. A newer
@@ -481,6 +537,11 @@ async def refund_wallet_endpoint(
         )
 
     remaining_balance_msats: int = key.total_balance
+    if guarded and guarded.expected_msats != remaining_balance_msats:
+        raise HTTPException(
+            status_code=409,
+            detail="Balance changed. Check the new amount before withdrawing.",
+        )
     unit = refund.refund_unit(key)
     remaining_balance = refund.amount_in_unit(remaining_balance_msats, unit)
 
@@ -502,6 +563,7 @@ async def refund_wallet_endpoint(
     claim = await refund.open_claim(
         session,
         key,
+        claim_id=claim_id,
         method="lightning" if destination else "cashu",
         destination=destination,
     )

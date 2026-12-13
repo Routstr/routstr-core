@@ -97,6 +97,7 @@ async def open_claim(
     *,
     method: str,
     destination: str | None,
+    claim_id: str | None = None,
 ) -> Refund:
     """Zero the balance and insert the claim in one transaction."""
     unit = refund_unit(key)
@@ -123,6 +124,8 @@ async def open_claim(
         created_at=created_at,
         updated_at=created_at,
     )
+    if claim_id is not None:
+        refund.id = claim_id
     debit = (
         update(ApiKey)
         .where(col(ApiKey.hashed_key) == key.hashed_key)
@@ -134,6 +137,9 @@ async def open_claim(
         debited = await session.exec(debit)  # type: ignore[call-overload]
         if debited.rowcount == 0:
             await session.rollback()
+            # A simultaneous resend may have won. Keep the client in recovery.
+            if claim_id and await session.get(Refund, claim_id) is not None:
+                raise refund_in_progress_error()
             raise HTTPException(
                 status_code=409,
                 detail="Balance changed concurrently. Please retry the refund.",
