@@ -1,4 +1,5 @@
 import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from pydantic.v1 import BaseModel, Field
@@ -13,6 +14,7 @@ from .usage import (
     parse_token_count,
     usage_field_presence,
 )
+from .usage_multipliers import usage_multiplier
 
 if TYPE_CHECKING:
     from .models import Model
@@ -25,6 +27,7 @@ __all__ = [
     "calculate_cost",
     "calculate_flat_cost",
     "cost_field",
+    "flat_request_pricing_active",
     "parse_token_count",
 ]
 
@@ -221,8 +224,19 @@ async def calculate_cost(
     cache_read_tokens = usage.cache_read_tokens
     cache_creation_tokens = usage.cache_write_tokens
 
-    # Try USD cost first
     usd_cost = _resolve_usd_cost(usage_data, response_data)
+    if flat_request_pricing_active():
+        return _calculate_flat_request_cost(
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            usd_cost,
+            presence,
+            max_cost,
+        )
+
+    # Try USD cost first
     if usd_cost > 0:
         truly_empty = (
             input_tokens == 0
@@ -323,7 +337,9 @@ async def calculate_cost(
 
     # Fall back to token-based pricing
     try:
-        pricing_rates = _get_pricing_rates(response_data, model_obj, provider_fee)
+        pricing_rates = _get_pricing_rates(
+            response_data, model_obj, provider_fee, usage.pricing_dimensions
+        )
     except ValueError as e:
         return CostDataError(message=str(e), code="pricing_error")
 
@@ -405,6 +421,68 @@ async def calculate_cost(
 # ============================================================================
 
 
+def flat_request_pricing_active() -> bool:
+    """Whether fixed pricing bills a flat fee per request.
+
+    Fixed pricing without a per-1k token override reserves
+    ``fixed_cost_per_request`` and must settle at that same amount; with an
+    override set, tokens are priced at the override rates instead.
+    """
+    return bool(
+        settings.fixed_pricing
+        and not (
+            settings.fixed_per_1k_input_tokens or settings.fixed_per_1k_output_tokens
+        )
+    )
+
+
+def _calculate_flat_request_cost(
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+    cache_creation_tokens: int,
+    upstream_usd: float,
+    usage_presence: UsageFieldPresence,
+    max_cost: int,
+) -> CostData:
+    """Charge the flat per-request fee, whatever the tokens or upstream cost.
+
+    Token counts and the upstream-reported USD are kept for reporting only.
+    A response with no tokens in any bucket is empty and refunded in full,
+    matching the empty-response rule of the other pricing paths.
+    """
+    if (
+        input_tokens == 0
+        and output_tokens == 0
+        and cache_read_tokens == 0
+        and cache_creation_tokens == 0
+    ):
+        return _empty_cost(usage_presence=usage_presence)
+
+    # The configured fee can change while an upstream response is in flight.
+    total_msats = max(0, min(settings.fixed_cost_per_request * 1000, max_cost))
+    try:
+        total_usd = total_msats / 1000 * sats_usd_price()
+    except Exception:
+        total_usd = 0.0
+    # As in ``calculate_flat_cost``, the fee is shown as output so a dashboard
+    # rendering I / O / T still sees ``input + output == total``.
+    return CostData(
+        base_msats=total_msats,
+        input_msats=0,
+        output_msats=total_msats,
+        total_msats=total_msats,
+        total_usd=total_usd,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_input_tokens=cache_read_tokens,
+        cache_creation_input_tokens=cache_creation_tokens,
+        upstream_usd=upstream_usd,
+        pricing_source="fixed_request",
+        **usage_presence.sources_dict(),
+    )
+
+
 def _coerce_usd(value: object) -> float:
     """Coerce an upstream-reported USD figure to a usable amount, else ``0.0``.
 
@@ -476,12 +554,18 @@ def _get_pricing_rates(
     response_data: dict,
     model_obj: "Model | None",
     provider_fee: float | None,
+    pricing_dimensions: Mapping[str, str] | None = None,
 ) -> tuple[float, float, float, float, str] | None:
     """Get configured rates, falling back to LiteLLM's model cost map.
 
     The served ``model_obj`` (when the caller has it) is billed directly;
     otherwise the response's model string is resolved through the alias map,
     which yields the best-ranked candidate rather than the serving one.
+
+    ``pricing_dimensions`` (what the response reported it ran as, e.g. fast
+    mode) scale every token rate by the model's usage multipliers. Callers
+    pricing an upstream-reported cost leave it out: that cost already
+    includes them.
 
     Returns rates and their source (configured or LiteLLM).
     ``None`` means configured fixed pricing should be used by the caller.
@@ -557,11 +641,22 @@ def _get_pricing_rates(
         )
         source = "litellm"
 
+    multiplier = usage_multiplier(
+        model_obj.usage_multipliers if model_obj else None,
+        pricing_dimensions or {},
+        response_model,
+    )
+    if multiplier != 1.0:
+        mspp_1k, mspc_1k, mscr_1k, mscw_1k = (
+            rate * multiplier for rate in (mspp_1k, mspc_1k, mscr_1k, mscw_1k)
+        )
+
     logger.info(
         "Applied model-specific pricing",
         extra={
             "model": response_model,
             "pricing_source": source,
+            "usage_multiplier": multiplier,
             "input_price_msats_per_1k": mspp_1k,
             "output_price_msats_per_1k": mspc_1k,
             "cache_read_price_msats_per_1k": mscr_1k,

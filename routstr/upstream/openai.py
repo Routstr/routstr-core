@@ -24,6 +24,7 @@ class OpenAIUpstreamProvider(BaseUpstreamProvider):
     """Upstream provider specifically configured for OpenAI API."""
 
     provider_type = "openai"
+    reads_max_completion_tokens = True
     default_base_url = "https://api.openai.com/v1"
     platform_url = "https://platform.openai.com/api-keys"
     supports_decisions = True

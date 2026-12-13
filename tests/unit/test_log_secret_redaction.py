@@ -230,7 +230,9 @@ def test_forced_rollover_enforces_the_retention_limit(
         stale.write_text("stale\n")
         os.utime(stale, (now - day * 86400, now - day * 86400))
 
+    handler.rolloverAt = int(now)  # midnight has passed
     handler.doRollover()
+    assert handler.rolloverAt > now
 
     remaining = sorted(p.name for p in log_dir.glob("app_*.log"))
     assert len(remaining) == handler.backupCount

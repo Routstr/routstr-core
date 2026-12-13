@@ -2,14 +2,18 @@ import asyncio
 import json
 import random
 import string
+from contextvars import Context
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import websockets
 from fastapi import APIRouter, HTTPException
+from nostr_sdk import Event
 
 from ..core.logging import get_logger
 from ..core.settings import settings
+from ..net_guard import BlockedDestinationError, validated_fetch_target
 from .listing import DEFAULT_RELAY_URLS
 
 logger = get_logger(__name__)
@@ -19,6 +23,14 @@ providers_router = APIRouter(prefix="/v1/providers")
 # In-memory providers cache and lock
 _PROVIDERS_CACHE: list[dict[str, Any]] = []
 _PROVIDERS_CACHE_LOCK = asyncio.Lock()
+_PROVIDERS_CACHE_REFRESH_TASK: asyncio.Task[None] | None = None
+
+
+def _is_signed(event: Any) -> bool:
+    try:
+        return bool(Event.from_json(json.dumps(event)).verify())
+    except Exception:
+        return False
 
 
 def generate_subscription_id() -> str:
@@ -63,6 +75,8 @@ async def query_nostr_relay_for_providers(
 
                     if data[0] == "EVENT" and data[1] == sub_id:
                         event = data[2]
+                        if not _is_signed(event):
+                            continue
                         logger.debug(
                             f"Found provider announcement: {event['id'][:6]}...{event['id'][-6:]}"
                         )
@@ -260,7 +274,39 @@ async def _discover_providers(pubkey: str | None = None) -> list[dict[str, Any]]
     return providers[:42]
 
 
+def _clear_providers_cache_refresh(task: asyncio.Task[None]) -> None:
+    global _PROVIDERS_CACHE_REFRESH_TASK
+    if _PROVIDERS_CACHE_REFRESH_TASK is task:
+        _PROVIDERS_CACHE_REFRESH_TASK = None
+
+
 async def refresh_providers_cache(pubkey: str | None = None) -> None:
+    """Share unfiltered directory refreshes between callers in this worker."""
+    global _PROVIDERS_CACHE_REFRESH_TASK
+    if pubkey:
+        await _refresh_providers_cache(pubkey)
+        return
+
+    task = _PROVIDERS_CACHE_REFRESH_TASK
+    if task is None or task.done():
+        task = asyncio.create_task(
+            _refresh_providers_cache(), name="provider-cache-refresh", context=Context()
+        )
+        _PROVIDERS_CACHE_REFRESH_TASK = task
+        task.add_done_callback(_clear_providers_cache_refresh, context=Context())
+    # A timed-out or disconnected request must not cancel other callers' refresh.
+    await asyncio.shield(task)
+
+
+async def stop_providers_cache_refresh() -> None:
+    """Cancel and wait for active discovery work during application shutdown."""
+    task = _PROVIDERS_CACHE_REFRESH_TASK
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _refresh_providers_cache(pubkey: str | None = None) -> None:
     try:
         providers = await _discover_providers(pubkey=pubkey)
 
@@ -309,11 +355,38 @@ async def providers_cache_refresher(
         await refresh_providers_cache(pubkey=pubkey)
 
 
+PROVIDER_FETCH_MAX_REDIRECTS = 5
+
+
+async def _get_announced_url(
+    client: httpx.AsyncClient, url: str, is_onion: bool
+) -> httpx.Response:
+    """GET a URL taken from a provider announcement, following redirects.
+
+    Redirects are followed here rather than by httpx so that every hop is
+    checked and clearnet HTTP connects to the address that was checked, with
+    relative locations resolved against the announced hostname instead of the
+    pinned address. Onion endpoints may only redirect to other onion hosts.
+    """
+    for _ in range(PROVIDER_FETCH_MAX_REDIRECTS + 1):
+        if is_onion:
+            if not (urlsplit(url).hostname or "").endswith(".onion"):
+                raise BlockedDestinationError("onion provider left the onion network")
+            response = await client.get(url)
+        else:
+            target, host_header = await validated_fetch_target(url)
+            response = await client.get(target, headers={"Host": host_header})
+        if not response.has_redirect_location:
+            return response
+        url = str(httpx.URL(url).join(response.headers["Location"]))
+    raise httpx.TooManyRedirects("too many redirects")
+
+
 async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
     """Fetch provider health and info, preferring /v1/info for models and pricing."""
     try:
         # Determine if we need Tor proxy based on .onion domain
-        is_onion = ".onion" in endpoint_url
+        is_onion = (urlsplit(endpoint_url).hostname or "").endswith(".onion")
 
         # Set up client arguments conditionally
         proxy: str | None = None
@@ -326,13 +399,13 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
 
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(30.0),
-            follow_redirects=True,
+            follow_redirects=False,
             proxy=proxy,
         ) as client:
             # Prefer provider's /v1/info for full details
             info_url = f"{endpoint_url.rstrip('/')}/v1/info"
             try:
-                response = await client.get(info_url)
+                response = await _get_announced_url(client, info_url, is_onion)
                 if response.status_code == 200:
                     return {
                         "status_code": response.status_code,
@@ -345,7 +418,7 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
             # Fallback to /v1/models
             models_url = f"{endpoint_url.rstrip('/')}/v1/models"
             try:
-                response = await client.get(models_url)
+                response = await _get_announced_url(client, models_url, is_onion)
                 if response.status_code == 200:
                     return {
                         "status_code": response.status_code,
@@ -356,7 +429,7 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
                 pass
 
             # Fallback to root endpoint
-            response = await client.get(endpoint_url)
+            response = await _get_announced_url(client, endpoint_url, is_onion)
             return {
                 "status_code": response.status_code,
                 "endpoint": "root",
@@ -388,7 +461,7 @@ async def get_providers(
 
     cache = await get_cache()
     if not cache:
-        await refresh_providers_cache(pubkey=pubkey)
+        await refresh_providers_cache()
         cache = await get_cache()
     if pubkey:
         cache = [c for c in cache if c.get("provider", {}).get("pubkey") == pubkey]

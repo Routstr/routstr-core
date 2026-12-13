@@ -3,6 +3,8 @@ Integration tests for provider management functionality.
 Tests GET /v1/providers/ endpoint for listing and managing providers.
 """
 
+import asyncio
+import json
 import time
 from types import TracebackType
 from typing import Any, Generator
@@ -10,10 +12,13 @@ from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
+from nostr_sdk import Keys
 
 from routstr.core.admin import admin_sessions
 from routstr.core.db import UpstreamProviderRow
+from routstr.nostr import discovery
 from routstr.nostr.discovery import _PROVIDERS_CACHE
+from routstr.nostr.sdk import create_signed_event
 
 from .utils import ResponseValidator
 
@@ -363,6 +368,39 @@ async def test_providers_endpoint_offline_providers(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_provider_health_check_skips_internal_hosts() -> None:
+    """An announced URL on a loopback or private address is never fetched."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from routstr.nostr.discovery import fetch_provider_health
+
+    paths: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            paths.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        health = await fetch_provider_health(
+            f"http://127.0.0.1:{server.server_port}/admin#"
+        )
+    finally:
+        server.shutdown()
+
+    assert health["endpoint"] == "error"
+    assert paths == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_providers_endpoint_duplicate_urls(
     integration_client: AsyncClient,
 ) -> None:
@@ -545,38 +583,64 @@ async def test_providers_endpoint_response_format(
 async def test_providers_endpoint_concurrent_requests(
     integration_client: AsyncClient,
 ) -> None:
-    """Test providers endpoint handles concurrent requests correctly"""
+    url = "https://provider.example"
+    event = _announcement(url)
+    relay_started = asyncio.Event()
+    release_relay = asyncio.Event()
+    all_readers_missed = asyncio.Event()
+    reader_count = 10
+    cache_misses = 0
+    get_cache = discovery.get_cache
 
-    from .utils import ConcurrencyTester
+    async def query_relay(**kwargs: object) -> list[dict[str, Any]]:
+        relay_started.set()
+        await release_relay.wait()
+        return [event]
 
-    mock_events: list[dict[str, Any]] = [
-        {
-            "id": "event1",
-            "content": "Provider: http://concurrent-provider.onion",
-            "created_at": 1234567890,
-        }
-    ]
+    async def observe_cache() -> list[dict[str, Any]]:
+        nonlocal cache_misses
+        cache = await get_cache()
+        if not cache:
+            cache_misses += 1
+            if cache_misses == reader_count:
+                all_readers_missed.set()
+        return cache
 
-    with patch(
-        "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+    with (
+        patch.object(
+            discovery, "_get_discovery_relays", return_value=["wss://relay.example"]
+        ),
+        patch.object(discovery, "get_cache", new=observe_cache),
+        patch.object(
+            discovery, "query_nostr_relay_for_providers", side_effect=query_relay
+        ) as query,
+        patch.object(
+            discovery, "fetch_provider_health", return_value={"status_code": 200}
+        ) as health,
     ):
-        with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
-            mock_fetch.return_value = {"status_code": 200, "json": {"status": "online"}}
+        refresher = asyncio.create_task(discovery.providers_cache_refresher())
+        requests = []
+        try:
+            await asyncio.wait_for(relay_started.wait(), timeout=5)
+            requests = [
+                asyncio.create_task(integration_client.get("/v1/providers/"))
+                for _ in range(reader_count)
+            ]
+            await asyncio.wait_for(all_readers_missed.wait(), timeout=5)
+            release_relay.set()
+            responses = await asyncio.wait_for(asyncio.gather(*requests), timeout=5)
+        finally:
+            refresher.cancel()
+            for request in requests:
+                request.cancel()
+            await discovery.stop_providers_cache_refresh()
+            await asyncio.gather(refresher, *requests, return_exceptions=True)
 
-            # Create concurrent requests
-            requests = [{"method": "GET", "url": "/v1/providers/"} for _ in range(10)]
-
-            tester = ConcurrencyTester()
-            responses = await tester.run_concurrent_requests(
-                integration_client, requests, max_concurrent=5
-            )
-
-            # All should succeed
-            for response in responses:
-                assert response.status_code == 200
-                data = response.json()
-                assert "providers" in data
+    assert query.await_count == 1
+    health.assert_awaited_once_with(url)
+    for response in responses:
+        assert response.status_code == 200
+        assert [item["endpoint_url"] for item in response.json()["providers"]] == [url]
 
 
 @pytest.mark.integration
@@ -633,6 +697,75 @@ async def test_providers_endpoint_parameter_validation(
                         # Should be list of provider objects
                         for provider in providers:
                             assert isinstance(provider, dict)
+
+
+def _announcement(url: str) -> dict[str, Any]:
+    return create_signed_event(
+        Keys.generate().secret_key().to_hex(),
+        kind=38421,
+        content="{}",
+        tags=[["d", url], ["u", url]],
+    )
+
+
+class _Relay:
+    def __init__(self, events: list[dict[str, Any]]) -> None:
+        self.events = events
+        self.outbox: list[str] = []
+
+    async def __aenter__(self) -> "_Relay":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def send(self, message: str) -> None:
+        kind, sub, *rest = json.loads(message)
+        if kind == "REQ":
+            authors = rest[0].get("authors")
+            self.outbox = [
+                json.dumps(["EVENT", sub, e])
+                for e in self.events
+                if not authors or e["pubkey"] in authors
+            ] + [json.dumps(["EOSE", sub])]
+
+    async def recv(self) -> str:
+        return self.outbox.pop(0)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_pubkey_filter_and_forged_events_do_not_shape_the_directory(
+    integration_client: AsyncClient,
+) -> None:
+    good = _announcement("https://good.example")
+    attacker = _announcement("https://attacker.example")
+    forged = {**_announcement("https://forged.example"), "pubkey": good["pubkey"]}
+    events = [good, attacker, forged]
+
+    with (
+        patch("routstr.core.settings.settings.relays", ["wss://relay.example"]),
+        patch(
+            "routstr.nostr.discovery.websockets.connect",
+            side_effect=lambda *a, **kw: _Relay(events),
+        ),
+        patch(
+            "routstr.nostr.discovery.fetch_provider_health",
+            return_value={"status_code": 200, "json": {}},
+        ),
+    ):
+        filtered = await integration_client.get(
+            f"/v1/providers/?pubkey={attacker['pubkey']}"
+        )
+        listed = await integration_client.get("/v1/providers/")
+
+    assert [p["endpoint_url"] for p in filtered.json()["providers"]] == [
+        "https://attacker.example"
+    ]
+    assert sorted(p["endpoint_url"] for p in listed.json()["providers"]) == [
+        "https://attacker.example",
+        "https://good.example",
+    ]
 
 
 @pytest.mark.integration

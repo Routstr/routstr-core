@@ -12,6 +12,7 @@ class XAIUpstreamProvider(BaseUpstreamProvider):
     """Upstream provider specifically configured for XAI API."""
 
     provider_type = "x-ai"
+    reads_max_completion_tokens = True
     default_base_url = "https://api.x.ai/v1"
     platform_url = "https://console.x.ai/"
     litellm_provider_prefix = "xai/"

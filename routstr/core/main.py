@@ -34,7 +34,7 @@ from ..nostr.analytics_runtime import (
     run_analytics,
     shutdown_analytics,
 )
-from ..nostr.discovery import providers_router
+from ..nostr.discovery import providers_router, stop_providers_cache_refresh
 from ..payment.models import models_router, update_sats_pricing
 from ..payment.price import update_prices_periodically
 from ..payment.x_cashu_settlement import (
@@ -198,13 +198,19 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
 
         btc_price_task = asyncio.create_task(update_prices_periodically())
         pricing_task = asyncio.create_task(update_sats_pricing())
-        if global_settings.models_refresh_interval_seconds > 0:
+        if (
+            global_settings.models_refresh_interval_seconds > 0
+            and global_settings.enable_models_refresh
+        ):
             # Pass the accessor (not its current value) so the loop sees providers
             # added/changed via reinitialize_upstreams() instead of staying pinned
             # to the startup snapshot.
             models_refresh_task = asyncio.create_task(
                 refresh_upstreams_models_periodically(get_upstreams)
             )
+        # Always started: it self-gates on ``enable_model_maps_refresh`` /
+        # ``model_maps_refresh_interval_seconds`` and re-reads them every
+        # iteration, so pausing or retuning it never needs a restart.
         model_maps_refresh_task = asyncio.create_task(refresh_model_maps_periodically())
         upstreams_sync_task = asyncio.create_task(sync_upstreams_periodically())
         # Always started: the loop re-reads the enable flag and interval every
@@ -326,8 +332,9 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
             if x_cashu_recovery_task is not None:
                 tasks_to_wait.append(x_cashu_recovery_task)
 
-            if tasks_to_wait:
-                await asyncio.gather(*tasks_to_wait, return_exceptions=True)
+            await asyncio.gather(
+                stop_providers_cache_refresh(), *tasks_to_wait, return_exceptions=True
+            )
             logger.info("Background tasks stopped successfully")
         except Exception as e:
             logger.error(
@@ -389,6 +396,10 @@ app.add_middleware(
         "x-routstr-input-cost-msats",
         "x-routstr-output-cost-msats",
         "x-routstr-refund-error",
+        # Image responses relay raw bytes, so attribution travels as headers.
+        "x-routstr-provider",
+        "x-routstr-provider-url",
+        "x-routstr-image-count",
         # EHBP (Tinfoil) protocol headers must be exposed so browser clients
         # can detect and decrypt encrypted responses. Without these, the
         # browser hides them via CORS and the SDK treats the response as a

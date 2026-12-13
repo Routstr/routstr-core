@@ -74,9 +74,26 @@ _wallet_operation_depth: ContextVar[int] = ContextVar(
 )
 
 
+class WalletBusyError(Exception):
+    """The wallet operation lock was not acquired within the caller's bound."""
+
+    def __init__(self, waited_seconds: float) -> None:
+        self.waited_seconds = waited_seconds
+        super().__init__(
+            f"wallet operation lock not acquired within {waited_seconds:.1f}s"
+        )
+
+
 @asynccontextmanager
-async def wallet_operation_guard() -> AsyncGenerator[None, None]:
-    """Serialize proof mutation and owner payout across local worker processes."""
+async def wallet_operation_guard(
+    acquire_timeout_s: float | None = None,
+) -> AsyncGenerator[None, None]:
+    """Serialize proof mutation and owner payout across local worker processes.
+
+    ``acquire_timeout_s`` bounds only the wait for the lock (``None``: wait as
+    long as it takes). Past it, ``WalletBusyError`` is raised before anything
+    ran under the lock, so the caller may refuse and let its client retry.
+    """
     depth = _wallet_operation_depth.get()
     if depth:
         token = _wallet_operation_depth.set(depth + 1)
@@ -90,13 +107,29 @@ async def wallet_operation_guard() -> AsyncGenerator[None, None]:
     fd = os.open(_WALLET_OPERATION_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False
     depth_token = None
+    deadline = (
+        None if acquire_timeout_s is None else time.monotonic() + acquire_timeout_s
+    )
+    contended = False
     try:
         while not acquired:
+            if contended and deadline is not None and time.monotonic() >= deadline:
+                raise WalletBusyError(acquire_timeout_s or 0.0) from None
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
             except BlockingIOError:
-                await _scheduler_sleep(0.05)
+                contended = True
+                wait_s = 0.05
+                if deadline is not None:
+                    remaining_s = deadline - time.monotonic()
+                    if remaining_s <= 0:
+                        raise WalletBusyError(acquire_timeout_s or 0.0) from None
+                    wait_s = min(wait_s, remaining_s)
+                await _scheduler_sleep(wait_s)
+            if contended and acquired and deadline is not None:
+                if time.monotonic() >= deadline:
+                    raise WalletBusyError(acquire_timeout_s or 0.0) from None
         depth_token = _wallet_operation_depth.set(1)
         async with fail_fast_mint_operations():
             yield
@@ -693,11 +726,7 @@ async def send(amount: int, unit: str, mint_url: str | None = None) -> tuple[int
 
 
 async def _send_locked(
-    amount: int,
-    unit: str,
-    mint_url: str | None = None,
-    *,
-    owner_only: bool = False,
+    amount: int, unit: str, mint_url: str | None = None
 ) -> tuple[int, str]:
     effective_mint_url = await find_trusted_mint_with_funds(
         amount, unit, mint_url, force_reload=True
@@ -707,12 +736,6 @@ async def _send_locked(
         wallet, effective_mint_url, unit, not_reserved=True
     )
     proofs_for_mint = sum(proof.amount for proof in proofs)
-    if owner_only:
-        owner_balance = await _owner_balance_for_mint_and_unit(
-            effective_mint_url, unit, proofs_for_mint
-        )
-        if owner_balance < amount:
-            raise ValueError("Owner Cashu balance is insufficient for auto top-up")
     all_proofs = get_proofs_per_mint_and_unit(wallet, effective_mint_url, unit)
     reserved_for_mint = sum(p.amount for p in all_proofs if p.reserved)
 
@@ -750,15 +773,19 @@ async def _send_locked(
         send_proofs = _largest_proofs_first(wallet, proofs, amount)
         if sum(proof.amount for proof in send_proofs) != amount:
             _, send_proofs = await wallet.split(send_proofs, amount)
+    return amount, await _reserve_send_token(wallet, send_proofs)
+
+
+async def _reserve_send_token(wallet: Wallet, proofs: list[Proof]) -> str:
     try:
         token = await wallet.serialize_proofs(
-            send_proofs, include_dleq=False, legacy=False, memo=None
+            proofs, include_dleq=False, legacy=False, memo=None
         )
     except Exception:
-        await wallet.set_reserved_for_send(send_proofs, reserved=False)
+        await wallet.set_reserved_for_send(proofs, reserved=False)
         raise
-    await wallet.set_reserved_for_send(send_proofs, reserved=True)
-    return amount, token
+    await wallet.set_reserved_for_send(proofs, reserved=True)
+    return token
 
 
 async def send_token(amount: int, unit: str, mint_url: str | None = None) -> str:
@@ -766,11 +793,59 @@ async def send_token(amount: int, unit: str, mint_url: str | None = None) -> str
     return token
 
 
+class InsufficientOwnerCashuBalance(ValueError):
+    """No trusted mint can fund the send and any split fee from owner surplus."""
+
+
 async def send_token_from_owner_locked(
-    amount: int, unit: str, mint_url: str | None = None
+    amount: int,
+    unit: str,
+    mint_url: str | None = None,
+    *,
+    fallback_on_owner_shortfall: bool = False,
 ) -> str:
-    _, token = await _send_locked(amount, unit, mint_url, owner_only=True)
-    return token
+    """Select and reserve an owner-funded token under the caller's wallet lock."""
+    selection_error: ValueError | None = None
+    async for mint, wallet, proofs in _trusted_wallets_for_send(
+        unit, mint_url, force_reload=True
+    ):
+        if sum(p.amount for p in proofs) < amount:
+            continue
+        try:
+            proofs = await slow_filter_spend_proofs(
+                proofs, wallet, retry_on_rate_limit=False
+            )
+        except Exception as error:
+            if not (is_mint_connection_error(error) or is_mint_rate_limited(error)):
+                raise
+            if not fallback_on_owner_shortfall:
+                break
+            continue
+        surplus = await _owner_balance_for_mint_and_unit(
+            mint, unit, sum(p.amount for p in proofs)
+        )
+        if surplus < amount:
+            if not fallback_on_owner_shortfall:
+                break
+            continue
+        try:
+            send_proofs = _largest_proofs_first(wallet, proofs, amount)
+        except ValueError as error:
+            selection_error = error
+            if not fallback_on_owner_shortfall:
+                break
+            continue
+        if sum(p.amount for p in send_proofs) != amount:
+            # A split burns the input fee out of the node's kept proofs.
+            if amount + wallet.get_fees_for_proofs(send_proofs) > surplus:
+                if not fallback_on_owner_shortfall:
+                    break
+                continue
+            _, send_proofs = await wallet.split(send_proofs, amount)
+        return await _reserve_send_token(wallet, send_proofs)
+    if selection_error is not None:
+        raise selection_error
+    raise InsufficientOwnerCashuBalance("Insufficient withdrawable owner balance")
 
 
 class Bolt11PaymentNotAttempted(Exception):
@@ -867,13 +942,23 @@ async def _owner_balance_for_mint_and_unit(
         )
         total_liability = await db.total_user_liability(session)
     proofs_msats = _to_msats(proofs_balance, unit)
-    surplus_msats = min(
-        proofs_msats - mint_liability,
-        proofs_msats + others_msats - total_liability,
+    return _owner_surplus(
+        unit, proofs_msats, proofs_msats + others_msats, mint_liability, total_liability
     )
-    # Cashu ``sat`` proofs are whole sats.
-    surplus = _msats_to_sats(surplus_msats) if unit == "sat" else surplus_msats
-    return max(0, surplus)
+
+
+def _owner_surplus(
+    unit: str,
+    proofs_msats: int,
+    total_proofs_msats: int,
+    mint_liability_msats: int,
+    total_liability_msats: int,
+) -> int:
+    surplus = min(
+        proofs_msats - mint_liability_msats,
+        total_proofs_msats - total_liability_msats,
+    )
+    return max(0, _msats_to_sats(surplus) if unit == "sat" else surplus)
 
 
 async def maximum_owner_cashu_balance_sats() -> int:
@@ -1162,15 +1247,27 @@ async def find_trusted_mint_with_funds(
     force_reload: bool = False,
 ) -> str:
     """Choose a trusted mint that can cover a refund without waiting on cooldown."""
-    trusted = list(dict.fromkeys([settings.primary_mint, *settings.cashu_mints]))
-    candidates: list[str] = []
-    if preferred_mint in trusted:
-        candidates.append(preferred_mint)
-    candidates.extend(mint for mint in trusted if mint not in candidates)
-
     balances: dict[str, int] = {}
-    for mint_url in candidates:
-        if mint_cooldown_remaining(mint_url) > 0:
+    async for mint_url, _, proofs in _trusted_wallets_for_send(
+        unit, preferred_mint, force_reload=force_reload
+    ):
+        balances[mint_url] = sum(proof.amount for proof in proofs)
+        if balances[mint_url] >= amount:
+            return mint_url
+    raise NoSpendableMint(
+        f"No trusted mint has {amount} {unit} available; balances={balances}"
+    )
+
+
+async def _trusted_wallets_for_send(
+    unit: str, preferred_mint: str | None, *, force_reload: bool
+) -> AsyncGenerator[tuple[str, Wallet, list[Proof]], None]:
+    trusted = list(dict.fromkeys([settings.primary_mint, *settings.cashu_mints]))
+    if preferred_mint is not None and preferred_mint in trusted:
+        trusted.remove(preferred_mint)
+        trusted.insert(0, preferred_mint)
+    for mint_url in trusted:
+        if not mint_url or mint_cooldown_remaining(mint_url) > 0:
             continue
         try:
             wallet = await get_wallet(
@@ -1181,18 +1278,10 @@ async def find_trusted_mint_with_funds(
             )
         except Exception as error:
             if is_mint_connection_error(error) or is_mint_rate_limited(error):
-                balances[mint_url] = 0
                 continue
             raise
-
         proofs = get_proofs_per_mint_and_unit(wallet, mint_url, unit, not_reserved=True)
-        balances[mint_url] = sum(proof.amount for proof in proofs)
-        if balances[mint_url] >= amount:
-            return mint_url
-
-    raise NoSpendableMint(
-        f"No trusted mint has {amount} {unit} available; balances={balances}"
-    )
+        yield mint_url, wallet, proofs
 
 
 def _trusted_destination_candidates(
@@ -1484,9 +1573,41 @@ class BalanceDetail(TypedDict, total=False):
     wallet_balance: int
     user_balance: int
     owner_balance: int
+    withdrawable_balance: int
     error: str
     error_code: str
     retry_after_seconds: float
+
+
+async def with_withdrawable_balances(
+    details: list[BalanceDetail],
+) -> list[BalanceDetail]:
+    """Project owner limits from checked proofs; issuing a token rechecks under lock."""
+    trusted = set(_mints_to_inspect())
+    available = {
+        (row["mint_url"], row["unit"]): _to_msats(row["wallet_balance"], row["unit"])
+        for row in details
+        if not row.get("error")
+        and row["mint_url"] in trusted
+        and row["unit"] in ("sat", "msat")
+        and row["wallet_balance"] > 0
+    }
+    total_available = sum(available.values())
+    limits: dict[tuple[str, str], int] = {}
+    if available:
+        async with db.create_session() as session:
+            total_liability = await db.total_user_liability(session)
+            for (mint, unit), proofs in available.items():
+                liability = await db.user_liability_for_mint_and_unit(
+                    session, mint, unit
+                )
+                limits[mint, unit] = _owner_surplus(
+                    unit, proofs, total_available, liability, total_liability
+                )
+    return [
+        {**row, "withdrawable_balance": limits.get((row["mint_url"], row["unit"]), 0)}
+        for row in details
+    ]
 
 
 _BALANCE_FETCH_RETRY_SECONDS = 60.0
@@ -2034,6 +2155,15 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> None:
         available_balance = await _owner_balance_for_mint_and_unit(
             mint_url, unit, sum(proof.amount for proof in proofs)
         )
+        if mint_url == settings.primary_mint and unit == "sat":
+            # The accrued platform fee is paid from this same surplus
+            # (periodic_routstr_fee_payout). Leave it in place, or this loop
+            # drains the surplus first and the fee payout starves.
+            async with db.create_session() as session:
+                fee = await db.get_routstr_fee(session)
+            available_balance = max(
+                0, available_balance - _msats_to_sats_ceil(fee.accumulated_msats)
+            )
     except Exception as e:
         logger.error(
             f"Error in periodic payout cycle: {type(e).__name__}",
@@ -2401,7 +2531,6 @@ async def periodic_routstr_fee_payout() -> None:
 
             if accumulated_sats < ROUTSTR_FEE_DEFAULT_PAYOUT:
                 continue
-            paid_msats = _sats_to_msats(accumulated_sats)
 
             # Serialize proof refresh, quote creation, checkpointing, sending,
             # and finalization with every other wallet mutation across workers.
@@ -2412,6 +2541,28 @@ async def periodic_routstr_fee_payout() -> None:
                 proofs = get_proofs_per_mint_and_unit(
                     wallet, settings.primary_mint, "sat", not_reserved=True
                 )
+                proofs = await slow_filter_spend_proofs(proofs, wallet)
+                proofs_balance = sum(proof.amount for proof in proofs)
+                # The platform fee is a claim on owner funds only. Cap the run
+                # at the same conservative owner surplus the operator payout
+                # path uses (_payout_mint_and_unit), so paying the dev cut can
+                # never melt proofs that back user balances and drive a mint's
+                # owner balance negative. Whatever is left stays accrued and is
+                # retried once the surplus covers it.
+                owner_surplus_sats = await _owner_balance_for_mint_and_unit(
+                    settings.primary_mint, "sat", proofs_balance
+                )
+                payout_sats = min(accumulated_sats, owner_surplus_sats)
+                if payout_sats < ROUTSTR_FEE_DEFAULT_PAYOUT:
+                    logger.info(
+                        "Routstr fee payout held: owner surplus below payout floor",
+                        extra={
+                            "accumulated_sats": accumulated_sats,
+                            "owner_surplus_sats": owner_surplus_sats,
+                        },
+                    )
+                    continue
+                paid_msats = _sats_to_msats(payout_sats)
 
                 attempt_quote_id: str | None = None
 
@@ -2431,7 +2582,7 @@ async def periodic_routstr_fee_payout() -> None:
                     await _record_payout_history(
                         quote_id=quote_id,
                         bolt11=bolt11,
-                        amount_sats=accumulated_sats,
+                        amount_sats=payout_sats,
                         mint_url=settings.primary_mint,
                         destination=ROUTSTR_LN_ADDRESS,
                     )
@@ -2442,7 +2593,7 @@ async def periodic_routstr_fee_payout() -> None:
                         proofs,
                         ROUTSTR_LN_ADDRESS,
                         "sat",
-                        amount=accumulated_sats,
+                        amount=payout_sats,
                         on_melt_quote=checkpoint_quote,
                     )
                 except _RoutstrFeePayoutAlreadyClaimed:
@@ -2510,6 +2661,8 @@ async def periodic_routstr_fee_payout() -> None:
                     "Routstr fee payout sent",
                     extra={
                         "accumulated_sats": accumulated_sats,
+                        "payout_sats": payout_sats,
+                        "owner_surplus_sats": owner_surplus_sats,
                         "amount_received": amount_received,
                     },
                 )

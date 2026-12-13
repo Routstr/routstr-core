@@ -66,6 +66,7 @@ def _upstream(base_url: str, forward: AsyncMock) -> MagicMock:
     upstream.provider_type = "test"
     upstream.base_url = base_url
     upstream.db_id = None
+    upstream.normalize_image_request_body.side_effect = lambda path, body: body
     upstream.prepare_headers = MagicMock(side_effect=lambda h: h)
     upstream.forward_request = forward
     return upstream

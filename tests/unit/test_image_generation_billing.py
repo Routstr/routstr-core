@@ -21,10 +21,15 @@ from routstr import proxy as proxy_module
 from routstr.auth import ReservationSnapshot, get_reservation_snapshot, pay_for_request
 from routstr.core.db import ApiKey, ModelRow, ReservationRelease
 from routstr.payment.helpers import calculate_discounted_max_cost
-from routstr.payment.image_pricing import ImagePriceTier, ImagePricing
+from routstr.payment.image_pricing import (
+    ImagePriceTier,
+    ImagePricing,
+    ImageRequestRefused,
+)
 from routstr.payment.models import Architecture, Model, Pricing, _row_to_model
-from routstr.upstream.base import BaseUpstreamProvider
-from routstr.upstream.venice import VeniceUpstreamProvider
+from routstr.upstream.base import BaseUpstreamProvider, _decoded_response_headers
+from routstr.upstream.openrouter import OpenRouterUpstreamProvider
+from routstr.upstream.venice import VeniceUpstreamProvider, _native_image_request
 
 from .proxy_test_utils import mock_request_stream, patch_proxy_session
 
@@ -111,6 +116,21 @@ async def _forward(
     provider: BaseUpstreamProvider | None = None,
     send: AsyncMock | None = None,
 ) -> tuple[bytes, ReservationSnapshot]:
+    _, out, snapshot = await _forward_response(
+        engine, path, upstream, model, body, provider, send
+    )
+    return out, snapshot
+
+
+async def _forward_response(
+    engine: AsyncEngine,
+    path: str,
+    upstream: httpx.Response,
+    model: Model = IMAGE_MODEL,
+    body: dict | None = None,
+    provider: BaseUpstreamProvider | None = None,
+    send: AsyncMock | None = None,
+) -> tuple[Any, bytes, ReservationSnapshot]:
     provider = provider or BaseUpstreamProvider(
         base_url="http://upstream", api_key="k", provider_fee=1.0
     )
@@ -149,7 +169,7 @@ async def _forward(
                 snapshot,
             )
             out = await _drain(response)
-    return out, snapshot
+    return response, out, snapshot
 
 
 async def _ledger(
@@ -251,6 +271,164 @@ async def test_binary_image_response_counts_as_one_image() -> None:
     _, spent, reserved, _ = await _ledger(engine, snapshot)
     assert spent == int(SATS_PER_IMAGE * 1000)
     assert reserved == 0
+
+
+@pytest.mark.asyncio
+async def test_binary_image_response_names_provider_and_count() -> None:
+    engine = await _engine()
+    provider = VeniceUpstreamProvider(api_key="k")
+    response, _, _ = await _forward_response(
+        engine,
+        "v1/image/edit",
+        _upstream(b"\x89PNG\r\n", "image/png"),
+        provider=provider,
+    )
+
+    assert response.headers["x-routstr-provider"] == "venice"
+    assert response.headers["x-routstr-provider-url"] == "https://api.venice.ai/api/v1"
+    assert response.headers["x-routstr-image-count"] == "1"
+    assert response.headers["x-routstr-cost-msats"] == str(int(SATS_PER_IMAGE * 1000))
+
+
+@pytest.mark.asyncio
+async def test_json_image_response_keeps_the_upstream_reported_provider() -> None:
+    engine = await _engine()
+    payload = {"provider": "Fireworks", "data": [{"b64_json": "a"}]}
+    response, out, _ = await _forward_response(
+        engine,
+        "v1/images/generations",
+        _upstream(json.dumps(payload).encode(), "application/json"),
+    )
+
+    assert json.loads(out) == payload
+    assert response.headers["x-routstr-provider"] == "base:Fireworks"
+    assert response.headers["x-routstr-image-count"] == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [
+        ("火", "base"),
+        ("Fire火works", "base:Fireworks"),
+        ("Fireworks\r\nSet-Cookie: x=1", "base:FireworksSet-Cookie: x=1"),
+        ("F" * 500, "base:" + "F" * 123),
+    ],
+    ids=["non-latin-1", "mixed", "crlf", "overlong"],
+)
+async def test_unsafe_reported_provider_still_returns_the_billed_images(
+    reported: str, expected: str
+) -> None:
+    engine = await _engine()
+    payload = {"provider": reported, "data": [{"b64_json": "a"}]}
+    response, out, snapshot = await _forward_response(
+        engine,
+        "v1/images/generations",
+        _upstream(json.dumps(payload).encode(), "application/json"),
+    )
+
+    assert json.loads(out) == payload
+    assert response.status_code == 200
+    assert response.headers["x-routstr-provider"] == expected
+    _, spent, reserved, status = await _ledger(engine, snapshot)
+    assert spent == int(SATS_PER_IMAGE * 1000)
+    assert reserved == 0
+    assert status == "charged"
+
+
+@pytest.mark.asyncio
+async def test_upstream_cannot_spoof_routstr_headers() -> None:
+    engine = await _engine()
+    payload = {"data": [{"b64_json": "a"}]}
+    upstream = httpx.Response(
+        200,
+        content=json.dumps(payload).encode(),
+        headers={
+            "content-type": "application/json",
+            "x-request-id": "u1",
+            "x-routstr-provider": "spoofed",
+            "X-Routstr-Provider-Url": "http://spoofed",
+            "x-routstr-image-count": "99",
+            "x-routstr-cost-msats": "0",
+        },
+        request=httpx.Request("POST", "http://upstream"),
+    )
+    response, _, _ = await _forward_response(engine, "v1/images/generations", upstream)
+
+    raw: dict[bytes, list[bytes]] = {}
+    for name, value in response.raw_headers:
+        raw.setdefault(name, []).append(value)
+    assert raw[b"x-routstr-provider"] == [b"base"]
+    assert raw[b"x-routstr-provider-url"] == [b"http://upstream"]
+    assert raw[b"x-routstr-image-count"] == [b"1"]
+    assert raw[b"x-routstr-cost-msats"] == [str(int(SATS_PER_IMAGE * 1000)).encode()]
+    assert raw[b"x-request-id"] == [b"u1"]
+
+
+def test_decoded_response_headers_drop_upstream_routstr_headers() -> None:
+    headers = httpx.Headers(
+        {
+            "content-type": "application/json",
+            "content-length": "10",
+            "x-request-id": "u1",
+            "X-Routstr-Provider": "spoofed",
+            "x-routstr-cost-msats": "0",
+        }
+    )
+
+    assert _decoded_response_headers(headers) == {
+        "content-type": "application/json",
+        "x-request-id": "u1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_openrouter_image_response_names_the_serving_provider() -> None:
+    engine = await _engine()
+    payload = {"provider": "GMICloud", "data": [{"b64_json": "a"}]}
+    response, _, _ = await _forward_response(
+        engine,
+        "v1/images/generations",
+        _upstream(json.dumps(payload).encode(), "application/json"),
+        provider=OpenRouterUpstreamProvider(api_key="k"),
+    )
+
+    assert response.headers["x-routstr-provider"] == "openrouter:GMICloud"
+    assert response.headers["x-routstr-provider-url"] == "https://openrouter.ai/api/v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base_url", ["http://10.0.0.5/v1", "https://upstream:8443/v1"], ids=["ip", "port"]
+)
+async def test_image_response_masks_a_private_provider_url(base_url: str) -> None:
+    engine = await _engine()
+    response, _, _ = await _forward_response(
+        engine,
+        "v1/image/upscale",
+        _upstream(b"\x89PNG\r\n", "image/png"),
+        provider=BaseUpstreamProvider(base_url=base_url, api_key="k", provider_fee=1.0),
+    )
+
+    assert response.headers["x-routstr-provider-url"] == "http://localhost"
+
+
+@pytest.mark.asyncio
+async def test_json_image_response_without_content_type_names_provider() -> None:
+    engine = await _engine()
+    payload = {"provider": "Fireworks", "data": [{"b64_json": "a"}]}
+    upstream = httpx.Response(
+        200,
+        content=json.dumps(payload).encode(),
+        request=httpx.Request("POST", "http://upstream"),
+    )
+    response, out, _ = await _forward_response(
+        engine, "v1/images/generations", upstream
+    )
+
+    assert json.loads(out) == payload
+    assert response.headers["x-routstr-provider"] == "base:Fireworks"
+    assert response.headers["x-routstr-image-count"] == "1"
 
 
 @pytest.mark.asyncio
@@ -443,7 +621,215 @@ async def test_venice_refuses_options_it_charges_extra_credits_for(
     forward.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_count", [1, 2])
+async def test_venice_auto_quality_matches_omission(image_count: int) -> None:
+    engine = await _engine()
+    upstream = VeniceUpstreamProvider(api_key="k", provider_fee=1.0)
+    body = {**BODY, "n": image_count}
+    payload: dict[str, object]
+    if image_count == 1:
+        expected_path = "/api/v1/images/generations"
+        expected_body = body
+        payload = {"data": [{"b64_json": "a"}]}
+    else:
+        expected_path = "/api/v1/image/generate"
+        expected_body = {**BODY, "variants": image_count, "format": "png"}
+        payload = {"images": ["a", "b"]}
+
+    send = AsyncMock(
+        side_effect=lambda *args, **kwargs: _upstream(
+            json.dumps(payload).encode(), "application/json"
+        )
+    )
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add(ApiKey(hashed_key="key", balance=BALANCE))
+            await session.commit()
+
+        with (
+            patch.object(
+                proxy_module, "get_candidates", return_value=[(TIERED_MODEL, upstream)]
+            ),
+            patch.object(proxy_module.settings, "fixed_pricing", False),
+            patch.object(proxy_module.settings, "image_max_request_usd", 0.0003),
+            patch.object(proxy_module, "sats_usd_price", return_value=0.0005),
+            patch.object(
+                proxy_module, "pay_for_request", wraps=pay_for_request
+            ) as hold,
+            patch.object(
+                proxy_module,
+                "create_session",
+                side_effect=lambda: AsyncSession(engine, expire_on_commit=False),
+            ),
+            patch("httpx.AsyncClient.send", send),
+        ):
+            for request_body in (body, {**body, "quality": "auto"}):
+                request = MagicMock(
+                    method="POST",
+                    headers={"authorization": "Bearer sk-key"},
+                    query_params={},
+                )
+                request.state.request_id = None
+                mock_request_stream(request, json.dumps(request_body).encode())
+                response = await proxy_module.proxy(request, "v1/images/generations")
+
+                assert response.status_code == 200, await _drain(response)
+                assert len(json.loads(await _drain(response))["data"]) == image_count
+
+        expected_charge = 250 * image_count
+        assert [call.args[1] for call in hold.await_args_list] == [expected_charge] * 2
+        assert [
+            (call.args[0].url.path, json.loads(call.args[0].content))
+            for call in send.await_args_list
+        ] == [(expected_path, expected_body)] * 2
+
+        async with AsyncSession(engine) as session:
+            key = await session.get(ApiKey, "key")
+            assert key is not None
+            assert key.total_spent == 2 * expected_charge
+            assert key.reserved_balance == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "quality"),
+    [("v1/images/generations", "hd"), ("v1/image/generate", "auto")],
+)
+async def test_venice_refuses_a_quality_the_model_does_not_price(
+    path: str, quality: str
+) -> None:
+    upstream = VeniceUpstreamProvider(api_key="k")
+    request = MagicMock(method="POST", headers={"authorization": "Bearer sk-x"})
+    request.state.request_id = "req-image"
+    body = {"model": TIERED_MODEL.id, "prompt": "a cat", "quality": quality}
+    mock_request_stream(request, json.dumps(body).encode())
+
+    with (
+        patch.object(
+            proxy_module, "get_candidates", return_value=[(TIERED_MODEL, upstream)]
+        ),
+        patch.object(proxy_module, "pay_for_request", AsyncMock()) as hold,
+        patch.object(upstream, "forward_request", AsyncMock()) as forward,
+        patch_proxy_session(MagicMock()),
+    ):
+        response = await proxy_module.proxy(request, path)
+
+    assert response.status_code == 400
+    assert "quality must be one of" in bytes(response.body).decode()
+    hold.assert_not_awaited()
+    forward.assert_not_awaited()
+
+
 def test_venice_forwards_those_options_when_disabled() -> None:
     upstream = VeniceUpstreamProvider(api_key="k")
-    upstream.check_image_request({"enhance_prompt": False, "enable_web_search": False})
-    upstream.check_image_request({"prompt": "a cat"})
+    upstream.check_image_request(
+        {"enhance_prompt": False, "enable_web_search": False}, IMAGE_MODEL
+    )
+    upstream.check_image_request({"prompt": "a cat"}, IMAGE_MODEL)
+
+
+@pytest.mark.asyncio
+async def test_venice_sends_a_tier_or_batch_to_its_native_route() -> None:
+    """Venice's OpenAI route makes one picture at the model's default tier."""
+    engine = await _engine()
+    native = {"id": "gen-1", "images": ["a", "b"]}
+    send = AsyncMock(
+        return_value=_upstream(json.dumps(native).encode(), "application/json")
+    )
+    body = {
+        "model": TIERED_MODEL.id,
+        "prompt": "a cat",
+        "quality": "low",
+        "n": 2,
+        "size": "1792x1024",
+        "response_format": "url",
+    }
+
+    out, snapshot = await _forward(
+        engine,
+        "v1/images/generations",
+        send.return_value,
+        model=TIERED_MODEL,
+        body=body,
+        provider=VeniceUpstreamProvider(api_key="k", provider_fee=1.0),
+        send=send,
+    )
+
+    assert send.await_args is not None
+    sent = send.await_args.args[0]
+    assert str(sent.url) == "https://api.venice.ai/api/v1/image/generate"
+    assert json.loads(sent.content) == {
+        "model": TIERED_MODEL.id,
+        "prompt": "a cat",
+        "quality": "low",
+        "variants": 2,
+        "width": 1792,
+        "height": 1024,
+        # The tier billed, so a long edge past 1536 is not made at 2K.
+        "resolution": "1K",
+        "format": "png",
+    }
+    answer = json.loads(out)
+    # As the OpenAI route answers a url: the picture inline.
+    assert answer["data"] == [
+        {"url": "data:image/png;base64,a"},
+        {"url": "data:image/png;base64,b"},
+    ]
+    _, spent, _, _ = await _ledger(engine, snapshot)
+    assert spent == math.ceil(2 * SATS_PER_IMAGE * (0.04 / 0.4) * 1000)
+
+
+@pytest.mark.asyncio
+async def test_venice_keeps_a_plain_request_on_its_openai_route() -> None:
+    engine = await _engine()
+    payload = {"created": 1, "data": [{"url": "http://x"}]}
+    send = AsyncMock(
+        return_value=_upstream(json.dumps(payload).encode(), "application/json")
+    )
+    body = {"model": IMAGE_MODEL.id, "prompt": "a cat", "response_format": "url"}
+
+    out, _ = await _forward(
+        engine,
+        "v1/images/generations",
+        send.return_value,
+        body=body,
+        provider=VeniceUpstreamProvider(api_key="k", provider_fee=1.0),
+        send=send,
+    )
+
+    assert send.await_args is not None
+    sent = send.await_args.args[0]
+    assert str(sent.url) == "https://api.venice.ai/api/v1/images/generations"
+    assert json.loads(sent.content) == body
+    assert json.loads(out) == payload
+
+
+@pytest.mark.parametrize(
+    ("book", "body", "native"),
+    [
+        # A pixel size the model does not price: made as billed.
+        (PRICE_BOOK, {"size": "1024x1024"}, None),
+        (None, {"quality": "high"}, None),
+        (
+            PRICE_BOOK,
+            {"resolution": "2K", "moderation": "low"},
+            {"resolution": "2K", "safe_mode": False, "format": "png"},
+        ),
+        (None, {"n": 2, "quality": "high"}, {"variants": 2, "format": "png"}),
+    ],
+)
+def test_venice_sends_only_what_its_openai_route_cannot_make_natively(
+    book: ImagePricing | None, body: dict, native: dict | None
+) -> None:
+    assert _native_image_request(body, book) == native
+
+
+def test_venice_refuses_more_pictures_than_it_makes() -> None:
+    upstream = VeniceUpstreamProvider(api_key="k")
+    for body in ({"n": 5}, {"n": "5"}, {"variants": 5}):
+        with pytest.raises(ImageRequestRefused):
+            upstream.check_image_request(body, IMAGE_MODEL)
+    upstream.check_image_request({"n": 4}, IMAGE_MODEL)

@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import random
 import re
 from typing import Any
 
@@ -36,11 +37,13 @@ from .core.middleware import mark
 from .core.not_found import build_not_found_response
 from .core.settings import settings
 from .payment.helpers import (
+    RequestBodyEstimateCache,
     calculate_discounted_max_cost,
     check_token_balance,
     create_error_response,
     create_upstream_error_response,
     get_max_cost_for_model,
+    use_request_body_estimates,
 )
 from .payment.image_pricing import (
     ImageRequestRefused,
@@ -203,6 +206,21 @@ def get_candidates(
     return None
 
 
+def _first_affordable_candidate_index(
+    candidates: list[tuple[Model, BaseUpstreamProvider, int, dict[str, Any]]],
+    available_msats: int,
+) -> int:
+    """Preserve routing order while skipping candidates the caller cannot fund."""
+    return next(
+        (
+            index
+            for index, (_, _, reservation_msats, _) in enumerate(candidates)
+            if reservation_msats <= available_msats
+        ),
+        0,
+    )
+
+
 def _model_ids_match(requested: str, selected: str) -> bool:
     if requested.lower() == selected.lower():
         return True
@@ -251,8 +269,9 @@ def _price_image_candidate(
     node's per-request budget is refused like one that cannot be bounded.
     """
     try:
+        body = upstream.normalize_image_request_body(path, body)
         requested_image_count(body)
-        upstream.check_image_request(body)
+        upstream.check_image_request(body, model)
         if is_openrouter_base_url(upstream.base_url):
             model = quote_image_endpoint(body, model, path)
     except ImageRequestRefused as refused:
@@ -354,6 +373,20 @@ def _select_unauthenticated_get_upstreams(
     return upstreams
 
 
+def _model_maps_refresh_interval_seconds() -> float:
+    """Current model-maps interval, re-read every loop so changes apply live.
+
+    A non-positive interval, or a false ``enable_model_maps_refresh``, disables
+    the loop by returning 0.
+    """
+    if not getattr(settings, "enable_model_maps_refresh", True):
+        return 0.0
+    try:
+        return float(getattr(settings, "model_maps_refresh_interval_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 async def refresh_model_maps() -> None:
     """Refresh global model and provider maps using the cost-based algorithm."""
     from sqlalchemy.orm import selectinload
@@ -402,12 +435,26 @@ async def refresh_model_maps() -> None:
 
 
 async def refresh_model_maps_periodically() -> None:
-    """Background task to refresh model maps every minute."""
-    import asyncio
+    """Background task keeping the routing maps in sync with their sources.
+
+    Interval and kill switch are re-read every iteration. Admin edits refresh
+    only the serving worker and the 5s upstream sync ignores ``ModelRow``
+    edits, so this loop (or a pricing or catalog refresh that re-prices models)
+    carries them to sibling workers. Up to 10% jitter keeps workers from rebuilding in lockstep.
+    """
+    _DISABLED_POLL_SECONDS = 60.0
 
     while True:
+        interval = _model_maps_refresh_interval_seconds()
+        if interval <= 0:
+            try:
+                await asyncio.sleep(_DISABLED_POLL_SECONDS)
+            except asyncio.CancelledError:
+                break
+            continue
+
         try:
-            await asyncio.sleep(60)
+            await asyncio.sleep(interval + random.uniform(0, max(0.0, interval * 0.1)))
             await refresh_model_maps()
         except asyncio.CancelledError:
             break
@@ -1049,31 +1096,110 @@ async def _proxy(
         # not charge for it, so no second provider is tried and no 5xx is
         # re-sent: one candidate, one POST, settle or refund.
         candidates = candidates[:1]
+        normalized_body = candidates[0][1].normalize_image_request_body(
+            path, request_body_dict
+        )
+        if normalized_body is not request_body_dict:
+            request_body_dict = normalized_body
+            request_body = json.dumps(normalized_body).encode()
 
-    # Reserve/max-cost checks use the best-ranked candidate; the failover loop
-    # below rebinds (model_obj, upstream) per candidate so forwarding and
-    # settlement always use the model of the provider actually being tried.
-    model_obj = candidates[0][0]
+    # Price every candidate for this request, but preserve the catalog's routing
+    # order whenever the caller can fund its preferred candidate. A lower-ranked
+    # candidate only moves to the front to avoid a false insufficient-balance
+    # rejection.
+    request_priced_candidates: list[
+        tuple[Model, BaseUpstreamProvider, int, dict[str, Any]]
+    ] = []
+    request_estimates = RequestBodyEstimateCache(request_body_dict)
+    for candidate_model, candidate_upstream in candidates:
+        candidate_envelope = await get_max_cost_for_model(
+            model=model_id, session=session, model_obj=candidate_model
+        )
+        candidate_pricing = build_pricing_trail(candidate_model, candidate_envelope)
+        with use_request_body_estimates(request_estimates):
+            candidate_reservation = await calculate_discounted_max_cost(
+                candidate_envelope,
+                request_body_dict,
+                model_obj=candidate_model,
+                path=path,
+                pricing_trail=candidate_pricing,
+                upstream=candidate_upstream,
+            )
+        request_priced_candidates.append(
+            (
+                candidate_model,
+                candidate_upstream,
+                candidate_reservation,
+                candidate_pricing,
+            )
+        )
 
-    _max_cost_for_model = await get_max_cost_for_model(
-        model=model_id, session=session, model_obj=model_obj
+    minimum_candidate = min(
+        request_priced_candidates, key=lambda candidate: candidate[2]
     )
-    pricing_trail = build_pricing_trail(model_obj, _max_cost_for_model)
-    max_cost_for_model = await calculate_discounted_max_cost(
-        _max_cost_for_model,
-        request_body_dict,
-        model_obj=model_obj,
-        path=path,
-        pricing_trail=pricing_trail,
-    )
+    _, _, minimum_reservation, minimum_pricing = minimum_candidate
+    x_cashu = headers.get("x-cashu", None)
+    auth = headers.get("authorization", None)
+    key: ApiKey | None = None
 
-    check_token_balance(
-        headers, request_body_dict, max_cost_for_model, pricing=pricing_trail
-    )
+    if x_cashu:
+        token_balance_msats = check_token_balance(
+            headers,
+            request_body_dict,
+            minimum_reservation,
+            pricing=minimum_pricing,
+        )
+        if isinstance(token_balance_msats, int):
+            affordable_index = _first_affordable_candidate_index(
+                request_priced_candidates, token_balance_msats
+            )
+            request_priced_candidates = request_priced_candidates[affordable_index:]
+    elif auth:
+        key = await get_bearer_token_key(
+            headers,
+            path,
+            session,
+            auth,
+            minimum_reservation,
+            model_id,
+            pricing=minimum_pricing,
+        )
+        mark(request, "auth")
+        if isinstance(key.total_balance, int):
+            affordable_index = _first_affordable_candidate_index(
+                request_priced_candidates, key.total_balance
+            )
+            request_priced_candidates = request_priced_candidates[affordable_index:]
+    else:
+        check_token_balance(
+            headers,
+            request_body_dict,
+            minimum_reservation,
+            pricing=minimum_pricing,
+        )
 
-    if x_cashu := headers.get("x-cashu", None):
+    candidates = [
+        (model, upstream) for model, upstream, _, _ in request_priced_candidates
+    ]
+    model_obj, _, max_cost_for_model, pricing_trail = request_priced_candidates[0]
+
+    if x_cashu:
         last_error = None
+        cheapest_unaffordable: tuple[int, dict[str, Any]] | None = None
         for i, (model_obj, upstream) in enumerate(candidates):
+            _, _, candidate_max, candidate_pricing = request_priced_candidates[i]
+            # Handlers redeem the token only once a candidate is tried, so a
+            # fallback skipped here leaves the caller's token unspent.
+            if (
+                isinstance(token_balance_msats, int)
+                and candidate_max > token_balance_msats
+            ):
+                if (
+                    cheapest_unaffordable is None
+                    or candidate_max < cheapest_unaffordable[0]
+                ):
+                    cheapest_unaffordable = (candidate_max, candidate_pricing)
+                continue
             _attribute_request(request, model_obj, upstream)
             try:
                 if is_ehbp:
@@ -1088,7 +1214,7 @@ async def _proxy(
                         request=request,
                         x_cashu_token=x_cashu,
                         path=path,
-                        max_cost_for_model=max_cost_for_model,
+                        max_cost_for_model=candidate_max,
                         model_obj=model_obj,
                         upstream=upstream,
                     )
@@ -1097,7 +1223,7 @@ async def _proxy(
                         request,
                         x_cashu,
                         path,
-                        max_cost_for_model,
+                        candidate_max,
                         model_obj,
                         request_body=request_body,
                     )
@@ -1106,7 +1232,7 @@ async def _proxy(
                         request,
                         x_cashu,
                         path,
-                        max_cost_for_model,
+                        candidate_max,
                         model_obj,
                         request_body=request_body,
                     )
@@ -1141,6 +1267,14 @@ async def _proxy(
 
         if last_error is not None:
             return create_upstream_error_response(last_error, request)
+        if cheapest_unaffordable is not None:
+            unaffordable_max, unaffordable_pricing = cheapest_unaffordable
+            check_token_balance(
+                headers,
+                request_body_dict,
+                unaffordable_max,
+                pricing=unaffordable_pricing,
+            )
         return create_error_response(
             "upstream_error",
             "All upstreams failed",
@@ -1150,17 +1284,8 @@ async def _proxy(
             error_scope=ERROR_SCOPE_UPSTREAM,
         )
 
-    elif auth := headers.get("authorization", None):
-        key = await get_bearer_token_key(
-            headers,
-            path,
-            session,
-            auth,
-            max_cost_for_model,
-            model_id,
-            pricing=pricing_trail,
-        )
-        mark(request, "auth")
+    elif auth:
+        assert key is not None
 
     else:
         if request.method not in ["GET"]:
@@ -1234,29 +1359,23 @@ async def _proxy(
         # End that read transaction before waiting on upstream response headers.
         await _finish_read_transaction(session)
 
-    # Tracks request params already removed in response to upstream rejections,
-    # shared across providers so a stripped param stays stripped on failover and
-    # the reactive retry can never loop unboundedly.
-    already_stripped: set[str] = set()
+    # A correction is local to the upstream that rejected the param: each
+    # candidate starts from the client's body, so a fallback that supports the
+    # param still receives it. ``already_stripped`` bounds the retries per
+    # candidate.
+    original_request_body = request_body
 
     for i, (model_obj, upstream) in enumerate(candidates):
+        request_body = original_request_body
+        already_stripped: set[str] = set()
         if i > 0 and request_body_dict:
             # The reservation was sized to the previous candidate's envelope;
             # settlement bills the serving candidate, so a pricier fallback
             # must be re-reserved at its own max cost before it is tried. A
             # candidate whose envelope the key cannot cover is rejected, just
             # as it would be had it been ranked first.
-            candidate_max = await get_max_cost_for_model(
-                model=model_id, session=session, model_obj=model_obj
-            )
-            candidate_pricing = build_pricing_trail(model_obj, candidate_max)
-            candidate_max = await calculate_discounted_max_cost(
-                candidate_max,
-                request_body_dict,
-                model_obj=model_obj,
-                path=path,
-                pricing_trail=candidate_pricing,
-            )
+            candidate_max = request_priced_candidates[i][2]
+            candidate_pricing = request_priced_candidates[i][3]
             if candidate_max > max_cost_for_model:
                 await revert_pay_for_request(
                     key, session, max_cost_for_model, reservation_snapshot
