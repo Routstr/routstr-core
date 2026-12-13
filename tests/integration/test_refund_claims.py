@@ -757,6 +757,50 @@ async def test_replay_prefers_the_token_of_the_newest_paid_claim(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sweeping", [False, True])
+async def test_apikey_refund_returns_persisted_token_after_cache_loss(
+    integration_session: AsyncSession, sweeping: bool
+) -> None:
+    session = integration_session
+    await _seed_key(session, balance=0)
+    receipt = CashuTransaction(
+        source="apikey",
+        api_key_hashed_key=KEY_HASH,
+        token="cashuApersisted_refund_token",
+        amount=5,
+        unit="sat",
+        sweep_started_at=int(time.time()) if sweeping else None,
+    )
+    session.add(receipt)
+    await session.commit()
+    receipt_id = receipt.id
+
+    if sweeping:
+        with pytest.raises(HTTPException) as exc:
+            await refund_wallet_endpoint(
+                authorization=f"Bearer sk-{KEY_HASH}", session=session
+            )
+        assert exc.value.status_code == 425
+        assert exc.value.headers and "Retry-After" in exc.value.headers
+        await session.refresh(receipt)
+        assert not receipt.collected
+
+        # An unsuccessful sweep releases the receipt for a later retry.
+        receipt.sweep_started_at = None
+        await session.commit()
+
+    session.expunge_all()
+    replay = await refund_wallet_endpoint(
+        authorization=f"Bearer sk-{KEY_HASH}", session=session
+    )
+    assert replay == {"token": receipt.token, "sats": "5"}
+    await session.rollback()
+    session.expunge_all()
+    stored = await session.get(CashuTransaction, receipt_id)
+    assert stored is not None and stored.collected
+
+
+@pytest.mark.asyncio
 async def test_swept_older_ledger_row_does_not_reject_the_newest_claim(
     integration_session: AsyncSession, patched_db_engine: None
 ) -> None:
