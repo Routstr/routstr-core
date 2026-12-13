@@ -1185,7 +1185,21 @@ async def _proxy(
 
     if x_cashu:
         last_error = None
+        cheapest_unaffordable: tuple[int, dict[str, Any]] | None = None
         for i, (model_obj, upstream) in enumerate(candidates):
+            _, _, candidate_max, candidate_pricing = request_priced_candidates[i]
+            # Handlers redeem the token only once a candidate is tried, so a
+            # fallback skipped here leaves the caller's token unspent.
+            if (
+                isinstance(token_balance_msats, int)
+                and candidate_max > token_balance_msats
+            ):
+                if (
+                    cheapest_unaffordable is None
+                    or candidate_max < cheapest_unaffordable[0]
+                ):
+                    cheapest_unaffordable = (candidate_max, candidate_pricing)
+                continue
             _attribute_request(request, model_obj, upstream)
             try:
                 if is_ehbp:
@@ -1200,7 +1214,7 @@ async def _proxy(
                         request=request,
                         x_cashu_token=x_cashu,
                         path=path,
-                        max_cost_for_model=max_cost_for_model,
+                        max_cost_for_model=candidate_max,
                         model_obj=model_obj,
                         upstream=upstream,
                     )
@@ -1209,7 +1223,7 @@ async def _proxy(
                         request,
                         x_cashu,
                         path,
-                        max_cost_for_model,
+                        candidate_max,
                         model_obj,
                         request_body=request_body,
                     )
@@ -1218,7 +1232,7 @@ async def _proxy(
                         request,
                         x_cashu,
                         path,
-                        max_cost_for_model,
+                        candidate_max,
                         model_obj,
                         request_body=request_body,
                     )
@@ -1253,6 +1267,14 @@ async def _proxy(
 
         if last_error is not None:
             return create_upstream_error_response(last_error, request)
+        if cheapest_unaffordable is not None:
+            unaffordable_max, unaffordable_pricing = cheapest_unaffordable
+            check_token_balance(
+                headers,
+                request_body_dict,
+                unaffordable_max,
+                pricing=unaffordable_pricing,
+            )
         return create_error_response(
             "upstream_error",
             "All upstreams failed",

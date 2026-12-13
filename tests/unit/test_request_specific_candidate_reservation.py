@@ -15,6 +15,7 @@ os.environ.setdefault("UPSTREAM_BASE_URL", "http://test")
 os.environ.setdefault("UPSTREAM_API_KEY", "test")
 
 from routstr import proxy as proxy_module  # noqa: E402
+from routstr.core.exceptions import UpstreamError  # noqa: E402
 from routstr.core.settings import settings  # noqa: E402
 from routstr.payment import helpers as payment_helpers  # noqa: E402
 from routstr.payment.models import Architecture, Model, Pricing  # noqa: E402
@@ -120,6 +121,125 @@ async def test_balance_gate_uses_first_affordable_n8_candidate(
     else:
         upstream_b.handle_x_cashu.assert_awaited_once()
         upstream_a.handle_x_cashu.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("first_completion", "fallback_completion", "fallback_reservation"),
+    [(2, 10, 81_000), (10, 2, 17_000)],
+)
+@pytest.mark.asyncio
+async def test_x_cashu_fallback_uses_its_own_reservation(
+    first_completion: float,
+    fallback_completion: float,
+    fallback_reservation: int,
+) -> None:
+    first = _model("candidate-a", max_prompt=1, max_completion=first_completion)
+    fallback = _model("candidate-b", max_prompt=1, max_completion=fallback_completion)
+    upstream_a = _upstream("candidate-a")
+    upstream_b = _upstream("candidate-b")
+    upstream_a.handle_x_cashu = AsyncMock(
+        side_effect=UpstreamError("down", status_code=503)
+    )
+    body = json.dumps({"model": MODEL_ID, "prompt": "hi", "n": 8}).encode()
+    request = MagicMock()
+    request.method = "POST"
+    request.headers = {"content-type": "application/json", "x-cashu": "token"}
+    request.state = MagicMock()
+    request.state.request_id = "x-cashu-fallback-reservation"
+    mock_request_stream(request, body)
+
+    with (
+        patch.object(
+            proxy_module,
+            "get_candidates",
+            return_value=[(first, upstream_a), (fallback, upstream_b)],
+        ),
+        patch.object(proxy_module, "check_token_balance", return_value=1_000_000),
+        patch.object(proxy_module, "record_failure"),
+        patch.object(settings, "fixed_pricing", False),
+        patch.object(settings, "tolerance_percentage", 0),
+        patch.object(settings, "min_request_msat", 1),
+        patch_proxy_session(MagicMock()),
+    ):
+        response = await proxy_module.proxy(request, "v1/completions")
+
+    assert response.status_code == 200
+    upstream_a.handle_x_cashu.assert_awaited_once()
+    upstream_b.handle_x_cashu.assert_awaited_once()
+    assert upstream_b.handle_x_cashu.await_args.args[3] == fallback_reservation
+
+
+async def _x_cashu_fallback_through_unaffordable(
+    candidates: list[tuple[Model, MagicMock]], token_balance_msats: int
+) -> Response:
+    candidates[0][1].handle_x_cashu = AsyncMock(
+        side_effect=UpstreamError("down", status_code=503)
+    )
+    body = json.dumps({"model": MODEL_ID, "prompt": "hi", "n": 8}).encode()
+    request = MagicMock()
+    request.method = "POST"
+    request.headers = {"content-type": "application/json", "x-cashu": "token"}
+    request.state = MagicMock()
+    request.state.request_id = "x-cashu-unaffordable-fallback"
+    mock_request_stream(request, body)
+
+    def balance_gate(
+        _headers: dict,
+        _body: dict,
+        reservation: int,
+        *,
+        pricing: dict | None = None,
+    ) -> int:
+        del pricing
+        if reservation > token_balance_msats:
+            raise HTTPException(status_code=402, detail="Insufficient balance")
+        return token_balance_msats
+
+    with (
+        patch.object(proxy_module, "get_candidates", return_value=candidates),
+        patch.object(proxy_module, "check_token_balance", side_effect=balance_gate),
+        patch.object(proxy_module, "record_failure"),
+        patch.object(settings, "fixed_pricing", False),
+        patch.object(settings, "tolerance_percentage", 0),
+        patch.object(settings, "min_request_msat", 1),
+        patch_proxy_session(MagicMock()),
+    ):
+        return await proxy_module.proxy(request, "v1/completions")
+
+
+@pytest.mark.asyncio
+async def test_x_cashu_skips_fallback_the_token_cannot_cover() -> None:
+    upstream_a = _upstream("candidate-a")
+    upstream_b = _upstream("candidate-b")
+    upstream_c = _upstream("candidate-c")
+    candidates = [
+        (_model("candidate-a", max_prompt=1, max_completion=2), upstream_a),
+        (_model("candidate-b", max_prompt=1, max_completion=10), upstream_b),
+        (_model("candidate-c", max_prompt=1, max_completion=3), upstream_c),
+    ]
+
+    response = await _x_cashu_fallback_through_unaffordable(candidates, 50_000)
+
+    assert response.status_code == 200
+    upstream_b.handle_x_cashu.assert_not_awaited()
+    upstream_c.handle_x_cashu.assert_awaited_once()
+    assert upstream_c.handle_x_cashu.await_args.args[3] == 25_000
+
+
+@pytest.mark.asyncio
+async def test_x_cashu_rejects_when_no_fallback_is_affordable() -> None:
+    upstream_a = _upstream("candidate-a")
+    upstream_b = _upstream("candidate-b")
+    candidates = [
+        (_model("candidate-a", max_prompt=1, max_completion=2), upstream_a),
+        (_model("candidate-b", max_prompt=1, max_completion=10), upstream_b),
+    ]
+
+    with pytest.raises(HTTPException) as rejected:
+        await _x_cashu_fallback_through_unaffordable(candidates, 50_000)
+
+    assert rejected.value.status_code == 402
+    upstream_b.handle_x_cashu.assert_not_awaited()
 
 
 @pytest.mark.asyncio
