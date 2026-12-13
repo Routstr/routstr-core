@@ -319,7 +319,7 @@ async def _refund_abandoned(payment: CashuTransaction) -> bool:
             )
             return False
         if not stored:
-            await _reclaim_unstored_refund(payment, token)
+            await _reclaim_unstored_refund(payment, token, amount)
             return False
     await finish_refund(request_id, refunded=True)
     logger.warning(
@@ -334,7 +334,9 @@ async def _refund_abandoned(payment: CashuTransaction) -> bool:
     return True
 
 
-async def _reclaim_unstored_refund(payment: CashuTransaction, token: str) -> None:
+async def _reclaim_unstored_refund(
+    payment: CashuTransaction, token: str, amount: int
+) -> None:
     """Take back a refund token that never left this process and retry later."""
     request_id = payment.request_id
     try:
@@ -344,7 +346,7 @@ async def _reclaim_unstored_refund(payment: CashuTransaction, token: str) -> Non
         logger.critical(
             "Refund token for abandoned X-Cashu payment was minted but neither "
             "stored nor reclaimed; manual reconciliation required",
-            extra={"request_id": request_id, "amount": payment.amount},
+            extra={"request_id": request_id, "amount": amount},
             exc_info=True,
         )
         await finish_refund(request_id, refunded=False)
@@ -362,7 +364,7 @@ async def _reclaim_unstored_refund(payment: CashuTransaction, token: str) -> Non
     logger.error(
         "Could not store the refund for an abandoned X-Cashu payment; "
         "reclaimed the token and will retry",
-        extra={"request_id": request_id, "amount": payment.amount},
+        extra={"request_id": request_id, "amount": amount},
     )
     assert request_id is not None
     for attempt in range(3):
@@ -376,7 +378,7 @@ async def _reclaim_unstored_refund(payment: CashuTransaction, token: str) -> Non
     logger.critical(
         "Reclaimed an unstored X-Cashu refund but could not reopen the payment; "
         "the funds are in the node wallet, manual reconciliation required",
-        extra={"request_id": request_id, "amount": payment.amount},
+        extra={"request_id": request_id, "amount": amount},
     )
 
 
@@ -392,7 +394,9 @@ async def _close_stale_refund(payment: CashuTransaction) -> None:
             "manual reconciliation required",
             extra={
                 "request_id": request_id,
-                "amount": payment.amount,
+                "amount": payment.refund_amount
+                if payment.refund_amount is not None
+                else payment.amount,
                 "unit": payment.unit,
                 "mint": payment.mint_url,
             },
