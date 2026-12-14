@@ -28,6 +28,14 @@ class GeminiUpstreamProvider(BaseUpstreamProvider):
     """
 
     provider_type = "gemini"
+    # The compat surface applies ``max_completion_tokens`` exactly like
+    # ``max_tokens`` (verified against /v1beta/openai: a 100-token cap returns
+    # ``finish_reason: "length"`` at 100 generated tokens, thinking included),
+    # so a client that declares only the modern spelling has declared a real
+    # cap. Without this flag the reservation keeps the model's whole completion
+    # envelope: on a 1M-context Gemini model that holds ~30k sats per request
+    # for work that bills tens of sats.
+    reads_max_completion_tokens = True
     default_base_url = "https://generativelanguage.googleapis.com/v1beta"
     platform_url = "https://aistudio.google.com/app/apikey"
     litellm_provider_prefix = "gemini/"

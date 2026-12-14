@@ -478,6 +478,24 @@ def test_prepare_request_body_without_store_is_untouched() -> None:
         assert provider.prepare_request_body(body, model) == body
 
 
+def test_prepare_request_body_forwards_the_modern_completion_cap() -> None:
+    """``max_completion_tokens`` reaches the upstream that the reservation credits.
+
+    ``reads_max_completion_tokens`` discounts the hold against this field, so
+    dropping it on the way out would reserve against a cap the upstream never
+    received.
+    """
+    provider, model = _gemini_provider_and_model()
+    assert provider.reads_max_completion_tokens is True
+    body = json.dumps(
+        {"model": "gemini-3-flash", "max_completion_tokens": 32000, "messages": []}
+    ).encode()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        out = provider.prepare_request_body(body, model)
+    assert out is not None
+    assert json.loads(out)["max_completion_tokens"] == 32000
+
+
 @pytest.mark.parametrize("body", [None, b"", b"not json", b"[1, 2]"])
 def test_prepare_request_body_passes_through_non_object(body: bytes | None) -> None:
     provider, model = _gemini_provider_and_model()
