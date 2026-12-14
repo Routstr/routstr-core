@@ -211,12 +211,14 @@ print(d["predicate"]["runDetails"]["builder"]["id"])
 print(internal["github_workflow_ref"])'
 ```
 
-The first line is `https://slsa.dev/provenance/v1`. The second is the build run
-(`…/actions/runs/<id>/attempts/<n>`) — an audit trail, not an identity you can
-compare against a constant. **The third line is the one to check:** it must be
+The first line is `https://slsa.dev/provenance/v1`. **The third line is the one
+to check against a constant:** it must be
 `Routstr/routstr-core/.github/workflows/enclava-deploy.yml@refs/heads/main`, the
-same string you pass to `--signer-subject`. `runDetails.builder.id` is a run URL
-and never names the workflow.
+same string you pass to `--signer-subject`. The second is the build run
+(`…/actions/runs/<id>/attempts/<n>`): `runDetails.builder.id` never names the
+workflow, but it is not decoration either — `enclava verify` matches
+`provenance_builder_id` **exactly**, so it cannot be carried across builds. Read
+it from the same provenance as the digest and pin it in the policy (step 10).
 
 `cosign` and `gh` appraise the signature locally against the identity you give
 them; the `curl` path only reads the public attestation. All three agree on the
@@ -275,8 +277,16 @@ install -m 600 /dev/null ~/.enclava/routstr-storage-password
 # write the password into it with your editor, never with `echo` into shell history
 ```
 
-Every restart needs it. Losing it means losing `/data`, which means a **new
-npub** and, with `AUTO_GENERATE_NSEC=true`, a silently minted new identity.
+Every restart needs it. Losing it is recoverable — `enclava recover` resets the
+unlock password from the app's BIP39 recovery mnemonic — but only while you
+still hold that mnemonic, and only if the volume itself survived: a `destroy`
+or a recreate deletes the volume, and then there is nothing left to unlock.
+
+The mnemonic is the part to watch. The CLI mints it at the first ownership claim
+— the first `deploy`, not `create` — and stores it in the protected local
+keystore. **It is never printed.** The `key setup` backup from step 2 was
+written before any claim, so it carries deploy keys only. Backing up again after
+the first deploy (step 6) is what makes the password recoverable.
 
 `create` only creates the app; it does not deploy it. The command prints the
 next step (`Next: run enclava deploy …`). Do not deploy yet: the node has to be
@@ -325,6 +335,26 @@ enclava logs --app routstr-core --log-private-key-file ~/.enclava/routstr-core-l
 `ENCLAVA_LOG_PRIVATE_KEY_BASE64URL` works instead of the file flag. A session
 created without `--approve-logs` cannot read logs at all; re-run
 `enclava login --approve-logs`.
+
+### Back up again, now that the mnemonic exists
+
+The first deploy claimed the storage volume, so the app's recovery mnemonic now
+lives in the CLI keystore — and the step 2 backup predates it. Confirm, then
+re-export:
+
+```sh
+enclava key status
+# Stored recovery mnemonics: 1 app(s) — routstr-core
+enclava key backup --out ~/.enclava/routstr-core-org-backup-after-claim.json
+```
+
+Keep that file off this machine. Repeat it after **every** claim — the first
+deploy of an app, a `destroy` + recreate — because each claim mints a new
+mnemonic, and an older backup only carries the ones that existed when it was
+written. The CLI says so itself: *“`key backup` covers deploy keys plus any
+mnemonics stored at deploy/claim time (default) … create a new one after each
+claim.”* `enclava recover` re-stores the verified mnemonic in the keystore too,
+and prints the same reminder.
 
 Sign in at `https://<your-origin>/admin`, then
 **Settings → Admin Settings → Change Admin Password**. Do not run a public node
@@ -489,13 +519,20 @@ that. Until it does, use the `nak` read above.
 Nothing here changes because it is an enclave. Follow
 [Quick Start](quickstart.md) phases 2–4:
 
-- **Back up first.** `/data` holds the SQLite database, the vault key that
-  decrypts the node nsec, the wallet, and the terminal-loss journal. The CLI has
-  no export or snapshot command: treat `/data` as backed up only if you can
-  reproduce it outside the enclave (keep your own copy of the storage password
-  and of anything the node cannot regenerate). A lost `/data` is a lost npub and
-  a lost wallet; `AUTO_GENERATE_NSEC=true` will mint a new identity silently
-  rather than warn you.
+- **Back up first.** The node writes to three volumes, and a copy of one is
+  not a copy of the node. `/data` holds the SQLite database, the vault key
+  (`/data/routstr_secret.key`) that decrypts the nsec, and the terminal-loss
+  journal. `/app/.wallet` holds the Cashu wallet — proofs, keysets and the
+  operation lock — opened as `db=".wallet"` relative to `/app` and declared a
+  volume of its own in `Dockerfile.enclava`: **this is where the sats live, and
+  `/data` does not contain them**. `/app/logs` holds `app.log` and
+  `usage_analytics.db`; regenerable, but the volume must exist or the first
+  write fails with `os error 30`. The CLI has no export or snapshot command:
+  treat a volume as backed up only if you can reproduce it outside the enclave
+  (keep your own copy of the storage password and of anything the node cannot
+  regenerate). Losing `/data` loses the npub; losing `/app/.wallet` loses the
+  balance; `AUTO_GENERATE_NSEC=true` will mint a new identity silently rather
+  than warn you.
 - Add an **upstream** (OpenAI, Anthropic, OpenRouter, …) and enable models.
 - Set **`http_url`** to your canonical origin. With no listing origins
   configured, the listing worker publishes nothing until it is set. With a
@@ -534,9 +571,57 @@ enclava verify --policy my-policy.json --save-bundle bundle.bin --json "https://
 ```
 
 `--policy-skeleton` is trust-on-first-use: it copies whatever the target claims.
-Edit every field, especially the `sigstore` block (the workflow identity) and
-`amd.allowed_measurements`, before you rely on it. Keep the saved bundle and the
-appraisal JSON: they are the evidence a later dispute is settled against.
+The one block it **cannot** fill is `sigstore` — every field ships as
+`REPLACE_WITH_*`, and a skeleton left as written fails `supply_chain.signatures`.
+These are the nine values, for an image built by this repository:
+
+| `sigstore` field | Value |
+|---|---|
+| `certificate_identity` | `https://github.com/Routstr/routstr-core/.github/workflows/enclava-deploy.yml@refs/heads/main` — the same string you passed to `--signer-subject` (step 5) |
+| `oidc_issuer` | `https://token.actions.githubusercontent.com` |
+| `source_repository` | `Routstr/routstr-core` — `owner/repo`; a full URL fails |
+| `workflow_ref` | `Routstr/routstr-core/.github/workflows/enclava-deploy.yml@refs/heads/main` — line 3 of the provenance read in step 3 |
+| `provenance_builder_id` | line 2 of that read, `https://github.com/Routstr/routstr-core/actions/runs/<id>/attempts/<n>` — **per build**, matched exactly |
+| `fulcio_roots_der_base64` | the Fulcio root, from Sigstore's `trusted_root.json` |
+| `fulcio_intermediates_der_base64` | the matching Fulcio intermediate |
+| `trusted_fulcio_root_sha256` | SHA-256 of the root certificate's DER |
+| `rekor_spki_der_base64` | the Rekor transparency-log public key |
+
+Sigstore publishes the last four in its trust root. This fills them and checks
+the root hash:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sigstore/root-signing/main/targets/trusted_root.json \
+  -o trusted_root.json
+
+jq --slurpfile tr trusted_root.json '
+  .sigstore.fulcio_roots_der_base64 =
+    [$tr[0].certificateAuthorities[] | select(.validFor.end == null)
+     | .certChain.certificates[-1].rawBytes]
+  | .sigstore.fulcio_intermediates_der_base64 =
+    [$tr[0].certificateAuthorities[] | select(.validFor.end == null)
+     | .certChain.certificates[0:-1][].rawBytes]
+  | .sigstore.rekor_spki_der_base64 =
+    [$tr[0].tlogs[] | select(.baseUrl == "https://rekor.sigstore.dev")
+     | .publicKey.rawBytes]
+' my-policy.json > my-policy.filled.json
+
+# SHA-256 of the root DER; put it in trusted_fulcio_root_sha256 as a one-element array
+jq -r '.certificateAuthorities[] | select(.validFor.end == null)
+       | .certChain.certificates[-1].rawBytes' trusted_root.json \
+  | base64 -d | sha256sum        # macOS: base64 -D | shasum -a 256
+```
+
+Then pin the image itself: `target.image_digests`,
+`amd.allowed_measurements`, and the `target.origins` / `deployment_ids` you
+actually claim. Leave `required_checks` alone — removing a check does not make
+the appraisal stricter, it makes it pass more easily.
+
+Because `provenance_builder_id` is a run URL, **the policy is per build**: a new
+image digest needs a new policy, not just a new `target.image_digests` entry.
+
+Keep the saved bundle and the appraisal JSON: they are the evidence a later
+dispute is settled against.
 
 A `PASS` requires every policy-required check to pass; a missing or ambiguous
 required fact is `INCONCLUSIVE`, never a pass.
@@ -626,10 +711,19 @@ enclava deploy --no-input --image ghcr.io/routstr/core@sha256:<new digest> \
   --storage-password-file ~/.enclava/routstr-storage-password
 ```
 
-`/data` is preserved, so the node keeps its npub and wallet. Your listing config
-does not need to change. Redeploying by digest — rather than by tag — is what
-keeps the evidence honest. A new digest normally needs a new team-signed
-kind-8428 record before a TEE-required client will accept it (see §11).
+`/data` and `/app/.wallet` are preserved, so the node keeps its npub and its
+balance. Your listing config does not need to change. Redeploying by digest —
+rather than by tag — is what keeps the evidence honest.
+
+Two things do change, and both are easy to miss:
+
+- `provenance_builder_id` in your trust policy is the **run URL** of the build
+  that produced the image, so it moves with every digest. Re-read it from the
+  new provenance (step 3) and update the policy, or `verify` fails
+  `supply_chain.signatures`.
+- a TEE-required client also wants a new team-signed kind-8428 record naming the
+  new digest; without it the client fails closed with
+  `ENCLAVA_RELEASE_NOT_FOUND` (see §11).
 
 ### Diagnostics worth knowing
 
@@ -638,6 +732,7 @@ kind-8428 record before a TEE-required client will accept it (see §11).
 | `os error 30` on boot | a write path is missing from `[storage] paths` and not declared `VOLUME` in the image |
 | `unsupported_cpu_shape` on create | `[resources] cpu` other than `"1"` |
 | node locked after a restart | storage is password-encrypted: run `enclava unlock` |
+| storage password forgotten | recoverable from the app's BIP39 mnemonic: `enclava key restore <post-claim backup>`, then `enclava recover --app routstr-core` while the app is locked |
 | `Published listing announcement to 0/3 relays` | egress is `restricted` (create-time), or relays are unreachable |
 | `[Errno 101] Network is unreachable` from upstream calls | same: egress posture |
 | `cosign_verification_failed` on deploy | the image is unsigned, or the pinned `--signer-subject` is not its Fulcio identity |
