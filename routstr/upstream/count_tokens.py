@@ -31,6 +31,7 @@ from ..payment.helpers import (
     estimate_tokens,
 )
 from ..payment.models import Model
+from ..payment.usage_multipliers import response_pricing_dimensions
 
 logger = get_logger(__name__)
 
@@ -256,6 +257,13 @@ class MissingUsageEstimator:
         # Set by ``observe`` from the response shape: a decision request whose
         # 200 carries no ``answers`` (an error body) generated nothing to bill.
         self._input_only = False
+        # Price-relevant dimensions reported by any observed chunk/response
+        # (e.g. OpenAI's top-level ``service_tier`` on an earlier SSE chunk).
+        self._observed_dimensions: dict[str, str] = {}
+
+    @property
+    def observed_dimensions(self) -> dict[str, str]:
+        return dict(self._observed_dimensions)
 
     def _estimate_input_tokens(self) -> int:
         if self._input_tokens is not None:
@@ -287,6 +295,7 @@ class MissingUsageEstimator:
 
     def observe(self, response_data: object) -> None:
         if isinstance(response_data, dict):
+            self._observed_dimensions.update(response_pricing_dimensions(response_data))
             event_type = response_data.get("type")
             if event_type in (
                 "response.completed",
@@ -335,16 +344,38 @@ class MissingUsageEstimator:
                 nested = response_data.get("response")
                 usage = nested.get("usage") if isinstance(nested, dict) else None
             if isinstance(usage, dict) and usage:
-                return {
-                    "model": model or response_data.get("model") or self.model_name,
-                    "usage": usage,
+                observed = {
+                    **self._observed_dimensions,
+                    **response_pricing_dimensions(response_data),
                 }
+                billing_usage = usage
+                usage_dims = {
+                    k: v
+                    for k, v in observed.items()
+                    if k != "service_tier" and k not in usage
+                }
+                if usage_dims:
+                    billing_usage = {**usage, **usage_dims}
+                result: dict[str, Any] = {
+                    "model": model or response_data.get("model") or self.model_name,
+                    "usage": billing_usage,
+                }
+                if "service_tier" in observed:
+                    result["service_tier"] = observed["service_tier"]
+                return result
             if not self._output_parts:
                 self.observe(response_data)
-        return {
+            else:
+                self._observed_dimensions.update(
+                    response_pricing_dimensions(response_data)
+                )
+        fallback: dict[str, Any] = {
             "model": model or self.model_name or "unknown",
             "usage": self.estimated_usage(model),
         }
+        if "service_tier" in self._observed_dimensions:
+            fallback["service_tier"] = self._observed_dimensions["service_tier"]
+        return fallback
 
     def response_data(self, model: str | None = None) -> dict[str, Any]:
         text = self.output_text
@@ -366,29 +397,43 @@ class MissingUsageEstimator:
 
         input_tokens = max(0, int(self._estimate_input_tokens()))
         output_tokens = max(0, int(output_tokens))
-        return {
-            "model": model or self.model_name or "unknown",
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "total_tokens": input_tokens + output_tokens,
-                "estimated": True,
-            },
+        usage: dict[str, Any] = {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "estimated": True,
         }
+        for dim_key, dim_val in self._observed_dimensions.items():
+            if dim_key != "service_tier":
+                usage[dim_key] = dim_val
+        result: dict[str, Any] = {
+            "model": model or self.model_name or "unknown",
+            "usage": usage,
+        }
+        if "service_tier" in self._observed_dimensions:
+            result["service_tier"] = self._observed_dimensions["service_tier"]
+        return result
 
     def openai_response_data(self, model: str | None = None) -> dict[str, Any]:
         """Same estimate in the OpenAI chat-completions usage dialect."""
         data = self.response_data(model)
         usage = data["usage"]
-        return {
-            "model": data["model"],
-            "usage": {
-                "prompt_tokens": usage["input_tokens"],
-                "completion_tokens": usage["output_tokens"],
-                "total_tokens": usage["total_tokens"],
-                "estimated": True,
-            },
+        openai_usage: dict[str, Any] = {
+            "prompt_tokens": usage["input_tokens"],
+            "completion_tokens": usage["output_tokens"],
+            "total_tokens": usage["total_tokens"],
+            "estimated": True,
         }
+        for dim_key, dim_val in self._observed_dimensions.items():
+            if dim_key != "service_tier":
+                openai_usage[dim_key] = dim_val
+        result: dict[str, Any] = {
+            "model": data["model"],
+            "usage": openai_usage,
+        }
+        if "service_tier" in data:
+            result["service_tier"] = data["service_tier"]
+        return result
 
 
 def count_tokens_locally(

@@ -286,6 +286,15 @@ async def calculate_discounted_max_cost(
 
     model_pricing = model_obj.sats_pricing if model_obj else None
     if not model_pricing:
+        multiplier = usage_multiplier(
+            getattr(model_obj, "usage_multipliers", None),
+            pricing_dimensions(body),
+            model,
+            warn=False,
+        )
+        if multiplier != 1.0 and max_cost_for_model > 0:
+            scaled = math.ceil(max_cost_for_model * multiplier)
+            return finish(max(settings.min_request_msat, scaled), scaled)
         return finish(max_cost_for_model)
 
     image_reservation = image_reservation_msats(body, model_obj, path)
@@ -405,15 +414,16 @@ async def calculate_discounted_max_cost(
             )
         adjusted += math.ceil((choices - 1) * per_choice_sats * 1000)
 
-    # Settlement scales every token rate when the response reports fast mode
-    # or US-only inference, so the hold scales by the same factor up front.
+    # Settlement scales every token rate when the response reports fast mode,
+    # US-only inference, or a paid service tier, so the hold scales by the
+    # same factor up front.
     multiplier = usage_multiplier(
         getattr(model_obj, "usage_multipliers", None),
         pricing_dimensions(body),
         model,
         warn=False,
     )
-    if multiplier != 1.0:
+    if multiplier != 1.0 and adjusted > 0:
         adjusted = math.ceil(adjusted * multiplier)
 
     # Searches are billed per request on top of tokens, so the token ceiling
