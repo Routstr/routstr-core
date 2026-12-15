@@ -62,7 +62,11 @@ from ..payment.cost_calculation import (
     unpriced_cost,
 )
 from ..payment.helpers import create_error_response
-from ..payment.image_pricing import produces_images, settle_image_sats
+from ..payment.image_pricing import (
+    produces_images,
+    record_image_settlement_metric,
+    settle_image,
+)
 from ..payment.models import (
     Model,
     Pricing,
@@ -2605,7 +2609,7 @@ class BaseUpstreamProvider:
     ) -> Response:
         """Settle an image response on what it carried.
 
-        ``settle_image_sats`` picks the unit the model's price book names:
+        ``settle_image`` picks the unit the model's price book names:
         the upstream's own USD cost, reported image tokens, or a flat price
         per image returned. A response with nothing to bill releases the
         reservation, and none is charged past it.
@@ -2635,7 +2639,11 @@ class BaseUpstreamProvider:
                 model_obj,
                 self.provider_fee,
                 reservation_snapshot,
-                precomputed_cost=calculate_flat_cost(1, max_cost_for_model / 1000),
+                precomputed_cost=calculate_flat_cost(
+                    1,
+                    max_cost_for_model / 1000,
+                    pricing_source="image_oversize_reservation",
+                ),
                 terminal_outcome=terminal_outcome,
             )
             raise
@@ -2643,22 +2651,8 @@ class BaseUpstreamProvider:
         is_json = _is_json_content_type(content_type) if content_type else True
         usage = read_image_response(content, is_json)
         body = parse_json_body(request_body)
-        total_sats = settle_image_sats(model_obj, body, usage, path)
-
-        if total_sats is None:
-            # The upstream reported no cost or usage we can bill on. An
-            # estimate is not a bill, so release the reservation.
-            total_sats = 0.0
-            logger.warning(
-                "Image response reports no billable cost or usage; releasing "
-                "the reservation",
-                extra={
-                    "model": model_id,
-                    "image_count": usage.image_count,
-                    "reserved_msats": max_cost_for_model,
-                    "key_hash": key.hashed_key[:8] + "...",
-                },
-            )
+        settlement = settle_image(model_obj, body, usage, path)
+        total_sats = settlement.sats if settlement.sats is not None else 0.0
 
         if total_sats * 1000 > max_cost_for_model:
             # The quote is what the key agreed to; an upstream charging more
@@ -2667,6 +2661,8 @@ class BaseUpstreamProvider:
                 "Image settlement exceeded its reservation; charging the reservation",
                 extra={
                     "model": model_id,
+                    "settlement_reason": settlement.reason,
+                    "pricing_source": settlement.pricing_source,
                     "settled_msats": math.ceil(total_sats * 1000),
                     "reserved_msats": max_cost_for_model,
                     "key_hash": key.hashed_key[:8] + "...",
@@ -2674,16 +2670,84 @@ class BaseUpstreamProvider:
             )
             total_sats = max_cost_for_model / 1000
 
-        if usage.image_count > 0 and total_sats <= 0:
-            logger.warning(
-                "Image response carries no per-image price; releasing the "
-                "reservation instead of billing a rate we do not have",
-                extra={
-                    "model": model_id,
-                    "image_count": usage.image_count,
-                    "key_hash": key.hashed_key[:8] + "...",
-                },
-            )
+        precomputed_cost = calculate_flat_cost(
+            1 if usage.image_count > 0 else 0,
+            total_sats,
+            pricing_source=settlement.pricing_source,
+        )
+        settled_msats = precomputed_cost.total_msats
+        released_msats = max(max_cost_for_model - settled_msats, 0)
+
+        book = model_obj.image_pricing if model_obj is not None else None
+        if usage.image_count > 0 and settlement.fallback:
+            warning_extra: dict[str, Any] = {
+                "event": (
+                    "image_unbilled_release"
+                    if settlement.unbilled_release or settled_msats <= 0
+                    else "image_fallback_settlement"
+                ),
+                "settlement_reason": settlement.reason,
+                "pricing_source": settlement.pricing_source,
+                "model": model_id,
+                "provider_type": self.provider_type,
+                "upstream_base_url": self.base_url,
+                "reported_provider": usage.provider,
+                "endpoint_tag": settlement.endpoint_tag,
+                "billing_unit": book.unit if book is not None else None,
+                "trust_upstream_cost": (
+                    book.trust_upstream_cost if book is not None else False
+                ),
+                "unreported_cost_usd": settlement.unreported_cost_usd,
+                "path": path,
+                "image_count": usage.image_count,
+                "output_image_tokens": usage.output_image_tokens,
+                "upstream_cost_usd": usage.upstream_cost_usd,
+                "reserved_msats": max_cost_for_model,
+                "settled_msats": settled_msats,
+                "released_msats": released_msats,
+                "key_hash": key.hashed_key[:8] + "...",
+            }
+            if settlement.sats is None:
+                # The upstream reported no cost or usage we can bill on. An
+                # estimate is not a bill, so release the reservation.
+                logger.warning(
+                    "Image response reports no billable cost or usage; releasing "
+                    "the reservation",
+                    extra=warning_extra,
+                )
+            elif settlement.reason == "pinned_endpoint_unreported_cost_fallback":
+                if settled_msats <= 0:
+                    logger.warning(
+                        "Pinned image endpoint omitted upstream cost and "
+                        "cheapest-variant fallback resolved to zero; releasing "
+                        "the reservation",
+                        extra=warning_extra,
+                    )
+                else:
+                    logger.warning(
+                        "Pinned image endpoint omitted upstream cost; billing "
+                        "cheapest-variant fallback",
+                        extra=warning_extra,
+                    )
+            elif settlement.reason == "pinned_endpoint_listed_price_fallback":
+                if settled_msats <= 0:
+                    logger.warning(
+                        "Pinned image endpoint omitted upstream cost and listed "
+                        "price fallback resolved to zero; releasing the reservation",
+                        extra=warning_extra,
+                    )
+                else:
+                    logger.warning(
+                        "Pinned image endpoint omitted upstream cost; billing "
+                        "listed endpoint price fallback",
+                        extra=warning_extra,
+                    )
+            elif settlement.reason == "unpriced_model":
+                logger.warning(
+                    "Image response carries no per-image price; releasing the "
+                    "reservation instead of billing a rate we do not have",
+                    extra=warning_extra,
+                )
 
         cost_data = await adjust_payment_for_tokens(
             key,
@@ -2693,10 +2757,14 @@ class BaseUpstreamProvider:
             model_obj,
             self.provider_fee,
             reservation_snapshot,
-            precomputed_cost=calculate_flat_cost(
-                1 if usage.image_count > 0 else 0, total_sats
-            ),
+            precomputed_cost=precomputed_cost,
             terminal_outcome=terminal_outcome,
+        )
+        record_image_settlement_metric(
+            settlement,
+            image_count=usage.image_count,
+            reserved_msats=max_cost_for_model,
+            settled_msats=settled_msats,
         )
 
         logger.info(
@@ -2707,6 +2775,13 @@ class BaseUpstreamProvider:
                 "output_image_tokens": usage.output_image_tokens,
                 "upstream_cost_usd": usage.upstream_cost_usd,
                 "total_sats": total_sats,
+                "settled_msats": settled_msats,
+                "reserved_msats": max_cost_for_model,
+                "settlement_reason": settlement.reason,
+                "pricing_source": settlement.pricing_source,
+                "settlement_fallback": settlement.fallback,
+                "unbilled_release": settlement.unbilled_release,
+                "endpoint_tag": settlement.endpoint_tag,
                 "key_hash": key.hashed_key[:8] + "...",
             },
         )
@@ -6706,7 +6781,12 @@ class BaseUpstreamProvider:
         if not _x_cashu_path_has_settlement_handler(path):
             logger.warning(
                 "Rejecting X-Cashu request for unsupported endpoint",
-                extra={"path": path, "method": request.method},
+                extra={
+                    "path": path,
+                    "method": request.method,
+                    "model": model_obj.id,
+                    "is_image_generation": is_image_generation_path(path),
+                },
             )
             return create_error_response(
                 "invalid_request_error",

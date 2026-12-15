@@ -10,21 +10,29 @@ client routing is refused.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel import SQLModel
+from sqlmodel.ext.asyncio.session import AsyncSession
 
+import routstr.auth as auth_module
 from routstr import proxy as proxy_module
-from routstr.auth import ReservationSnapshot
-from routstr.core.db import ApiKey
+from routstr.auth import ReservationSnapshot, get_reservation_snapshot, pay_for_request
+from routstr.core.db import ApiKey, ReservationRelease
 from routstr.core.settings import settings
 from routstr.payment.image_pricing import (
     ImageRequestRefused,
     ImageUsage,
+    get_image_settlement_metrics,
     image_reservation_msats,
     quote_image_endpoint,
+    reset_image_settlement_metrics,
     settle_image_sats,
 )
 from routstr.payment.models import Architecture, Model, Pricing
@@ -506,3 +514,257 @@ async def test_an_image_only_model_is_refused_on_text_routes(path: str) -> None:
     assert response.status_code == 400
     assert "requires the images API" in json.dumps(_body(response))
     forward.assert_not_awaited()
+
+
+async def _settle_pinned(
+    quoted: Model,
+    body: dict,
+    payload: dict,
+    reserved: int,
+) -> tuple[int, int, int, str | None]:
+    balance_start = 500_000
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as connection:
+        await connection.run_sync(SQLModel.metadata.create_all)
+
+    provider = OpenRouterUpstreamProvider(api_key="k", provider_fee=1.0)
+    upstream = httpx.Response(
+        200,
+        content=json.dumps(payload).encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://openrouter.ai/api/v1/images"),
+    )
+    request = MagicMock()
+    request.method = "POST"
+    request.query_params = {}
+    request.state.request_id = "req-pinned"
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            key = ApiKey(hashed_key="key", balance=balance_start)
+            session.add(key)
+            await session.commit()
+            await pay_for_request(key, reserved, session)
+            snapshot = await get_reservation_snapshot(key, session)
+            with (
+                patch("httpx.AsyncClient.send", AsyncMock(return_value=upstream)),
+                patch(
+                    "routstr.payment.cost_calculation.sats_usd_price",
+                    return_value=5.0e-4,
+                ),
+                patch(
+                    "routstr.upstream.base.create_session",
+                    side_effect=lambda: AsyncSession(engine, expire_on_commit=False),
+                ),
+                patch(
+                    "routstr.upstream.base.adjust_payment_for_tokens",
+                    auth_module.adjust_payment_for_tokens,
+                ),
+            ):
+                response = await provider.forward_request(
+                    request,
+                    "v1/images/generations",
+                    {},
+                    json.dumps(body).encode(),
+                    key,
+                    reserved,
+                    session,
+                    quoted,
+                    snapshot,
+                )
+                assert response.status_code == 200
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            settled = await session.get(ApiKey, snapshot.key_hash)
+            record = await session.get(ReservationRelease, snapshot.release_id)
+            assert settled is not None
+            return (
+                settled.balance,
+                settled.total_spent,
+                settled.reserved_balance,
+                record.status if record else None,
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage", [None, {"cost": 0}])
+async def test_pinned_cheapest_variant_fallback_emits_warning_metrics_and_pricing_source(
+    usage: dict | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Omitting cost on a multi-variant endpoint bills the cheapest variant
+    and surfaces a structured fallback warning + counter + pricing_source."""
+    reset_image_settlement_metrics()
+    model = _model(
+        _endpoint(
+            "seed", _per_image(0.045), _per_image(0.09, variant="high_resolution")
+        )
+    )
+    body = {"model": "img", "prompt": "x"}
+    quoted = quote_image_endpoint(body, model)
+    reserved = image_reservation_msats(body, quoted)
+    assert reserved == _msats(0.09)
+
+    payload: dict[str, Any] = {"data": [{"b64_json": "a"}]}
+    if usage is not None:
+        payload["usage"] = usage
+
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        balance, spent, held, status = await _settle_pinned(
+            quoted, body, payload, reserved
+        )
+
+    assert spent == _msats(0.045)
+    assert balance == 500_000 - _msats(0.045)
+    assert held == 0
+    assert status == "charged"
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert record.event == "image_fallback_settlement"  # type: ignore[attr-defined]
+    assert (
+        record.settlement_reason == "pinned_endpoint_unreported_cost_fallback"  # type: ignore[attr-defined]
+    )
+    assert record.pricing_source == "image_unreported_cost_fallback"  # type: ignore[attr-defined]
+    assert record.endpoint_tag == "seed"  # type: ignore[attr-defined]
+    assert record.unreported_cost_usd == pytest.approx(0.045)  # type: ignore[attr-defined]
+    assert record.reserved_msats == _msats(0.09)  # type: ignore[attr-defined]
+    assert record.settled_msats == _msats(0.045)  # type: ignore[attr-defined]
+    assert record.released_msats == _msats(0.09) - _msats(0.045)  # type: ignore[attr-defined]
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"pinned_endpoint_unreported_cost_fallback": 1}
+    assert metrics["images_by_reason"] == {
+        "pinned_endpoint_unreported_cost_fallback": 1
+    }
+    assert metrics["fallbacks_total"] == 1
+    assert metrics["fallback_released_msats_total"] == _msats(0.09) - _msats(0.045)
+    assert metrics["unbilled_releases_total"] == 0
+
+    record_outcome.assert_called_once()
+    assert (
+        record_outcome.call_args.args[0].pricing_source
+        == "image_unreported_cost_fallback"
+    )
+    assert record_outcome.call_args.kwargs["revenue_msats"] == _msats(0.045)
+
+
+@pytest.mark.asyncio
+async def test_pinned_zero_unreported_cost_fallback_counts_as_unbilled_release(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When the cheapest listed variant is $0.00 and upstream omits cost, the
+    fallback resolves to an unbilled release and must be surfaced as one."""
+    reset_image_settlement_metrics()
+    model = _model(
+        _endpoint(
+            "free-tier",
+            _per_image(0.0, variant="1k"),
+            _per_image(0.1, variant="4k"),
+            supported={"resolution": {"type": "enum", "values": ["1K", "4K"]}},
+        )
+    )
+    body = {"model": "img", "prompt": "x", "resolution": "4K"}
+    quoted = quote_image_endpoint(body, model)
+    reserved = image_reservation_msats(body, quoted)
+    assert reserved == _msats(0.1)
+
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        balance, spent, held, _ = await _settle_pinned(
+            quoted, body, {"data": [{"b64_json": "a"}]}, reserved
+        )
+
+    assert spent == 0
+    assert balance == 500_000
+    assert held == 0
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert record.event == "image_unbilled_release"  # type: ignore[attr-defined]
+    assert (
+        record.settlement_reason == "pinned_endpoint_unreported_cost_fallback"  # type: ignore[attr-defined]
+    )
+    assert record.endpoint_tag == "free-tier"  # type: ignore[attr-defined]
+    assert record.unreported_cost_usd == 0.0  # type: ignore[attr-defined]
+    assert record.settled_msats == 0  # type: ignore[attr-defined]
+    assert record.released_msats == reserved  # type: ignore[attr-defined]
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"pinned_endpoint_unreported_cost_fallback": 1}
+    assert metrics["fallbacks_total"] == 1
+    assert metrics["unbilled_releases_total"] == 1
+    assert metrics["unbilled_images_total"] == 1
+    assert metrics["unbilled_released_msats_total"] == reserved
+
+    record_outcome.assert_called_once()
+    assert (
+        record_outcome.call_args.args[0].pricing_source
+        == "image_unreported_cost_fallback"
+    )
+    assert record_outcome.call_args.kwargs["revenue_msats"] == 0
+
+
+@pytest.mark.asyncio
+async def test_pinned_endpoint_with_reported_cost_emits_no_fallback_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reset_image_settlement_metrics()
+    model = _model(
+        _endpoint(
+            "seed", _per_image(0.045), _per_image(0.09, variant="high_resolution")
+        )
+    )
+    body = {"model": "img", "prompt": "x"}
+    quoted = quote_image_endpoint(body, model)
+    reserved = image_reservation_msats(body, quoted)
+    assert reserved == _msats(0.09)
+
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        balance, spent, held, status = await _settle_pinned(
+            quoted,
+            body,
+            {"data": [{"b64_json": "a"}], "usage": {"cost": 0.09}},
+            reserved,
+        )
+
+    assert spent == _msats(0.09)
+    assert balance == 500_000 - _msats(0.09)
+    assert held == 0
+    assert status == "charged"
+    assert [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ] == []
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"upstream_cost": 1}
+    assert metrics["fallbacks_total"] == 0
+    assert metrics["unbilled_releases_total"] == 0
+
+    record_outcome.assert_called_once()
+    assert record_outcome.call_args.args[0].pricing_source == "image_upstream_cost"
+    assert record_outcome.call_args.kwargs["revenue_msats"] == _msats(0.09)

@@ -125,14 +125,21 @@ def unpriced_cost(
     return cost
 
 
-def calculate_flat_cost(units: int, sats_per_unit: float) -> CostData:
+def calculate_flat_cost(
+    units: int,
+    sats_per_unit: float,
+    *,
+    pricing_source: str = "missing",
+) -> CostData:
     """Price a request billed per produced unit instead of per token.
 
     Image generation is the case this exists for: no usage object, so the
     token path would release the reservation and serve the request free.
     """
     if units <= 0 or not is_usable_rate(sats_per_unit) or sats_per_unit <= 0:
-        return _empty_cost()
+        cost = _empty_cost()
+        cost.pricing_source = pricing_source
+        return cost
 
     total_sats = units * sats_per_unit
     total_msats = math.ceil(total_sats * 1000)
@@ -146,6 +153,7 @@ def calculate_flat_cost(units: int, sats_per_unit: float) -> CostData:
         output_msats=total_msats,
         total_msats=total_msats,
         total_usd=total_usd,
+        pricing_source=pricing_source,
     )
 
 

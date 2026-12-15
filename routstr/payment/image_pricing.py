@@ -28,8 +28,9 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic.v1 import BaseModel
@@ -41,11 +42,16 @@ __all__ = [
     "MAX_RESERVED_IMAGES",
     "ImagePriceTier",
     "ImagePricing",
+    "ImageSettlement",
+    "ImageSettlementReason",
     "ImageUsage",
     "ImageBillingUnit",
+    "get_image_settlement_metrics",
     "image_reservation_msats",
     "ImageRequestRefused",
     "quote_image_endpoint",
+    "record_image_settlement_metric",
+    "reset_image_settlement_metrics",
     "with_image_book",
     "output_megapixels",
     "per_image_sats",
@@ -55,10 +61,26 @@ __all__ = [
     "requested_image_count",
     "resolution_label",
     "select_image_price_usd",
+    "settle_image",
     "settle_image_sats",
 ]
 
 ImageBillingUnit = Literal["image", "token", "megapixel"]
+ImageSettlementReason = Literal[
+    "no_model",
+    "no_images",
+    "upstream_cost",
+    "missing_upstream_cost",
+    "pinned_endpoint_unreported_cost_fallback",
+    "pinned_endpoint_listed_price_fallback",
+    "image_tokens",
+    "missing_output_image_tokens",
+    "zero_token_cost",
+    "upscale",
+    "megapixel",
+    "per_image",
+    "unpriced_model",
+]
 
 # 1K is nominally 1024x1024, 2K is 2048x2048. A pixel size maps onto a class by
 # area, bounded at twice the nominal area so a class's portrait and landscape
@@ -473,10 +495,103 @@ def reference_images_sats(model: "Model | None", body: dict) -> float:
     return _sats_per_usd(model) * model.image_pricing.reference_usd(body)
 
 
-def settle_image_sats(
+@dataclass(frozen=True)
+class ImageSettlement:
+    """Settlement result for an image response, with its billing reason.
+
+    ``sats`` is ``None`` when a non-empty image response cannot be metered and
+    the caller must release the reservation instead of charging an estimate.
+    ``fallback`` is ``True`` whenever authoritative upstream metering was
+    absent or unusable and settlement either released the hold with zero charge
+    or degraded to a pinned-endpoint fallback price.
+    """
+
+    sats: float | None
+    reason: ImageSettlementReason
+    pricing_source: str
+    fallback: bool = False
+    unbilled_release: bool = False
+    endpoint_tag: str | None = None
+    unreported_cost_usd: float | None = None
+
+
+_IMAGE_SETTLEMENT_METRICS_LOCK = threading.Lock()
+_IMAGE_SETTLEMENT_COUNTS: dict[str, int] = {}
+_IMAGE_SETTLEMENT_IMAGES: dict[str, int] = {}
+_IMAGE_SETTLEMENT_RELEASED_MSATS: dict[str, int] = {}
+_IMAGE_SETTLEMENT_TOTALS: dict[str, int] = {
+    "unbilled_releases": 0,
+    "unbilled_images": 0,
+    "unbilled_released_msats": 0,
+    "fallbacks": 0,
+    "fallback_released_msats": 0,
+}
+
+
+def record_image_settlement_metric(
+    settlement: ImageSettlement,
+    *,
+    image_count: int,
+    reserved_msats: int,
+    settled_msats: int,
+) -> None:
+    """Record per-reason counters for image generation settlements."""
+    released_msats = max(reserved_msats - settled_msats, 0)
+    clamped_images = max(image_count, 0)
+    is_unbilled_release = clamped_images > 0 and (
+        settlement.unbilled_release or settled_msats <= 0
+    )
+    with _IMAGE_SETTLEMENT_METRICS_LOCK:
+        reason = settlement.reason
+        _IMAGE_SETTLEMENT_COUNTS[reason] = _IMAGE_SETTLEMENT_COUNTS.get(reason, 0) + 1
+        _IMAGE_SETTLEMENT_IMAGES[reason] = (
+            _IMAGE_SETTLEMENT_IMAGES.get(reason, 0) + clamped_images
+        )
+        _IMAGE_SETTLEMENT_RELEASED_MSATS[reason] = (
+            _IMAGE_SETTLEMENT_RELEASED_MSATS.get(reason, 0) + released_msats
+        )
+        if settlement.fallback:
+            _IMAGE_SETTLEMENT_TOTALS["fallbacks"] += 1
+            _IMAGE_SETTLEMENT_TOTALS["fallback_released_msats"] += released_msats
+        if is_unbilled_release:
+            _IMAGE_SETTLEMENT_TOTALS["unbilled_releases"] += 1
+            _IMAGE_SETTLEMENT_TOTALS["unbilled_images"] += clamped_images
+            _IMAGE_SETTLEMENT_TOTALS["unbilled_released_msats"] += released_msats
+
+
+def get_image_settlement_metrics() -> dict[str, Any]:
+    """Return a snapshot of image settlement counters for operator observability."""
+    with _IMAGE_SETTLEMENT_METRICS_LOCK:
+        return {
+            "by_reason": dict(_IMAGE_SETTLEMENT_COUNTS),
+            "images_by_reason": dict(_IMAGE_SETTLEMENT_IMAGES),
+            "released_msats_by_reason": dict(_IMAGE_SETTLEMENT_RELEASED_MSATS),
+            "unbilled_releases_total": _IMAGE_SETTLEMENT_TOTALS["unbilled_releases"],
+            "unbilled_images_total": _IMAGE_SETTLEMENT_TOTALS["unbilled_images"],
+            "unbilled_released_msats_total": _IMAGE_SETTLEMENT_TOTALS[
+                "unbilled_released_msats"
+            ],
+            "fallbacks_total": _IMAGE_SETTLEMENT_TOTALS["fallbacks"],
+            "fallback_released_msats_total": _IMAGE_SETTLEMENT_TOTALS[
+                "fallback_released_msats"
+            ],
+        }
+
+
+def reset_image_settlement_metrics() -> None:
+    """Clear in-process image settlement counters."""
+    with _IMAGE_SETTLEMENT_METRICS_LOCK:
+        _IMAGE_SETTLEMENT_COUNTS.clear()
+        _IMAGE_SETTLEMENT_IMAGES.clear()
+        _IMAGE_SETTLEMENT_RELEASED_MSATS.clear()
+        for key in _IMAGE_SETTLEMENT_TOTALS:
+            _IMAGE_SETTLEMENT_TOTALS[key] = 0
+
+
+def settle_image(
     model: "Model | None", body: dict, usage: ImageUsage, path: str = ""
-) -> float | None:
-    """Sats to charge for what an image response actually carried.
+) -> ImageSettlement:
+    """Settle an image response and classify the pricing path that applied.
 
     Preference order, each falling through when it has nothing to bill on:
 
@@ -489,37 +604,131 @@ def settle_image_sats(
     ``trust_upstream_cost``. An endpoint's book that got no cost bills its
     cheapest listed variant per image: the response does not say which was
     made, so anything dearer could overcharge the key. Any other book that
-    trusts the upstream's cost but got none, or a ``token`` book whose response reports no usable tokens, cannot
-    be metered; ``None`` tells the caller to release the reservation rather
-    than bill an estimate as if it were authoritative.
+    trusts the upstream's cost but got none, or a ``token`` book whose
+    response reports no usable tokens, cannot be metered; ``sats=None`` tells
+    the caller to release the reservation rather than bill an estimate as if
+    it were authoritative.
 
     A response with no images and no reported cost is free; the reservation
     is released instead.
     """
-    if model is None or usage.image_count <= 0:
-        return 0.0
+    if model is None:
+        return ImageSettlement(
+            sats=0.0, reason="no_model", pricing_source="image_no_model"
+        )
+    if usage.image_count <= 0:
+        return ImageSettlement(
+            sats=0.0, reason="no_images", pricing_source="image_no_images"
+        )
 
     book = model.image_pricing
     rate = _sats_per_usd(model)
 
     if book is not None and rate > 0:
         if book.trust_upstream_cost and usage.upstream_cost_usd > 0:
-            return rate * usage.upstream_cost_usd
+            return ImageSettlement(
+                sats=rate * usage.upstream_cost_usd,
+                reason="upstream_cost",
+                pricing_source="image_upstream_cost",
+                endpoint_tag=book.endpoint_tag,
+            )
         if book.trust_upstream_cost and book.endpoint_tag is None:
-            return None
+            return ImageSettlement(
+                sats=None,
+                reason="missing_upstream_cost",
+                pricing_source="image_missing_upstream_cost",
+                fallback=True,
+                unbilled_release=True,
+            )
         if book.endpoint_tag is not None and book.unreported_cost_usd is not None:
-            return usage.image_count * rate * book.unreported_cost_usd + (
+            sats = usage.image_count * rate * book.unreported_cost_usd + (
                 reference_images_sats(model, body)
+            )
+            return ImageSettlement(
+                sats=sats,
+                reason="pinned_endpoint_unreported_cost_fallback",
+                pricing_source="image_unreported_cost_fallback",
+                fallback=True,
+                unbilled_release=sats <= 0,
+                endpoint_tag=book.endpoint_tag,
+                unreported_cost_usd=book.unreported_cost_usd,
             )
         if book.unit == "token":
             if usage.output_image_tokens <= 0:
-                return None
+                return ImageSettlement(
+                    sats=None,
+                    reason="missing_output_image_tokens",
+                    pricing_source="image_missing_output_tokens",
+                    fallback=True,
+                    unbilled_release=True,
+                    endpoint_tag=book.endpoint_tag,
+                )
             token_usd = book.token_usd(usage)
-            return rate * token_usd if token_usd > 0 else None
+            if token_usd <= 0:
+                return ImageSettlement(
+                    sats=None,
+                    reason="zero_token_cost",
+                    pricing_source="image_zero_token_cost",
+                    fallback=True,
+                    unbilled_release=True,
+                    endpoint_tag=book.endpoint_tag,
+                )
+            return ImageSettlement(
+                sats=rate * token_usd,
+                reason="image_tokens",
+                pricing_source="image_tokens",
+                endpoint_tag=book.endpoint_tag,
+            )
 
-    return usage.image_count * per_image_sats(
+    sats = usage.image_count * per_image_sats(
         model, body, path
     ) + reference_images_sats(model, body)
+    endpoint_tag = book.endpoint_tag if book is not None else None
+    if book is not None and rate > 0 and book.trust_upstream_cost and endpoint_tag:
+        return ImageSettlement(
+            sats=sats,
+            reason="pinned_endpoint_listed_price_fallback",
+            pricing_source="image_pinned_listed_price_fallback",
+            fallback=True,
+            unbilled_release=sats <= 0,
+            endpoint_tag=endpoint_tag,
+        )
+    if sats <= 0:
+        return ImageSettlement(
+            sats=sats,
+            reason="unpriced_model",
+            pricing_source="image_unpriced",
+            fallback=True,
+            unbilled_release=True,
+            endpoint_tag=endpoint_tag,
+        )
+    if book is not None and book.upscale and path.rstrip("/").endswith("image/upscale"):
+        return ImageSettlement(
+            sats=sats,
+            reason="upscale",
+            pricing_source="image_upscale",
+            endpoint_tag=endpoint_tag,
+        )
+    if book is not None and book.unit == "megapixel" and book.megapixel_usd > 0:
+        return ImageSettlement(
+            sats=sats,
+            reason="megapixel",
+            pricing_source="image_megapixel",
+            endpoint_tag=endpoint_tag,
+        )
+    return ImageSettlement(
+        sats=sats,
+        reason="per_image",
+        pricing_source="image_per_image",
+        endpoint_tag=endpoint_tag,
+    )
+
+
+def settle_image_sats(
+    model: "Model | None", body: dict, usage: ImageUsage, path: str = ""
+) -> float | None:
+    """Sats to charge for what an image response actually carried."""
+    return settle_image(model, body, usage, path).sats
 
 
 def requested_image_count(body: dict) -> int:

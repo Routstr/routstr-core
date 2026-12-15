@@ -6,6 +6,7 @@ settlement that replaces it, and that a response producing none costs nothing.
 """
 
 import json
+import logging
 import math
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,9 +26,15 @@ from routstr.payment.image_pricing import (
     ImagePriceTier,
     ImagePricing,
     ImageRequestRefused,
+    get_image_settlement_metrics,
+    reset_image_settlement_metrics,
 )
 from routstr.payment.models import Architecture, Model, Pricing, _row_to_model
-from routstr.upstream.base import BaseUpstreamProvider, _decoded_response_headers
+from routstr.upstream.base import (
+    BaseUpstreamProvider,
+    _decoded_response_headers,
+    _x_cashu_path_has_settlement_handler,
+)
 from routstr.upstream.openrouter import OpenRouterUpstreamProvider
 from routstr.upstream.venice import VeniceUpstreamProvider, _native_image_request
 
@@ -833,3 +840,254 @@ def test_venice_refuses_more_pictures_than_it_makes() -> None:
         with pytest.raises(ImageRequestRefused):
             upstream.check_image_request(body, IMAGE_MODEL)
     upstream.check_image_request({"n": 4}, IMAGE_MODEL)
+
+
+@pytest.mark.asyncio
+async def test_unpriced_model_release_records_warning_metrics_and_pricing_source(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reset_image_settlement_metrics()
+    engine = await _engine()
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        _, snapshot = await _forward(
+            engine,
+            "v1/images/generations",
+            _upstream(
+                json.dumps({"data": [{"b64_json": "a"}]}).encode(),
+                "application/json",
+            ),
+            model=UNPRICED_MODEL,
+        )
+
+    balance, spent, reserved, _ = await _ledger(engine, snapshot)
+    assert spent == 0
+    assert balance == BALANCE
+    assert reserved == 0
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].event == "image_unbilled_release"  # type: ignore[attr-defined]
+    assert warnings[0].settlement_reason == "unpriced_model"  # type: ignore[attr-defined]
+    assert warnings[0].released_msats == RESERVED  # type: ignore[attr-defined]
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"unpriced_model": 1}
+    assert metrics["unbilled_releases_total"] == 1
+    assert metrics["unbilled_images_total"] == 1
+    assert metrics["unbilled_released_msats_total"] == RESERVED
+
+    record_outcome.assert_called_once()
+    assert record_outcome.call_args.args[0].pricing_source == "image_unpriced"
+    assert record_outcome.call_args.kwargs["revenue_msats"] == 0
+
+
+@pytest.mark.asyncio
+async def test_empty_image_response_records_no_unbilled_warning_or_counter(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reset_image_settlement_metrics()
+    engine = await _engine()
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        _, snapshot = await _forward(
+            engine,
+            "v1/images/generations",
+            _upstream(json.dumps({"data": []}).encode(), "application/json"),
+        )
+
+    balance, spent, reserved, _ = await _ledger(engine, snapshot)
+    assert spent == 0
+    assert balance == BALANCE
+    assert reserved == 0
+    assert [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ] == []
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"no_images": 1}
+    assert metrics["unbilled_releases_total"] == 0
+    assert metrics["fallbacks_total"] == 0
+
+    record_outcome.assert_called_once()
+    assert record_outcome.call_args.args[0].pricing_source == "image_no_images"
+    assert record_outcome.call_args.kwargs["revenue_msats"] == 0
+
+
+def _x_cashu_image_models() -> list[tuple[str, Model]]:
+    trusted = IMAGE_MODEL.copy(
+        update={
+            "id": "img-trusted",
+            "image_pricing": ImagePricing(
+                max_usd=1.0,
+                tiers=[ImagePriceTier(usd=0.04)],
+                unit="image",
+                trust_upstream_cost=True,
+            ),
+        }
+    )
+    token = IMAGE_MODEL.copy(
+        update={
+            "id": "img-token",
+            "image_pricing": ImagePricing(
+                max_usd=1.0,
+                tiers=[ImagePriceTier(resolution="1K", quality="low", usd=0.01)],
+                default_resolution="1K",
+                default_quality="low",
+                resolutions=["1K"],
+                qualities=["low"],
+                unit="token",
+                output_token_usd=0.00003,
+            ),
+        }
+    )
+    pinned = IMAGE_MODEL.copy(
+        update={
+            "id": "img-pinned",
+            "image_pricing": ImagePricing(
+                max_usd=0.09,
+                tiers=[ImagePriceTier(usd=0.09)],
+                unit="image",
+                trust_upstream_cost=True,
+                endpoint_tag="seed",
+                unreported_cost_usd=0.045,
+            ),
+        }
+    )
+    return [
+        ("flat", IMAGE_MODEL),
+        ("missing_cost_trusted", trusted),
+        ("missing_tokens_unit", token),
+        ("pinned_unreported_fallback", pinned),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "v1/images/generations",
+        "v1/images/edits",
+        "v1/images/variations",
+        "v1/image/generate",
+        "v1/image/edit",
+        "v1/image/inpaint",
+        "v1/image/upscale",
+    ],
+)
+async def test_x_cashu_refuses_every_image_path_before_token_redemption(
+    path: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """X-Cashu image endpoints have no image settlement handler and must fail
+    closed before redeeming the caller's token."""
+    reset_image_settlement_metrics()
+    assert _x_cashu_path_has_settlement_handler(path) is False
+
+    provider = BaseUpstreamProvider(
+        base_url="http://upstream", api_key="k", provider_fee=1.0
+    )
+    request = MagicMock()
+    request.method = "POST"
+    request.headers = {"x-cashu": "cashuA-unredeemed-token"}
+    request.state.request_id = "req-xcashu-img"
+
+    redeem = AsyncMock()
+    send = AsyncMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.upstream.base.recieve_token", redeem),
+        patch("httpx.AsyncClient.send", send),
+    ):
+        response = await provider.handle_x_cashu(
+            request,
+            "cashuA-unredeemed-token",
+            path,
+            RESERVED,
+            IMAGE_MODEL,
+            request_body=json.dumps(BODY).encode(),
+        )
+
+    assert response.status_code == 400
+    payload = json.loads(bytes(response.body))
+    assert payload["error"]["code"] == "x_cashu_unsupported_endpoint"
+    redeem.assert_not_awaited()
+    send.assert_not_awaited()
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].is_image_generation is True  # type: ignore[attr-defined]
+    assert warnings[0].path == path  # type: ignore[attr-defined]
+    assert warnings[0].model == IMAGE_MODEL.id  # type: ignore[attr-defined]
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["unbilled_releases_total"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "model"),
+    _x_cashu_image_models(),
+    ids=[label for label, _ in _x_cashu_image_models()],
+)
+async def test_proxy_x_cashu_rejects_image_billing_modes_without_redemption(
+    label: str, model: Model
+) -> None:
+    """Through proxy._proxy, X-Cashu requests for flat, trusted-cost,
+    token-unit, and pinned-endpoint image models are rejected before token
+    redemption so no unbilled image release can occur on X-Cashu."""
+    reset_image_settlement_metrics()
+    upstream = BaseUpstreamProvider(
+        base_url="http://upstream", api_key="k", provider_fee=1.0
+    )
+    request = MagicMock()
+    request.method = "POST"
+    request.headers = {"x-cashu": "cashuA-token"}
+    request.state.request_id = f"req-xcashu-{label}"
+    body = {"model": model.id, "prompt": "a cat"}
+    raw_body = json.dumps(body).encode()
+
+    redeem = AsyncMock()
+    send = AsyncMock()
+    with (
+        patch.object(proxy_module, "get_candidates", return_value=[(model, upstream)]),
+        patch.object(
+            proxy_module, "get_max_cost_for_model", AsyncMock(return_value=RESERVED)
+        ),
+        patch.object(
+            proxy_module,
+            "calculate_discounted_max_cost",
+            AsyncMock(return_value=RESERVED),
+        ),
+        patch.object(
+            proxy_module, "check_token_balance", MagicMock(return_value=RESERVED)
+        ),
+        patch.object(proxy_module, "sats_usd_price", MagicMock(return_value=5.0e-4)),
+        patch("routstr.upstream.base.recieve_token", redeem),
+        patch("httpx.AsyncClient.send", send),
+    ):
+        response = await proxy_module._proxy(
+            request, "v1/images/generations", MagicMock(), raw_body
+        )
+
+    assert response.status_code == 400
+    payload = json.loads(bytes(response.body))
+    assert payload["error"]["code"] == "x_cashu_unsupported_endpoint"
+    redeem.assert_not_awaited()
+    send.assert_not_awaited()
+    assert get_image_settlement_metrics()["unbilled_releases_total"] == 0

@@ -10,6 +10,7 @@ image returned.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -31,11 +32,14 @@ from routstr.payment.image_pricing import (
     ImagePricing,
     ImageRequestRefused,
     ImageUsage,
+    get_image_settlement_metrics,
     image_reservation_msats,
     output_megapixels,
     per_image_sats,
     reference_image_count,
     requested_image_count,
+    reset_image_settlement_metrics,
+    settle_image,
     settle_image_sats,
 )
 from routstr.payment.models import Architecture, Model, Pricing
@@ -609,3 +613,358 @@ async def test_an_oversized_image_response_charges_the_quote() -> None:
     assert spent == RESERVED
     assert balance == BALANCE - RESERVED
     assert status == "charged"
+
+
+def test_settle_image_classifies_every_billing_and_fallback_reason() -> None:
+    assert settle_image(None, {}, ImageUsage(image_count=1)).reason == "no_model"
+    assert (
+        settle_image(_model(TRUSTED_BOOK), {}, ImageUsage(image_count=0)).reason
+        == "no_images"
+    )
+
+    trusted = settle_image(
+        _model(TRUSTED_BOOK), {}, ImageUsage(image_count=1, upstream_cost_usd=0.011)
+    )
+    assert trusted.sats == pytest.approx(11.0)
+    assert trusted.reason == "upstream_cost"
+    assert trusted.pricing_source == "image_upstream_cost"
+    assert trusted.fallback is False
+    assert trusted.unbilled_release is False
+
+    missing_cost = settle_image(_model(TRUSTED_BOOK), {}, ImageUsage(image_count=2))
+    assert missing_cost.sats is None
+    assert missing_cost.reason == "missing_upstream_cost"
+    assert missing_cost.pricing_source == "image_missing_upstream_cost"
+    assert missing_cost.fallback is True
+    assert missing_cost.unbilled_release is True
+
+    missing_tokens = settle_image(_model(TOKEN_BOOK), {}, ImageUsage(image_count=2))
+    assert missing_tokens.sats is None
+    assert missing_tokens.reason == "missing_output_image_tokens"
+    assert missing_tokens.pricing_source == "image_missing_output_tokens"
+    assert missing_tokens.fallback is True
+    assert missing_tokens.unbilled_release is True
+
+    zero_rate_token_book = TOKEN_BOOK.copy(
+        update={
+            "output_token_usd": 0.0,
+            "input_text_token_usd": 0.0,
+            "input_image_token_usd": 0.0,
+        }
+    )
+    zero_token_cost = settle_image(
+        _model(zero_rate_token_book),
+        {},
+        ImageUsage(image_count=1, output_image_tokens=512),
+    )
+    assert zero_token_cost.sats is None
+    assert zero_token_cost.reason == "zero_token_cost"
+    assert zero_token_cost.pricing_source == "image_zero_token_cost"
+    assert zero_token_cost.fallback is True
+    assert zero_token_cost.unbilled_release is True
+
+    token_ok = settle_image(
+        _model(TOKEN_BOOK),
+        {},
+        ImageUsage(image_count=1, input_text_tokens=10, output_image_tokens=100),
+    )
+    assert token_ok.reason == "image_tokens"
+    assert token_ok.pricing_source == "image_tokens"
+    assert token_ok.fallback is False
+    assert token_ok.unbilled_release is False
+
+    pinned_listed = settle_image(
+        _model(TRUSTED_BOOK.copy(update={"endpoint_tag": "alibaba"})),
+        {},
+        ImageUsage(image_count=2),
+    )
+    assert pinned_listed.sats == pytest.approx(80.0)
+    assert pinned_listed.reason == "pinned_endpoint_listed_price_fallback"
+    assert pinned_listed.pricing_source == "image_pinned_listed_price_fallback"
+    assert pinned_listed.fallback is True
+    assert pinned_listed.unbilled_release is False
+    assert pinned_listed.endpoint_tag == "alibaba"
+
+    pinned_unreported = settle_image(
+        _model(
+            TRUSTED_BOOK.copy(
+                update={"endpoint_tag": "seed", "unreported_cost_usd": 0.02}
+            )
+        ),
+        {},
+        ImageUsage(image_count=2),
+    )
+    assert pinned_unreported.sats == pytest.approx(40.0)
+    assert pinned_unreported.reason == "pinned_endpoint_unreported_cost_fallback"
+    assert pinned_unreported.pricing_source == "image_unreported_cost_fallback"
+    assert pinned_unreported.fallback is True
+    assert pinned_unreported.unbilled_release is False
+    assert pinned_unreported.unreported_cost_usd == pytest.approx(0.02)
+
+    megapixel_ok = settle_image(
+        _model(MEGAPIXEL_BOOK), {"resolution": "2K"}, ImageUsage(image_count=1)
+    )
+    assert megapixel_ok.reason == "megapixel"
+    assert megapixel_ok.pricing_source == "image_megapixel"
+    assert megapixel_ok.fallback is False
+
+    upscale_ok = settle_image(
+        _model(UPSCALE_BOOK),
+        {"scale": 4},
+        ImageUsage(image_count=1),
+        "v1/image/upscale",
+    )
+    assert upscale_ok.reason == "upscale"
+    assert upscale_ok.pricing_source == "image_upscale"
+    assert upscale_ok.fallback is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": [{"b64_json": "x"}, {"b64_json": "y"}]},
+        {"data": [{"b64_json": "x"}, {"b64_json": "y"}], "usage": {"cost": 0}},
+        {
+            "data": [{"b64_json": "x"}, {"b64_json": "y"}],
+            "usage": {"completion_tokens": 272},
+        },
+    ],
+)
+async def test_missing_upstream_cost_emits_warning_metrics_and_pricing_source(
+    payload: dict, caplog: pytest.LogCaptureFixture
+) -> None:
+    reset_image_settlement_metrics()
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        balance, spent, _ = await _settle(
+            _model(TRUSTED_BOOK),
+            {"model": "img", "prompt": "a cat"},
+            payload,
+            reserved=RESERVED,
+        )
+
+    assert spent == 0
+    assert balance == BALANCE
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert record.event == "image_unbilled_release"  # type: ignore[attr-defined]
+    assert record.settlement_reason == "missing_upstream_cost"  # type: ignore[attr-defined]
+    assert record.pricing_source == "image_missing_upstream_cost"  # type: ignore[attr-defined]
+    assert record.image_count == 2  # type: ignore[attr-defined]
+    assert record.reserved_msats == RESERVED  # type: ignore[attr-defined]
+    assert record.settled_msats == 0  # type: ignore[attr-defined]
+    assert record.released_msats == RESERVED  # type: ignore[attr-defined]
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"missing_upstream_cost": 1}
+    assert metrics["images_by_reason"] == {"missing_upstream_cost": 2}
+    assert metrics["released_msats_by_reason"] == {"missing_upstream_cost": RESERVED}
+    assert metrics["unbilled_releases_total"] == 1
+    assert metrics["unbilled_images_total"] == 2
+    assert metrics["unbilled_released_msats_total"] == RESERVED
+    assert metrics["fallbacks_total"] == 1
+
+    record_outcome.assert_called_once()
+    assert record_outcome.call_args.args[0].pricing_source == (
+        "image_missing_upstream_cost"
+    )
+    assert record_outcome.call_args.kwargs["revenue_msats"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": [{"b64_json": "x"}]},
+        {
+            "data": [{"b64_json": "x"}],
+            "usage": {"input_tokens": 50, "output_tokens": 0},
+        },
+    ],
+)
+async def test_missing_image_output_tokens_emits_warning_metrics_and_pricing_source(
+    payload: dict, caplog: pytest.LogCaptureFixture
+) -> None:
+    reset_image_settlement_metrics()
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        balance, spent, _ = await _settle(
+            _model(TOKEN_BOOK),
+            {"model": "img", "prompt": "a cat", "quality": "low"},
+            payload,
+            reserved=RESERVED,
+        )
+
+    assert spent == 0
+    assert balance == BALANCE
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert record.event == "image_unbilled_release"  # type: ignore[attr-defined]
+    assert record.settlement_reason == "missing_output_image_tokens"  # type: ignore[attr-defined]
+    assert record.pricing_source == "image_missing_output_tokens"  # type: ignore[attr-defined]
+    assert record.released_msats == RESERVED  # type: ignore[attr-defined]
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"missing_output_image_tokens": 1}
+    assert metrics["unbilled_releases_total"] == 1
+    assert metrics["unbilled_images_total"] == 1
+    assert metrics["unbilled_released_msats_total"] == RESERVED
+    assert metrics["fallbacks_total"] == 1
+
+    record_outcome.assert_called_once()
+    assert record_outcome.call_args.args[0].pricing_source == (
+        "image_missing_output_tokens"
+    )
+    assert record_outcome.call_args.kwargs["revenue_msats"] == 0
+
+
+@pytest.mark.asyncio
+async def test_zero_token_cost_emits_warning_metrics_and_pricing_source(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reset_image_settlement_metrics()
+    zero_rate_book = TOKEN_BOOK.copy(
+        update={
+            "output_token_usd": 0.0,
+            "input_text_token_usd": 0.0,
+            "input_image_token_usd": 0.0,
+        }
+    )
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        balance, spent, _ = await _settle(
+            _model(zero_rate_book),
+            {"model": "img", "prompt": "a cat"},
+            {
+                "data": [{"b64_json": "x"}],
+                "usage": {"input_tokens": 10, "output_tokens": 512},
+            },
+            reserved=RESERVED,
+        )
+
+    assert spent == 0
+    assert balance == BALANCE
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].event == "image_unbilled_release"  # type: ignore[attr-defined]
+    assert warnings[0].settlement_reason == "zero_token_cost"  # type: ignore[attr-defined]
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"zero_token_cost": 1}
+    assert metrics["unbilled_releases_total"] == 1
+    assert metrics["fallbacks_total"] == 1
+
+    record_outcome.assert_called_once()
+    assert record_outcome.call_args.args[0].pricing_source == "image_zero_token_cost"
+    assert record_outcome.call_args.kwargs["revenue_msats"] == 0
+
+
+@pytest.mark.asyncio
+async def test_pinned_listed_price_fallback_emits_warning_metrics_and_pricing_source(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reset_image_settlement_metrics()
+    pinned_model = _model(TRUSTED_BOOK.copy(update={"endpoint_tag": "alibaba"}))
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        balance, spent, status = await _settle(
+            pinned_model,
+            {"model": "img", "prompt": "a cat", "n": 2},
+            {"data": [{"b64_json": "x"}, {"b64_json": "y"}]},
+            reserved=100_000,
+        )
+
+    assert spent == 80_000
+    assert balance == BALANCE - 80_000
+    assert status == "charged"
+
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert record.event == "image_fallback_settlement"  # type: ignore[attr-defined]
+    assert record.settlement_reason == "pinned_endpoint_listed_price_fallback"  # type: ignore[attr-defined]
+    assert record.endpoint_tag == "alibaba"  # type: ignore[attr-defined]
+    assert record.settled_msats == 80_000  # type: ignore[attr-defined]
+    assert record.released_msats == 20_000  # type: ignore[attr-defined]
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"pinned_endpoint_listed_price_fallback": 1}
+    assert metrics["fallbacks_total"] == 1
+    assert metrics["fallback_released_msats_total"] == 20_000
+    assert metrics["unbilled_releases_total"] == 0
+
+    record_outcome.assert_called_once()
+    assert record_outcome.call_args.args[0].pricing_source == (
+        "image_pinned_listed_price_fallback"
+    )
+    assert record_outcome.call_args.kwargs["revenue_msats"] == 80_000
+
+
+@pytest.mark.asyncio
+async def test_authoritative_image_settlement_emits_no_fallback_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    reset_image_settlement_metrics()
+    record_outcome = MagicMock()
+    with (
+        caplog.at_level(logging.WARNING, logger="routstr.upstream.base"),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        balance, spent, status = await _settle(
+            _model(TRUSTED_BOOK),
+            {"model": "img", "prompt": "a cat"},
+            {"data": [{"b64_json": "x"}], "usage": {"cost": 0.0123}},
+            reserved=50_000,
+        )
+
+    assert spent == 12_300
+    assert balance == BALANCE - 12_300
+    assert status == "charged"
+    assert [
+        r
+        for r in caplog.records
+        if r.name == "routstr.upstream.base" and r.levelno == logging.WARNING
+    ] == []
+
+    metrics = get_image_settlement_metrics()
+    assert metrics["by_reason"] == {"upstream_cost": 1}
+    assert metrics["fallbacks_total"] == 0
+    assert metrics["unbilled_releases_total"] == 0
+
+    record_outcome.assert_called_once()
+    assert record_outcome.call_args.args[0].pricing_source == "image_upstream_cost"
+    assert record_outcome.call_args.kwargs["revenue_msats"] == 12_300
