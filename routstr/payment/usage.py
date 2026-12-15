@@ -180,9 +180,16 @@ def usage_field_presence(usage_data: object) -> UsageFieldPresence:
         cache_creation_source=source(
             _has_parseable_field(usage_data, "cache_creation_input_tokens")
             or _has_parseable_field(
-                prompt_details, "cache_creation_tokens", "cache_write_tokens"
+                prompt_details,
+                "cache_creation_tokens",
+                "cache_write_tokens",
+                "cache_creation_input_tokens",
             )
-            or _has_parseable_field(input_details, "cache_write_tokens")
+            or _has_parseable_field(
+                input_details,
+                "cache_write_tokens",
+                "cache_creation_input_tokens",
+            )
         ),
     )
 
@@ -230,7 +237,11 @@ def _extract_cache_tokens(usage_data: dict) -> tuple[int, int]:
         if not cache_read:
             cache_read = parse_token_count(input_details.get("cached_tokens", 0))
         if not cache_write:
-            cache_write = parse_token_count(input_details.get("cache_write_tokens", 0))
+            cache_write = _first_token_count(
+                input_details,
+                "cache_write_tokens",
+                "cache_creation_input_tokens",
+            )
 
     if not cache_read:
         # DeepSeek: prompt_tokens = prompt_cache_hit_tokens + prompt_cache_miss_tokens
@@ -285,6 +296,15 @@ def normalize_usage(usage_data: object) -> NormalizedUsage | None:
         if isinstance(server_tool_use, dict)
         else 0
     )
+    if not web_search_requests:
+        tool_calls_details = usage_data.get("tool_calls_details")
+        search_web = (
+            tool_calls_details.get("search_web")
+            if isinstance(tool_calls_details, dict)
+            else None
+        )
+        if isinstance(search_web, dict):
+            web_search_requests = parse_token_count(search_web.get("invocation"))
 
     return NormalizedUsage(
         input_tokens=input_tokens,

@@ -1146,6 +1146,30 @@ class BaseUpstreamProvider:
         """An image response in the shape the route the client called answers in."""
         return content
 
+    def adapt_chat_completion_response(
+        self,
+        response_json: dict[str, Any],
+        model_obj: Model | None = None,
+        *,
+        requested_model: str | None = None,
+    ) -> dict[str, Any]:
+        """Adapt a non-streaming upstream chat completion payload to OpenAI shape."""
+        return response_json
+
+    def adapt_chat_completion_stream_event(
+        self,
+        event_obj: dict[str, Any],
+        model_obj: Model | None = None,
+        *,
+        requested_model: str | None = None,
+        state: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Adapt one parsed SSE JSON event to an OpenAI chat completion chunk.
+
+        Return ``None`` to drop provider-specific progress/keepalive events.
+        """
+        return event_obj
+
     def _apply_reasoning_effort(self, data: dict, model_obj: Model) -> bool:
         return apply_reasoning_effort(data, model_obj)
 
@@ -1660,6 +1684,7 @@ class BaseUpstreamProvider:
             usage_chunk_data: dict | None = None
             done_seen: bool = False
             stream_id: str | None = None
+            stream_adapt_state: dict[str, Any] = {}
 
             def _process_event(
                 raw_event: bytes, final: bool = False
@@ -1722,6 +1747,22 @@ class BaseUpstreamProvider:
                 obj = json_codec.loads(data)
 
                 if isinstance(obj, dict):
+                    adapted = self.adapt_chat_completion_stream_event(
+                        obj,
+                        model_obj,
+                        requested_model=requested_model,
+                        state=stream_adapt_state,
+                    )
+                    if adapted is None:
+                        return
+                    if adapted is not obj:
+                        # Translated from a non-Chat-Completions SSE format
+                        # (e.g. Responses-style `event: response.*`): Chat
+                        # Completions SSE emits bare `data:` frames.
+                        prefix = b""
+                        obj = adapted
+                        if stream_adapt_state.get("done"):
+                            done_seen = True
                     outcome_state.observe(obj)
                     usage_estimator.observe(obj)
                     provider_seen = self._stamp_streamed_provider(obj, provider_seen)
@@ -1959,6 +2000,9 @@ class BaseUpstreamProvider:
         try:
             content = await response.aread()
             response_json = json.loads(content)
+            response_json = self.adapt_chat_completion_response(
+                response_json, model_obj, requested_model=requested_model
+            )
             self._apply_provider_field(response_json)
 
             logger.debug(
@@ -5135,6 +5179,8 @@ class BaseUpstreamProvider:
         settlement_failed = False
         outcome_state = TerminalOutcomeState()
 
+        stream_adapt_state: dict[str, Any] = {}
+        seen_done = False
         events: list[tuple[list[str], dict | None]] = []
         for lines in _sse_event_lines(content_str):
             data_lines = [
@@ -5144,13 +5190,28 @@ class BaseUpstreamProvider:
             ]
             data_json = None
             if data_lines:
-                try:
-                    payload = json.loads("\n".join(data_lines))
-                except json.JSONDecodeError:
-                    pass
+                raw_payload = "\n".join(data_lines)
+                if raw_payload.strip() == "[DONE]":
+                    seen_done = True
                 else:
-                    if isinstance(payload, dict):
-                        data_json = payload
+                    try:
+                        payload = json.loads(raw_payload)
+                    except json.JSONDecodeError:
+                        pass
+                    else:
+                        if isinstance(payload, dict):
+                            adapted = self.adapt_chat_completion_stream_event(
+                                payload,
+                                model_obj,
+                                state=stream_adapt_state,
+                            )
+                            if adapted is None:
+                                continue
+                            if adapted is not payload:
+                                lines = [f"data: {json.dumps(adapted)}\n", "\n"]
+                                data_json = adapted
+                            else:
+                                data_json = payload
             events.append((lines, data_json))
             if data_json is None:
                 continue
@@ -5183,6 +5244,9 @@ class BaseUpstreamProvider:
                             merged[k] = merged.get(k, 0) + v
                         usage_data = merged
             usage_estimator.observe(data_json)
+
+        if stream_adapt_state.get("done") and not seen_done:
+            events.append((["data: [DONE]\n", "\n"], None))
 
         if not usage_data:
             usage_data = usage_estimator.estimated_usage(model)
@@ -5382,6 +5446,9 @@ class BaseUpstreamProvider:
 
         try:
             response_json = json.loads(content_str)
+            response_json = self.adapt_chat_completion_response(
+                response_json, model_obj
+            )
             self._apply_provider_field(response_json)
             _apply_estimated_usage(
                 response_json, request_body, model_obj, amount, unit, "chat"
