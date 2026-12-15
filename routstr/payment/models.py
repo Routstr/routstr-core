@@ -1,6 +1,7 @@
 import asyncio
 import json
 import random
+from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -12,6 +13,13 @@ from ..core.logging import get_logger
 from ..core.settings import settings
 from .image_pricing import ImagePricing
 from .price import sats_usd_price
+from .pricing_tiers import (
+    PricingTier,
+    allows_pricing_tiers_backfill,
+    backfill_pricing_tiers,
+    convert_pricing_tiers_to_sats,
+    scale_pricing_tiers,
+)
 from .rates import BILLABLE_PRICING_FIELDS, coerce_rate, is_usable_rate
 
 logger = get_logger(__name__)
@@ -115,6 +123,8 @@ class Model(BaseModel):
     architecture: Architecture
     pricing: Pricing
     sats_pricing: Pricing | None = None
+    pricing_tiers: list[PricingTier] | None = None
+    sats_pricing_tiers: list[PricingTier] | None = None
     per_request_limits: dict | None = None
     top_provider: TopProvider | None = None
     enabled: bool = True
@@ -154,10 +164,50 @@ class Model(BaseModel):
             return None
         return None if parsed.is_empty() else parsed
 
+    @validator("pricing_tiers", "sats_pricing_tiers", pre=True)
+    def _coerce_empty_pricing_tiers(cls, value: object) -> object:
+        if not value:
+            return None
+        return value
+
+    def json(self, **kwargs: Any) -> str:
+        exclude = kwargs.get("exclude")
+        extra_exclude: set[str] = set()
+        if not self.pricing_tiers:
+            extra_exclude.add("pricing_tiers")
+        if not self.sats_pricing_tiers:
+            extra_exclude.add("sats_pricing_tiers")
+        if extra_exclude:
+            if exclude is None:
+                kwargs["exclude"] = extra_exclude
+            elif isinstance(exclude, (set, frozenset)):
+                kwargs["exclude"] = set(exclude) | extra_exclude
+            elif isinstance(exclude, dict):
+                merged = dict(exclude)
+                for field_name in extra_exclude:
+                    merged[field_name] = True
+                kwargs["exclude"] = merged
+        return super().json(**kwargs)
+
     def dict(self, **kwargs: object) -> dict:
         data = super().dict(**kwargs)  # type: ignore[arg-type]
         if not data.get("usage_multipliers"):
             data.pop("usage_multipliers", None)
+        for field_name in ("pricing_tiers", "sats_pricing_tiers"):
+            tiers = data.get(field_name)
+            if not tiers:
+                data.pop(field_name, None)
+            elif isinstance(tiers, list):
+                data[field_name] = [
+                    {
+                        k: v
+                        for k, v in tier.items()
+                        if k == "up_to_tokens" or v is not None
+                    }
+                    if isinstance(tier, dict)
+                    else tier
+                    for tier in tiers
+                ]
         # Non-reasoning models omit the field entirely so the catalog stays
         # additive: existing clients never see a new null key.
         reasoning = data.get("reasoning")
@@ -415,11 +465,19 @@ def _build_model_from_row(
     pricing_model_id = getattr(row, "forwarded_model_id", None) or row.id
     if allows_cache_pricing_backfill(provider_type):
         parsed_pricing = backfill_cache_pricing(pricing_model_id, parsed_pricing)
+    pricing_tiers = (
+        backfill_pricing_tiers(
+            pricing_model_id, parsed_pricing, provider_type=provider_type
+        )
+        if allows_pricing_tiers_backfill(provider_type)
+        else None
+    )
 
     if apply_provider_fee:
         parsed_pricing = Pricing.parse_obj(
             {k: float(v) * provider_fee for k, v in parsed_pricing.dict().items()}
         )
+        pricing_tiers = scale_pricing_tiers(pricing_tiers, provider_fee)
     model = Model(
         id=row.id,
         name=row.name,
@@ -429,6 +487,8 @@ def _build_model_from_row(
         architecture=Architecture.parse_obj(architecture),
         pricing=parsed_pricing,
         sats_pricing=None,
+        pricing_tiers=pricing_tiers,
+        sats_pricing_tiers=None,
         per_request_limits=per_request_limits,
         top_provider=TopProvider.parse_obj(top_provider_dict)
         if top_provider_dict
@@ -631,7 +691,10 @@ def _update_model_sats_pricing(model: Model, sats_to_usd: float) -> Model:
         if (sats.max_cost or 0.0) < min_req_sats:
             sats.max_cost = min_req_sats
 
-        return model.copy(update={"sats_pricing": sats})
+        sats_tiers = convert_pricing_tiers_to_sats(model.pricing_tiers, sats_to_usd)
+        return model.copy(
+            update={"sats_pricing": sats, "sats_pricing_tiers": sats_tiers}
+        )
     except Exception as e:
         logger.error(
             "Failed to update sats pricing for model",

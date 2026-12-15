@@ -34,6 +34,7 @@ from ..wallet import (
     is_trusted_source_mint,
 )
 from .image_pricing import image_reservation_msats
+from .pricing_tiers import resolve_sats_pricing_tiers, select_pricing_tier
 from .responses_input import (
     FILE_ID_URL_PREFIX,
     count_input_images,
@@ -305,8 +306,8 @@ async def calculate_discounted_max_cost(
     max_prompt_allowed_sats = model_pricing.max_prompt_cost * tol_factor
     max_completion_allowed_sats = model_pricing.max_completion_cost * tol_factor
 
+    prompt_token_limit: int | None = None
     if model_obj:
-        prompt_token_limit: int | None = None
         if model_obj.top_provider and (
             model_obj.top_provider.context_length
             or model_obj.top_provider.max_completion_tokens
@@ -345,6 +346,47 @@ async def calculate_discounted_max_cost(
             },
         )
 
+    # Whole-request long-context tiering switches prompt and completion rates
+    # together once total prompt tokens cross the tier threshold.
+    active_tier = select_pricing_tier(
+        resolve_sats_pricing_tiers(model_obj), prompt_tokens
+    )
+    prompt_rate = (
+        active_tier.prompt if active_tier is not None else model_pricing.prompt
+    )
+    completion_rate = (
+        active_tier.completion if active_tier is not None else model_pricing.completion
+    )
+
+    if prompt_rate > model_pricing.prompt:
+        if prompt_token_limit is not None:
+            tier_prompt_ceiling_sats = prompt_token_limit * prompt_rate * tol_factor
+        elif model_pricing.prompt > 0:
+            tier_prompt_ceiling_sats = max_prompt_allowed_sats * (
+                prompt_rate / model_pricing.prompt
+            )
+        else:
+            tier_prompt_ceiling_sats = prompt_tokens * prompt_rate
+    else:
+        tier_prompt_ceiling_sats = max_prompt_allowed_sats
+
+    if completion_rate > model_pricing.completion:
+        mct_limit = (
+            model_obj.top_provider.max_completion_tokens
+            if (model_obj and model_obj.top_provider)
+            else None
+        )
+        if mct_limit:
+            tier_completion_ceiling_sats = mct_limit * completion_rate * tol_factor
+        elif model_pricing.completion > 0:
+            tier_completion_ceiling_sats = max_completion_allowed_sats * (
+                completion_rate / model_pricing.completion
+            )
+        else:
+            tier_completion_ceiling_sats = max_completion_allowed_sats
+    else:
+        tier_completion_ceiling_sats = max_completion_allowed_sats
+
     discounts.update(
         prompt_tokens_estimated=prompt_tokens,
         image_tokens_estimated=image_tokens,
@@ -352,13 +394,16 @@ async def calculate_discounted_max_cost(
         completion_delta_msats=0,
     )
     if prompt_tokens > 0:
-        estimated_prompt_delta_sats = (
-            max_prompt_allowed_sats - prompt_tokens * model_pricing.prompt
+        estimated_prompt_sats = min(
+            prompt_tokens * prompt_rate, tier_prompt_ceiling_sats
         )
+        estimated_prompt_delta_sats = max_prompt_allowed_sats - estimated_prompt_sats
         if estimated_prompt_delta_sats > 0:
             delta = math.floor(estimated_prompt_delta_sats * 1000)
             discounts["prompt_delta_msats"] = delta
             adjusted = adjusted - delta
+        elif estimated_prompt_delta_sats < 0:
+            adjusted = adjusted + math.ceil(-estimated_prompt_delta_sats * 1000)
 
     # Completion caps arrive under several names: ``max_tokens`` (legacy
     # chat), ``max_completion_tokens`` (modern chat) and ``max_output_tokens``
@@ -383,13 +428,24 @@ async def calculate_discounted_max_cost(
 
     discounts["completion_cap_used"] = max_tokens_int
     if max_tokens_int is not None:
+        estimated_completion_sats = (
+            min(max_tokens_int * completion_rate, tier_completion_ceiling_sats)
+            if tier_completion_ceiling_sats > 0
+            else max_tokens_int * completion_rate
+        )
         estimated_completion_delta_sats = (
-            max_completion_allowed_sats - max_tokens_int * model_pricing.completion
+            max_completion_allowed_sats - estimated_completion_sats
         )
         if estimated_completion_delta_sats > 0:
             delta = math.floor(estimated_completion_delta_sats * 1000)
             discounts["completion_delta_msats"] = delta
             adjusted = adjusted - delta
+        elif estimated_completion_delta_sats < 0:
+            adjusted = adjusted + math.ceil(-estimated_completion_delta_sats * 1000)
+    elif tier_completion_ceiling_sats > max_completion_allowed_sats:
+        adjusted = adjusted + math.ceil(
+            (tier_completion_ceiling_sats - max_completion_allowed_sats) * 1000
+        )
 
     # ``n`` and ``best_of`` make the upstream generate (and bill) one completion
     # per choice. Legacy /completions additionally generates that set once for
@@ -398,10 +454,12 @@ async def calculate_discounted_max_cost(
     discounts["completion_choices"] = choices
     discounts["completion_prompt_count"] = legacy_completion_prompt_count(body, path)
     if choices > 1:
-        per_choice_sats = max_completion_allowed_sats
+        per_choice_sats = tier_completion_ceiling_sats
         if max_tokens_int is not None:
-            per_choice_sats = min(
-                per_choice_sats, max(0, max_tokens_int) * model_pricing.completion
+            per_choice_sats = (
+                min(per_choice_sats, max(0, max_tokens_int) * completion_rate)
+                if per_choice_sats > 0
+                else max(0, max_tokens_int) * completion_rate
             )
         adjusted += math.ceil((choices - 1) * per_choice_sats * 1000)
 
