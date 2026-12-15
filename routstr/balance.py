@@ -4,7 +4,7 @@ from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import col, select, update
 
 from . import refund
@@ -151,7 +151,7 @@ class TopupRequest(BaseModel):
 
 
 class TopupStatusRequest(BaseModel):
-    cashu_token: str
+    cashu_token: str = Field(max_length=64 * 1024)
 
 
 async def _topup_status_requester(
