@@ -281,6 +281,20 @@ async def init_upstreams() -> list[BaseUpstreamProvider]:
         return upstreams
 
 
+_ENV_PROVIDER_MAPPINGS: tuple[tuple[str, str, str | None, str | None], ...] = (
+    ("OPENAI_API_KEY", "openai", None, None),
+    ("ANTHROPIC_API_KEY", "anthropic", None, None),
+    ("OPENROUTER_API_KEY", "openrouter", None, None),
+    ("GROQ_API_KEY", "groq", None, None),
+    ("PERPLEXITY_API_KEY", "perplexity", None, None),
+    ("FIREWORKS_API_KEY", "fireworks", None, None),
+    ("XAI_API_KEY", "x-ai", None, None),
+    ("DEEPSEEK_API_KEY", "deepseek", None, None),
+    ("TINFOIL_API_KEY", "tinfoil", None, None),
+    ("TYPESAFE_API_KEY", "typesafe", None, None),
+)
+
+
 async def _seed_providers_from_settings(
     session: AsyncSession, settings: "Settings"
 ) -> None:
@@ -302,20 +316,7 @@ async def _seed_providers_from_settings(
         for cls in upstream_provider_classes  # type: ignore[attr-defined]
     }
 
-    env_mappings: list[tuple[str, str, str | None, str | None]] = [
-        ("OPENAI_API_KEY", "openai", None, None),
-        ("ANTHROPIC_API_KEY", "anthropic", None, None),
-        ("OPENROUTER_API_KEY", "openrouter", None, None),
-        ("GROQ_API_KEY", "groq", None, None),
-        ("PERPLEXITY_API_KEY", "perplexity", None, None),
-        ("FIREWORKS_API_KEY", "fireworks", None, None),
-        ("XAI_API_KEY", "xai", None, None),
-        ("DEEPSEEK_API_KEY", "deepseek", None, None),
-        ("TINFOIL_API_KEY", "tinfoil", None, None),
-        ("TYPESAFE_API_KEY", "typesafe", None, None),
-    ]
-
-    for env_key, provider_type, _, _ in env_mappings:
+    for env_key, provider_type, _, _ in _ENV_PROVIDER_MAPPINGS:
         api_key = os.environ.get(env_key)
         if api_key and provider_type in provider_classes_by_type:
             provider_class = provider_classes_by_type[provider_type]
