@@ -111,23 +111,18 @@ async def credited_row_for_token(
 ) -> db.CashuTransaction | None:
     """The ``in`` row for this exact deposit, read through ``session``.
 
-    Found by primary key when the row was written with the deterministic id,
-    and by token otherwise, so a node that predates this change still answers
-    for the deposits it did record. ``source == "apikey"`` keeps the X-Cashu
-    payment rows out; they follow a separate settlement lifecycle.
+    A primary-key read on the deterministic id, so it costs one index lookup
+    however large the ledger grows. Rows written before that id existed carry a
+    random id and are not found: matching them by token would scan
+    ``cashu_transactions`` (the token column is unindexed) on every top-up and
+    on every unauthenticated status call. They answer ``not_seen``.
+    ``source == "apikey"`` keeps the X-Cashu payment rows out; they follow a
+    separate settlement lifecycle.
     """
     row = await session.get(db.CashuTransaction, deposit_row_id(token))
     if row is not None and _is_deposit_row(row, token):
         return row
-    result = await session.exec(
-        select(db.CashuTransaction)
-        .where(col(db.CashuTransaction.type) == "in")
-        .where(col(db.CashuTransaction.source) == "apikey")
-        .where(col(db.CashuTransaction.token) == token)
-        .order_by(col(db.CashuTransaction.created_at).desc())
-        .limit(1)
-    )
-    return result.first()
+    return None
 
 
 async def _credited_row(token: str) -> db.CashuTransaction | None:

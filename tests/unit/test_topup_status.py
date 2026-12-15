@@ -172,13 +172,26 @@ async def test_whitespace_in_the_replayed_token_still_matches(
 
 
 @pytest.mark.asyncio
-async def test_a_row_written_with_a_random_id_is_still_found(
+async def test_a_row_written_with_a_random_id_is_not_found(
     client: AsyncClient, session: AsyncSession
 ) -> None:
-    """Deposits stored before the deterministic id must keep answering."""
+    """Pre-change rows answer not_seen: finding them would scan the ledger."""
     await _credit(session, row_id="legacy-random-id")
 
-    assert (await _status(client, TOKEN))["status"] == "credited"
+    assert (await _status(client, TOKEN))["status"] == "not_seen"
+
+
+@pytest.mark.asyncio
+async def test_an_oversized_token_is_rejected_before_any_lookup(
+    client: AsyncClient,
+) -> None:
+    response = await client.post(
+        "/v1/balance/topup/status",
+        json={"cashu_token": "x" * (64 * 1024 + 1)},
+        headers={"Authorization": "Bearer sk-" + KEY_HASH},
+    )
+
+    assert response.status_code == 422
 
 
 @pytest.mark.asyncio
