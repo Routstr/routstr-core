@@ -164,6 +164,7 @@ def usage_field_presence(usage_data: object) -> UsageFieldPresence:
 
     prompt_details = usage_data.get("prompt_tokens_details")
     input_details = usage_data.get("input_tokens_details")
+    cache_creation = usage_data.get("cache_creation")
     return UsageFieldPresence(
         input_source=source(
             _has_parseable_field(usage_data, "prompt_tokens", "input_tokens")
@@ -183,6 +184,7 @@ def usage_field_presence(usage_data: object) -> UsageFieldPresence:
                 prompt_details, "cache_creation_tokens", "cache_write_tokens"
             )
             or _has_parseable_field(input_details, "cache_write_tokens")
+            or _has_parseable_field(cache_creation, "ephemeral_1h_input_tokens")
         ),
     )
 
@@ -259,6 +261,17 @@ def normalize_usage(usage_data: object) -> NormalizedUsage | None:
     output_tokens = _first_token_count(usage_data, "completion_tokens", "output_tokens")
     cache_read, cache_write = _extract_cache_tokens(usage_data)
 
+    cache_creation = usage_data.get("cache_creation")
+    cache_write_1h_tokens = (
+        parse_token_count(cache_creation.get("ephemeral_1h_input_tokens"))
+        if isinstance(cache_creation, dict)
+        else 0
+    )
+    # 1h cache writes are a subset of total cache writes; keep the total at
+    # least as large as the 1h count if an upstream omits or under-reports the
+    # summary field.
+    cache_write = max(cache_write, cache_write_1h_tokens)
+
     # ``prompt_tokens`` is the inclusive grand total; ``input_tokens`` (Anthropic
     # native) excludes cached tokens. The field chosen decides whether to subtract.
     if "prompt_tokens" in usage_data:
@@ -273,12 +286,6 @@ def normalize_usage(usage_data: object) -> NormalizedUsage | None:
     else:
         input_tokens = parse_token_count(usage_data.get("input_tokens", 0))
 
-    cache_creation = usage_data.get("cache_creation")
-    cache_write_1h_tokens = (
-        parse_token_count(cache_creation.get("ephemeral_1h_input_tokens"))
-        if isinstance(cache_creation, dict)
-        else 0
-    )
     server_tool_use = usage_data.get("server_tool_use")
     web_search_requests = (
         parse_token_count(server_tool_use.get("web_search_requests"))

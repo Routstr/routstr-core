@@ -617,9 +617,13 @@ def _get_pricing_rates(
             )
             raise ValueError(f"Pricing not found for model: {response_model}")
 
-        input_usd = _coerce_usd(pricing.get("input_cost_per_token"))
-        output_usd = _coerce_usd(pricing.get("output_cost_per_token"))
-        if input_usd <= 0 or output_usd <= 0:
+        input_usd = coerce_rate(pricing.get("input_cost_per_token"))
+        output_usd = coerce_rate(pricing.get("output_cost_per_token"))
+        if (
+            input_usd is None
+            or output_usd is None
+            or (input_usd <= 0 and output_usd <= 0)
+        ):
             raise ValueError(f"Incomplete LiteLLM pricing for model: {pricing_model}")
 
         if provider_fee is None:
@@ -810,8 +814,9 @@ def _calculate_from_tokens(
     calc_input_msats = round(input_tokens / 1000 * input_rate, 3)
     calc_output_msats = round(output_tokens / 1000 * output_rate, 3)
     calc_cache_read_msats = round(cache_read_tokens / 1000 * cache_read_rate, 3)
+    five_min_tokens = max(0, cache_creation_tokens - cache_write_1h_tokens)
     calc_cache_write_msats = round(
-        (cache_creation_tokens - cache_write_1h_tokens) / 1000 * cache_creation_rate
+        five_min_tokens / 1000 * cache_creation_rate
         + cache_write_1h_tokens / 1000 * input_rate * 2,
         3,
     )

@@ -298,3 +298,45 @@ def test_locally_estimated_usage_is_not_reported() -> None:
         "cache_read_source": "missing",
         "cache_creation_source": "missing",
     }
+
+
+def test_normalize_usage_raises_cache_write_tokens_to_at_least_1h_tokens() -> None:
+    """If an upstream omits or under-reports cache_creation_input_tokens while
+    reporting ephemeral_1h_input_tokens, cache_write_tokens is at least 1h."""
+    omitted = normalize_usage(
+        {
+            "input_tokens": 300,
+            "output_tokens": 100,
+            "cache_creation": {"ephemeral_1h_input_tokens": 800},
+        }
+    )
+    assert omitted == NormalizedUsage(
+        input_tokens=300,
+        output_tokens=100,
+        cache_write_tokens=800,
+        cache_write_1h_tokens=800,
+    )
+
+    under_reported = normalize_usage(
+        {
+            "input_tokens": 300,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 200,
+            "cache_creation": {"ephemeral_1h_input_tokens": 800},
+        }
+    )
+    assert under_reported == NormalizedUsage(
+        input_tokens=300,
+        output_tokens=100,
+        cache_write_tokens=800,
+        cache_write_1h_tokens=800,
+    )
+
+    presence = usage_field_presence(
+        {
+            "input_tokens": 300,
+            "output_tokens": 100,
+            "cache_creation": {"ephemeral_1h_input_tokens": 800},
+        }
+    )
+    assert presence.cache_creation_source == "reported"

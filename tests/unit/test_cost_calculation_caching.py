@@ -14,7 +14,13 @@ os.environ.setdefault("UPSTREAM_API_KEY", "test")
 os.environ.setdefault("LIGHTNING_ADDRESS", "test@stm.to")
 
 from routstr.core.settings import settings
-from routstr.payment.cost_calculation import CostData, MaxCostData, calculate_cost
+from routstr.payment.cost_calculation import (
+    CostData,
+    CostDataError,
+    MaxCostData,
+    _calculate_from_tokens,
+    calculate_cost,
+)
 from routstr.payment.models import Architecture, Model, Pricing
 
 
@@ -853,3 +859,227 @@ def test_unpriced_estimate_keeps_estimated_provenance() -> None:
     assert result.input_tokens == 12 and result.output_tokens == 3
     assert result.input_source == result.output_source == "estimated"
     assert result.pricing_source == "missing"
+
+
+# ============================================================================
+# 1h Cache Write Clamping
+# ============================================================================
+@pytest.mark.asyncio
+async def test_one_hour_cache_writes_without_cache_creation_total_does_not_subtract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting cache_creation_input_tokens while reporting ephemeral_1h must
+    not produce a negative 5m term that discounts the 1h charge."""
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    model = Model(
+        id="claude-sonnet-4-5",
+        name="claude-sonnet-4-5",
+        created=0,
+        description="",
+        context_length=8192,
+        architecture=Architecture(
+            modality="text",
+            input_modalities=["text"],
+            output_modalities=["text"],
+            tokenizer="test",
+            instruct_type=None,
+        ),
+        pricing=Pricing(prompt=0.001, completion=0.002),
+        sats_pricing=Pricing(
+            prompt=0.001,
+            completion=0.002,
+            input_cache_read=0.0001,
+            input_cache_write=0.00125,
+        ),
+        per_request_limits=None,
+        top_provider=None,
+    )
+    response = {
+        "model": model.id,
+        "usage": {
+            "input_tokens": 300,
+            "output_tokens": 100,
+            "cache_creation": {"ephemeral_1h_input_tokens": 1000},
+        },
+    }
+
+    result = await calculate_cost(response, max_cost=100000, model_obj=model)
+
+    assert isinstance(result, CostData)
+    # 300 @ 1 + 100 @ 2 + 1000 @ (2 * 1) = 2500 (not 300 + 200 - 1250 + 2000 = 1250)
+    assert result.cache_creation_input_tokens == 1000
+    assert result.cache_creation_source == "reported"
+    assert result.cache_creation_msats == 2000
+    assert result.total_msats == 2500
+
+
+@pytest.mark.asyncio
+async def test_one_hour_cache_writes_exceeding_total_clamps_five_min_to_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ephemeral_1h_input_tokens exceeds cache_creation_input_tokens, the
+    5m portion clamps to 0 and total cache write tokens is at least 1h."""
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    model = Model(
+        id="claude-sonnet-4-5",
+        name="claude-sonnet-4-5",
+        created=0,
+        description="",
+        context_length=8192,
+        architecture=Architecture(
+            modality="text",
+            input_modalities=["text"],
+            output_modalities=["text"],
+            tokenizer="test",
+            instruct_type=None,
+        ),
+        pricing=Pricing(prompt=0.001, completion=0.002),
+        sats_pricing=Pricing(
+            prompt=0.001,
+            completion=0.002,
+            input_cache_read=0.0001,
+            input_cache_write=0.00125,
+        ),
+        per_request_limits=None,
+        top_provider=None,
+    )
+    response = {
+        "model": model.id,
+        "usage": {
+            "input_tokens": 300,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 200,
+            "cache_creation": {"ephemeral_1h_input_tokens": 1000},
+        },
+    }
+
+    result = await calculate_cost(response, max_cost=100000, model_obj=model)
+
+    assert isinstance(result, CostData)
+    assert result.cache_creation_input_tokens == 1000
+    assert result.cache_creation_msats == 2000
+    assert result.total_msats == 2500
+
+
+@pytest.mark.parametrize("cache_creation_tokens", [0, 200])
+def test_calculate_from_tokens_clamps_five_min_cache_writes_directly(
+    cache_creation_tokens: int,
+) -> None:
+    """_calculate_from_tokens itself clamps (cache_creation - 1h) at zero."""
+    result = _calculate_from_tokens(
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=0,
+        cache_creation_tokens=cache_creation_tokens,
+        cache_write_1h_tokens=1000,
+        input_rate=1000.0,
+        output_rate=2000.0,
+        cache_read_rate=100.0,
+        cache_creation_rate=1250.0,
+        response_data={"model": "claude-sonnet-4-5"},
+        web_search_msats=0.0,
+        pricing_source="configured",
+    )
+
+    assert result.cache_creation_msats == 2000
+    assert result.total_msats == 2000
+
+
+# ============================================================================
+# LiteLLM Fallback: Zero-Output / Zero-Input & Invalid Rates
+# ============================================================================
+@pytest.mark.asyncio
+async def test_litellm_fallback_allows_zero_output_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Embedding / decision models with input_usd > 0 and output_usd == 0 are
+    valid in the LiteLLM fallback path."""
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    monkeypatch.setattr(
+        "routstr.payment.models.litellm_cost_entry",
+        lambda _model: {
+            "input_cost_per_token": 0.000001,
+            "output_cost_per_token": 0.0,
+        },
+    )
+    response = {
+        "model": "jev-1.14.0",
+        "usage": {"prompt_tokens": 500, "completion_tokens": 100},
+    }
+
+    result = await calculate_cost(response, max_cost=100000)
+
+    assert isinstance(result, CostData)
+    assert not isinstance(result, MaxCostData)
+    assert result.pricing_source == "litellm"
+    assert result.input_msats == 10000
+    assert result.output_msats == 0
+    assert result.total_msats == 10000
+
+
+@pytest.mark.asyncio
+async def test_litellm_fallback_allows_zero_input_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Models with input_usd == 0 and output_usd > 0 are valid in the LiteLLM
+    fallback path."""
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    monkeypatch.setattr(
+        "routstr.payment.models.litellm_cost_entry",
+        lambda _model: {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.000002,
+        },
+    )
+    response = {
+        "model": "output-only-model",
+        "usage": {"prompt_tokens": 500, "completion_tokens": 100},
+    }
+
+    result = await calculate_cost(response, max_cost=100000)
+
+    assert isinstance(result, CostData)
+    assert not isinstance(result, MaxCostData)
+    assert result.pricing_source == "litellm"
+    assert result.input_msats == 0
+    assert result.output_msats == 4000
+    assert result.total_msats == 4000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+        {"input_cost_per_token": 0.000001, "output_cost_per_token": -1.0},
+        {"input_cost_per_token": 0.000001, "output_cost_per_token": float("nan")},
+        {"input_cost_per_token": float("inf"), "output_cost_per_token": 0.0},
+        {"input_cost_per_token": 0.000001},
+        {"input_cost_per_token": True, "output_cost_per_token": 0.0},
+    ],
+    ids=[
+        "both-zero",
+        "negative-output",
+        "nan-output",
+        "inf-input",
+        "missing-output",
+        "bool-input",
+    ],
+)
+async def test_litellm_fallback_rejects_both_zero_or_unusable_rates(
+    monkeypatch: pytest.MonkeyPatch, entry: dict[str, object]
+) -> None:
+    """LiteLLM fallback still rejects both-zero, negative, non-finite, missing,
+    and boolean rates."""
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    monkeypatch.setattr("routstr.payment.models.litellm_cost_entry", lambda _model: entry)
+    response = {
+        "model": "bad-litellm-model",
+        "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+    }
+
+    result = await calculate_cost(response, max_cost=100000)
+
+    assert isinstance(result, CostDataError)
+    assert result.code == "pricing_error"
+    assert "Incomplete LiteLLM pricing" in result.message
