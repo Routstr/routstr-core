@@ -39,6 +39,7 @@ from ..core.error_scope import (
     ERROR_SCOPE_NODE,
     ERROR_SCOPE_UPSTREAM,
     UPSTREAM_ERROR_STATUS,
+    UPSTREAM_UNAVAILABLE,
     client_code_for_upstream_error,
     client_status_for_upstream_error,
     upstream_status_details,
@@ -131,6 +132,22 @@ logger = get_logger(__name__)
 # instead of fetched again, so N workers cost roughly one upstream fetch per
 # provider per interval rather than N.
 SNAPSHOT_REUSE_FRACTION = 0.9
+
+_MESSAGES_STREAM_READ_ERROR_EVENT = (
+    "event: error\ndata: "
+    + json.dumps(
+        {
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "code": UPSTREAM_UNAVAILABLE,
+                "message": "Upstream stream interrupted",
+            },
+        },
+        separators=(",", ":"),
+    )
+    + "\n\n"
+).encode("utf-8")
 
 # One image call may ask for several images, so an image model's max cost
 # covers a small batch at its ceiling price rather than a token window.
@@ -3294,10 +3311,22 @@ class BaseUpstreamProvider:
                 if guarded_chunks.timed_out:
                     yield b'event: error\ndata: {"error":{"code":"UPSTREAM_TIMEOUT","message":"Upstream stream stalled"}}\n\n'
 
-            except httpx.ReadError:
+            except httpx.ReadError as stream_error:
+                logger.warning(
+                    "Upstream Messages API stream interrupted mid-stream",
+                    extra={
+                        "error": str(stream_error),
+                        "key_hash": key.hashed_key[:8] + "...",
+                    },
+                )
+                observe_terminal_sse_bytes(
+                    outcome_state, terminal_sse_buffer, final=True
+                )
                 if not usage_finalized:
-                    await finalize_without_usage()
-                # Upstream dropped the connection mid-stream; response already started, swallow silently
+                    maybe_cost_event = await finalize_without_usage()
+                    if maybe_cost_event is not None:
+                        yield maybe_cost_event
+                yield _MESSAGES_STREAM_READ_ERROR_EVENT
             except Exception:
                 if not usage_finalized:
                     await finalize_without_usage()
@@ -3865,6 +3894,19 @@ class BaseUpstreamProvider:
                     if cost_event is not None:
                         yield cost_event
 
+            except httpx.ReadError as stream_error:
+                logger.warning(
+                    "Upstream LiteLLM Messages stream interrupted mid-stream",
+                    extra={
+                        "error": str(stream_error),
+                        "key_hash": key.hashed_key[:8] + "...",
+                    },
+                )
+                if not usage_finalized:
+                    cost_event = await finalize_without_usage(charge_prompt=False)
+                    if cost_event is not None:
+                        yield cost_event
+                yield _MESSAGES_STREAM_READ_ERROR_EVENT
             except Exception:
                 if not usage_finalized:
                     await finalize_without_usage(charge_prompt=False)
