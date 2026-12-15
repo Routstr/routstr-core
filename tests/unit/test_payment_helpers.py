@@ -614,6 +614,7 @@ async def test_discounted_max_cost_body_max_completion_tokens_fallback() -> None
     """Body ``max_completion_tokens`` is a cap only for an upstream that reads it."""
     from routstr.payment.helpers import calculate_discounted_max_cost
     from routstr.upstream.deepseek import DeepSeekUpstreamProvider
+    from routstr.upstream.gemini import GeminiUpstreamProvider
     from routstr.upstream.ollama import OllamaUpstreamProvider
     from routstr.upstream.openai import OpenAIUpstreamProvider
 
@@ -637,6 +638,9 @@ async def test_discounted_max_cost_body_max_completion_tokens_fallback() -> None
     ):
         for upstream, expected in (
             (OpenAIUpstreamProvider(api_key="k"), 80_000),
+            # Gemini's OpenAI-compat surface applies the modern cap, so a
+            # Gemini-routed request must not hold the full envelope.
+            (GeminiUpstreamProvider(api_key="k"), 80_000),
             (OllamaUpstreamProvider(), 100_000),
             (DeepSeekUpstreamProvider(api_key="k"), 100_000),
             (None, 100_000),

@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from sqlmodel import select
 
 from routstr import refund
+from routstr.auth import pay_for_request, release_reservation
 from routstr.balance import (
     RefundClaimRequest,
     RefundRequest,
@@ -760,6 +761,32 @@ async def _refund_cashu(
 
 
 @pytest.mark.asyncio
+async def test_full_reservation_blocks_replay_of_previous_payout(
+    integration_session: AsyncSession,
+) -> None:
+    session = integration_session
+    key = await _seed_key(session)
+    previous = await refund.open_claim(
+        session, key, method="lightning", destination=ADDRESS
+    )
+    await refund.settle(session, previous)
+    await _topup(session)
+    key = await _load_key(session)
+    hold = await pay_for_request(key, BALANCE_MSATS, session)
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await refund_wallet_endpoint(
+                authorization=f"Bearer sk-{KEY_HASH}", session=session
+            )
+        assert exc.value.status_code == 400
+        assert isinstance(exc.value.detail, dict)
+        assert exc.value.detail["error"]["code"] == "refund_ongoing_requests"
+        assert (await _load_key(session)).reserved_balance == BALANCE_MSATS
+    finally:
+        await release_reservation(hold, session, BALANCE_MSATS)
+
+
+@pytest.mark.asyncio
 async def test_claim_replays_only_its_token_after_topup(
     integration_session: AsyncSession, patched_db_engine: None
 ) -> None:
@@ -839,6 +866,50 @@ async def test_replay_prefers_the_token_of_the_newest_paid_claim(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sweeping", [False, True])
+async def test_apikey_refund_returns_persisted_token_after_cache_loss(
+    integration_session: AsyncSession, sweeping: bool
+) -> None:
+    session = integration_session
+    await _seed_key(session, balance=0)
+    receipt = CashuTransaction(
+        source="apikey",
+        api_key_hashed_key=KEY_HASH,
+        token="cashuApersisted_refund_token",
+        amount=5,
+        unit="sat",
+        sweep_started_at=int(time.time()) if sweeping else None,
+    )
+    session.add(receipt)
+    await session.commit()
+    receipt_id = receipt.id
+
+    if sweeping:
+        with pytest.raises(HTTPException) as exc:
+            await refund_wallet_endpoint(
+                authorization=f"Bearer sk-{KEY_HASH}", session=session
+            )
+        assert exc.value.status_code == 425
+        assert exc.value.headers and "Retry-After" in exc.value.headers
+        await session.refresh(receipt)
+        assert not receipt.collected
+
+        # An unsuccessful sweep releases the receipt for a later retry.
+        receipt.sweep_started_at = None
+        await session.commit()
+
+    session.expunge_all()
+    replay = await refund_wallet_endpoint(
+        authorization=f"Bearer sk-{KEY_HASH}", session=session
+    )
+    assert replay == {"token": receipt.token, "sats": "5"}
+    await session.rollback()
+    session.expunge_all()
+    stored = await session.get(CashuTransaction, receipt_id)
+    assert stored is not None and stored.collected
+
+
+@pytest.mark.asyncio
 async def test_swept_older_ledger_row_does_not_reject_the_newest_claim(
     integration_session: AsyncSession, patched_db_engine: None
 ) -> None:
@@ -907,10 +978,18 @@ async def test_open_claim_is_reported_over_an_older_paid_claim(
 
 
 @pytest.mark.asyncio
-async def test_stuck_claim_is_reported_instead_of_no_balance(
-    integration_session: AsyncSession, patched_db_engine: None
+@pytest.mark.parametrize("older_paid", [False, True])
+async def test_stuck_claim_takes_precedence_over_replay(
+    integration_session: AsyncSession, older_paid: bool
 ) -> None:
     key = await _seed_key(integration_session)
+    if older_paid:
+        previous = await refund.open_claim(
+            integration_session, key, method="lightning", destination=ADDRESS
+        )
+        await refund.settle(integration_session, previous)
+        await _topup(integration_session)
+        key = await _load_key(integration_session)
     claim = await refund.open_claim(
         integration_session, key, method="cashu", destination=None
     )

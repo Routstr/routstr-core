@@ -272,19 +272,37 @@ async def _get_persisted_api_key_refund(
     refund = result.first()
     if refund is None:
         return None
-    if refund.swept:
+    return await _collect_refund(session, refund)
+
+
+async def _collect_refund(
+    session: AsyncSession, out_tx: CashuTransaction
+) -> dict[str, str]:
+    if out_tx.swept:
         raise HTTPException(status_code=410, detail="Refund has been swept")
-
-    refund.collected = True
-    session.add(refund)
+    # Collect only a token the refund sweeper has not claimed, or the
+    # client could receive a token the node is spending.
+    collected = await session.exec(  # type: ignore[call-overload]
+        update(CashuTransaction)
+        .where(
+            col(CashuTransaction.id) == out_tx.id,
+            col(CashuTransaction.swept) == False,  # noqa: E712
+            col(CashuTransaction.sweep_started_at).is_(None),
+        )
+        .values(collected=True)
+    )
     await session.commit()
-
-    persisted = {"token": refund.token}
-    if refund.unit == "sat":
-        persisted["sats"] = str(refund.amount)
-    else:
-        persisted["msats"] = str(refund.amount)
-    return persisted
+    if not collected.rowcount:
+        await session.refresh(out_tx)
+        if out_tx.swept:
+            raise HTTPException(status_code=410, detail="Refund has been swept")
+        raise HTTPException(
+            status_code=425,
+            detail="Refund is pending; retry shortly.",
+            headers={"Retry-After": "2"},
+        )
+    field = "sats" if out_tx.unit == "sat" else "msats"
+    return {"token": out_tx.token, field: str(out_tx.amount)}
 
 
 async def _replay_paid(
@@ -415,35 +433,7 @@ async def refund_wallet_endpoint(
         out_tx = out_tx_result.first()
         if out_tx is None:
             _raise_unsettled_x_cashu_refund(in_tx)
-        if out_tx.swept:
-            raise HTTPException(status_code=410, detail="Refund has been swept")
-
-        # Collect only a token the refund sweeper has not claimed, or the
-        # client could receive a token the node is spending.
-        collected = await session.exec(  # type: ignore[call-overload]
-            update(CashuTransaction)
-            .where(
-                col(CashuTransaction.id) == out_tx.id,
-                col(CashuTransaction.swept) == False,  # noqa: E712
-                col(CashuTransaction.sweep_started_at).is_(None),
-            )
-            .values(collected=True)
-        )
-        await session.commit()
-        if not collected.rowcount:
-            await session.refresh(out_tx)
-            if out_tx.swept:
-                raise HTTPException(status_code=410, detail="Refund has been swept")
-            raise HTTPException(
-                status_code=425,
-                detail="Refund is pending; retry shortly.",
-                headers={"Retry-After": "2"},
-            )
-        body: dict[str, str] = {"token": out_tx.token}
-        if out_tx.unit == "sat":
-            body["sats"] = str(out_tx.amount)
-        else:
-            body["msats"] = str(out_tx.amount)
+        body = await _collect_refund(session, out_tx)
         return JSONResponse(content=body, headers={"X-Cashu": out_tx.token})
 
     return await _refund_api_key(refund_request, authorization, session)
@@ -499,8 +489,11 @@ async def _refund_api_key(
     if open_claim := await refund.latest_open(session, key):
         raise refund.refund_in_progress_error(open_claim)
 
-    if key.total_balance <= 0 and claim_id is None:
+    # A full reservation leaves zero available but still needs the lease check below.
+    if claim_id is None and not key.reserved_balance and key.balance <= 0:
         paid = await refund.latest_terminal(session, key)
+        if paid and paid.status == "stuck":
+            raise refund.refund_in_progress_error(paid)
         if paid and (paid.method == "lightning" or paid.token):
             return await _replay_paid(session, key, paid)
         # Legacy payouts predate the claim row, so fall back to the ledger.
@@ -508,8 +501,6 @@ async def _refund_api_key(
             return persisted
         if paid:
             return refund.describe(paid)
-        if stuck := await refund.latest_stuck(session, key):
-            raise refund.refund_in_progress_error(stuck)
 
     if guarded and guarded.expected_msats is None:
         raise HTTPException(status_code=404, detail="Refund not found")

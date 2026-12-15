@@ -19,13 +19,23 @@ class GeminiUpstreamProvider(BaseUpstreamProvider):
     """Gemini provider — proxies through Gemini's OpenAI-compat surface.
 
     The chat-completions, embeddings, and models paths all flow through
-    :meth:`BaseUpstreamProvider.forward_request`; we only override
-    ``get_request_base_url`` to redirect to ``{base}/openai/...`` and
-    ``_dispatch_anthropic_messages`` to inject thought-signatures on the
-    /v1/messages path (see :mod:`gemini_messages` for that rationale).
+    :meth:`BaseUpstreamProvider.forward_request`; we override
+    ``get_request_base_url`` to redirect to ``{base}/openai/...``,
+    ``prepare_request_body`` to drop fields the compat surface rejects and
+    to inject thought signatures on replayed tool calls, and
+    ``_dispatch_anthropic_messages`` to do the same for ``/v1/messages``
+    (see :mod:`gemini_messages` for that rationale).
     """
 
     provider_type = "gemini"
+    # The compat surface applies ``max_completion_tokens`` exactly like
+    # ``max_tokens`` (verified against /v1beta/openai: a 100-token cap returns
+    # ``finish_reason: "length"`` at 100 generated tokens, thinking included),
+    # so a client that declares only the modern spelling has declared a real
+    # cap. Without this flag the reservation keeps the model's whole completion
+    # envelope: on a 1M-context Gemini model that holds ~30k sats per request
+    # for work that bills tens of sats.
+    reads_max_completion_tokens = True
     default_base_url = "https://generativelanguage.googleapis.com/v1beta"
     platform_url = "https://aistudio.google.com/app/apikey"
     litellm_provider_prefix = "gemini/"
@@ -92,12 +102,32 @@ class GeminiUpstreamProvider(BaseUpstreamProvider):
             data = json.loads(body)
         except Exception:
             return body
-        if not isinstance(data, dict) or not any(
-            field in data for field in self._UNSUPPORTED_FIELDS
-        ):
+        if not isinstance(data, dict):
             return body
+
+        changed = False
         for field in self._UNSUPPORTED_FIELDS:
-            data.pop(field, None)
+            if field in data:
+                data.pop(field, None)
+                changed = True
+
+        # Gemini's compat surface rejects a replayed functionCall part that
+        # lacks a thought_signature with "Function call is missing a
+        # thought_signature in functionCall parts". OpenAI-shaped clients only
+        # model `tool_calls` (id/type/function), so unless they echo the
+        # non-standard `extra_content` field back verbatim the signature is
+        # gone by the time the next turn arrives here. Google's documented
+        # escape hatch for a signature-less trace is the dummy value; real
+        # signatures a client did preserve are left untouched. The same
+        # injection covers ``/v1/messages`` (see :mod:`gemini_messages`).
+        messages = data.get("messages")
+        if isinstance(messages, list) and gemini_messages.inject_thought_signatures(
+            messages
+        ):
+            changed = True
+
+        if not changed:
+            return body
         return json.dumps(data).encode()
 
     @property

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Credit `max_completion_tokens` when a chat request is routed to Gemini. The
+  compat surface applies it exactly like `max_tokens`, but
+  `reads_max_completion_tokens` was never declared, so a client sending only the
+  modern spelling was held the model's whole completion envelope: ~30k sats per
+  `gemini-4-neon` request, against ~50 sats actually billed.
 - Make the periodic routing-map rebuild configurable. It was a hardcoded 60s
   loop started unconditionally, so setting `MODELS_REFRESH_INTERVAL_SECONDS=0`
   to pause model refresh still left every worker rebuilding the full mapping
