@@ -67,6 +67,7 @@ from .upstream.image_generation import is_image_generation_path
 from .upstream.model_paths import (
     ModelPathSelector,
     apply_model_path_pricing,
+    build_model_path_identity,
     decode_model_path,
     is_openrouter_base_url,
     public_model_id,
@@ -921,6 +922,7 @@ async def _proxy(
             )
         model_id = selector.model_id
 
+    pinned_endpoint_tag = selector.endpoint_tag if selector is not None else None
     candidates = get_candidates(model_id)
 
     if not candidates:
@@ -1137,7 +1139,17 @@ async def _proxy(
     minimum_candidate = min(
         request_priced_candidates, key=lambda candidate: candidate[2]
     )
-    _, _, minimum_reservation, minimum_pricing = minimum_candidate
+    (
+        minimum_model,
+        minimum_upstream,
+        minimum_reservation,
+        minimum_pricing,
+    ) = minimum_candidate
+    minimum_model_path = build_model_path_identity(
+        minimum_model,
+        minimum_upstream,
+        endpoint_tag=pinned_endpoint_tag,
+    )
     x_cashu = headers.get("x-cashu", None)
     auth = headers.get("authorization", None)
     key: ApiKey | None = None
@@ -1148,6 +1160,7 @@ async def _proxy(
             request_body_dict,
             minimum_reservation,
             pricing=minimum_pricing,
+            model_path=minimum_model_path,
         )
         if isinstance(token_balance_msats, int):
             affordable_index = _first_affordable_candidate_index(
@@ -1163,6 +1176,7 @@ async def _proxy(
             minimum_reservation,
             model_id,
             pricing=minimum_pricing,
+            model_path=minimum_model_path,
         )
         mark(request, "auth")
         if isinstance(key.total_balance, int):
@@ -1176,16 +1190,24 @@ async def _proxy(
             request_body_dict,
             minimum_reservation,
             pricing=minimum_pricing,
+            model_path=minimum_model_path,
         )
 
     candidates = [
         (model, upstream) for model, upstream, _, _ in request_priced_candidates
     ]
     model_obj, _, max_cost_for_model, pricing_trail = request_priced_candidates[0]
+    active_model_path = build_model_path_identity(
+        model_obj,
+        request_priced_candidates[0][1],
+        endpoint_tag=pinned_endpoint_tag,
+    )
 
     if x_cashu:
         last_error = None
-        cheapest_unaffordable: tuple[int, dict[str, Any]] | None = None
+        cheapest_unaffordable: (
+            tuple[int, dict[str, Any], dict[str, Any] | None] | None
+        ) = None
         for i, (model_obj, upstream) in enumerate(candidates):
             _, _, candidate_max, candidate_pricing = request_priced_candidates[i]
             # Handlers redeem the token only once a candidate is tried, so a
@@ -1198,7 +1220,15 @@ async def _proxy(
                     cheapest_unaffordable is None
                     or candidate_max < cheapest_unaffordable[0]
                 ):
-                    cheapest_unaffordable = (candidate_max, candidate_pricing)
+                    cheapest_unaffordable = (
+                        candidate_max,
+                        candidate_pricing,
+                        build_model_path_identity(
+                            model_obj,
+                            upstream,
+                            endpoint_tag=pinned_endpoint_tag,
+                        ),
+                    )
                 continue
             _attribute_request(request, model_obj, upstream)
             try:
@@ -1268,12 +1298,17 @@ async def _proxy(
         if last_error is not None:
             return create_upstream_error_response(last_error, request)
         if cheapest_unaffordable is not None:
-            unaffordable_max, unaffordable_pricing = cheapest_unaffordable
+            (
+                unaffordable_max,
+                unaffordable_pricing,
+                unaffordable_model_path,
+            ) = cheapest_unaffordable
             check_token_balance(
                 headers,
                 request_body_dict,
                 unaffordable_max,
                 pricing=unaffordable_pricing,
+                model_path=unaffordable_model_path,
             )
         return create_error_response(
             "upstream_error",
@@ -1353,7 +1388,12 @@ async def _proxy(
     reservation_snapshot: ReservationSnapshot | None = None
     if is_ehbp or request_body_dict:
         reservation_snapshot = await pay_for_request(
-            key, max_cost_for_model, session, model=model_id, pricing=pricing_trail
+            key,
+            max_cost_for_model,
+            session,
+            model=model_id,
+            pricing=pricing_trail,
+            model_path=active_model_path,
         )
         # pay_for_request refreshes the key after committing the reservation.
         # End that read transaction before waiting on upstream response headers.
@@ -1377,6 +1417,11 @@ async def _proxy(
             candidate_max = request_priced_candidates[i][2]
             candidate_pricing = request_priced_candidates[i][3]
             if candidate_max > max_cost_for_model:
+                candidate_model_path = build_model_path_identity(
+                    model_obj,
+                    upstream,
+                    endpoint_tag=pinned_endpoint_tag,
+                )
                 await revert_pay_for_request(
                     key, session, max_cost_for_model, reservation_snapshot
                 )
@@ -1387,6 +1432,7 @@ async def _proxy(
                         session,
                         model=model_id,
                         pricing=candidate_pricing,
+                        model_path=candidate_model_path,
                     )
                 except HTTPException:
                     if i == len(candidates) - 1:
@@ -1397,12 +1443,14 @@ async def _proxy(
                         session,
                         model=model_id,
                         pricing=pricing_trail,
+                        model_path=active_model_path,
                     )
                     await _finish_read_transaction(session)
                     continue
                 await _finish_read_transaction(session)
                 max_cost_for_model = candidate_max
                 pricing_trail = candidate_pricing
+                active_model_path = candidate_model_path
 
         # Only once the candidate is actually tried: a fallback skipped for its
         # reservation must not take over the last attempted upstream's line.
@@ -1698,6 +1746,7 @@ async def get_bearer_token_key(
     model_id: str = "unknown",
     *,
     pricing: dict | None = None,
+    model_path: dict[str, Any] | None = None,
 ) -> ApiKey:
     """Handle bearer token authentication proxy requests."""
     parts = auth.split()
@@ -1778,6 +1827,8 @@ async def get_bearer_token_key(
             error_info["details"]["model"] = model_id
             if pricing is not None:
                 error_info["details"]["pricing"] = pricing
+            if model_path is not None:
+                error_info["details"]["model_path"] = model_path
         logger.warning(
             "Bearer token rejected",
             extra={

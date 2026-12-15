@@ -11,6 +11,7 @@ def build_payment_required_error(
     balance_msats: int,
     reserved_msats: int = 0,
     model: str | None = None,
+    model_path: dict[str, Any] | None = None,
     pricing: dict[str, Any] | None = None,
     error_type: str = "insufficient_quota",
 ) -> dict[str, Any]:
@@ -33,6 +34,8 @@ def build_payment_required_error(
         details["reserved_msats"] = reserved_msats
     if model is not None:
         details["model"] = model
+    if model_path is not None:
+        details["model_path"] = model_path
     return {
         "error": {
             "type": error_type,

@@ -19,6 +19,11 @@ Section 3.4 remains a deferred, separate pricing behavior proposal.
   reproduces the cached costs. `max_cost_computed` distinguishes current-input
   USD formula calculations from cached USD/sat ceilings. Fees already included
   in published model rates are not independently reconstructed.
+- When a priced route is known, `error.details.model_path` carries
+  `provider_id`, `base_url` (masked by `public_provider_url`), and
+  `endpoint_tag` (the pinned OpenRouter endpoint, else `null`). Direct auth
+  checks without route context omit it; the proxy enriches its early balance
+  rejection with the route it already priced.
 - The concurrent depletion alias stays at its original `error.available_balance`
   path (not moved into `details`). Legacy X-Cashu keys stay in `detail`.
 - The SDK sketch in section 6 is illustrative; consumers must preserve the
@@ -39,7 +44,7 @@ Section 3.4 remains a deferred, separate pricing behavior proposal.
    compatibility mirror **forever** (not deprecated away).
 2. **Real JSON numbers, not English.** `error.details` carries
    `required_msats`, `available_msats`, `shortfall_msats`, `reserved_msats`,
-   `model`, and `unit`.
+   `model`, `model_path`, and `unit`.
 3. **Pricing audit trail.** `error.details.pricing` exposes the **formula used
    to compute `required_msats`**, its named variant, the inputs
    (context length, token limits, USD prices, exchange rate), and the final
@@ -49,9 +54,9 @@ Section 3.4 remains a deferred, separate pricing behavior proposal.
 5. **Single serializer.** All five 402 producers route through one helper so
    shapes cannot drift.
 6. **Backward compatible.** No key is removed or moved. The only additions are
-   `error.details` (and its `pricing` sub-object) plus an `error` key at the one
-   flat-shape producer. Legacy keys (`available_balance`, `amount_required_msat`,
-   `reason`, flat `type`) are retained.
+   `error.details` (and its `pricing` and `model_path` sub-objects) plus an
+   `error` key at the one flat-shape producer. Legacy keys (`available_balance`,
+   `amount_required_msat`, `reason`, flat `type`) are retained.
 7. **Rollout is additive.** No major version, no breaking change, no version
    gate. SDK ships first and stays compatible with old nodes.
 
@@ -192,6 +197,7 @@ content["request_id"] = request_id
 | `shortfall_msats` | integer | yes | `max(0, required_msats - available_msats)`. |
 | `reserved_msats` | integer | when non-zero | Already reserved for in-flight requests. |
 | `model` | string | when known | Model the requirement applies to. |
+| `model_path` | object | when a priced route is known | Priced route identity: `provider_id` (integer or `null`), `base_url` (public string or `null`), `endpoint_tag` (string or `null`). Omitted when no route context is available. |
 
 `available_msats` must always be computed as `max(0, balance - reserved)` by the
 serializer, so the number cannot drift between producers.

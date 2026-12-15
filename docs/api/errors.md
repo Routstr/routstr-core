@@ -219,6 +219,11 @@ compatibility mirror; `request_id` remains top-level.
       "shortfall_msats": 7989,
       "reserved_msats": 4000,
       "model": "gpt-4o",
+      "model_path": {
+        "provider_id": 1,
+        "base_url": "https://api.example.com/v1",
+        "endpoint_tag": null
+      },
       "pricing": {
         "base_source": "unavailable",
         "formula": "unavailable",
@@ -239,6 +244,11 @@ compatibility mirror; `request_id` remains top-level.
         "shortfall_msats": 7989,
         "reserved_msats": 4000,
         "model": "gpt-4o",
+        "model_path": {
+          "provider_id": 1,
+          "base_url": "https://api.example.com/v1",
+          "endpoint_tag": null
+        },
         "pricing": {
           "base_source": "unavailable",
           "formula": "unavailable",
@@ -260,12 +270,22 @@ compatibility mirror; `request_id` remains top-level.
 | `shortfall_msats` | `max(0, required - available)` (integer). |
 | `reserved_msats` | Present when nonzero; in-flight reservations. |
 | `model` | Present when known. |
+| `model_path` | Present when the 402 was priced against a route: `provider_id` (upstream provider id when known), `base_url` (public, masked), and `endpoint_tag` (pinned endpoint tag, else `null`). Omitted when no route context is available. |
 | `pricing` | Reservation audit trail; see below. |
 
 X-Cashu shortfalls use `code: "minimum_balance_required"` and the same canonical
 `type`. Their original `detail.reason`, `detail.amount_required_msat`,
 `detail.model`, and `detail.type` remain. Concurrent depletion also retains
 `error.available_balance`.
+
+`model_path` names the priced upstream route so a client can tell which
+provider/endpoint produced `required_msats`: `provider_id` is the configured
+upstream provider id when known, `base_url` is the provider URL passed through
+the same masking as the model-path discovery API (private IPs and explicit
+ports become `http://localhost`), and `endpoint_tag` is the pinned OpenRouter
+endpoint tag when a model path pinned one, otherwise `null`. The object is
+omitted when the balance check had no priced route context (for example a
+direct bearer-key validation not driven by the proxy).
 
 `pricing.base_source` is `fixed_pricing`, `fallback_fixed`,
 `model_sats_pricing`, or `unavailable`. `formula` is a convenience alias for

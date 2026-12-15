@@ -86,6 +86,47 @@ def test_serializer() -> None:
     )["error"]["details"]
     assert d["available_msats"] == 0
     assert d["shortfall_msats"] == 1000
+    assert "model_path" not in d
+    path = {
+        "provider_id": 7,
+        "base_url": "https://api.example.com/v1",
+        "endpoint_tag": "deepinfra/fp8",
+    }
+    d = build_payment_required_error(
+        code="insufficient_balance",
+        message="balance",
+        required_msats=1000,
+        balance_msats=10,
+        model_path=path,
+    )["error"]["details"]
+    assert d["model_path"] == path
+
+
+def test_build_model_path_identity() -> None:
+    from types import SimpleNamespace
+
+    from routstr.upstream.model_paths import build_model_path_identity
+
+    upstream = SimpleNamespace(db_id=3, base_url="https://api.example.com/v1")
+    model = SimpleNamespace(upstream_provider_id=9)
+    assert build_model_path_identity(model, upstream) == {
+        "provider_id": 3,
+        "base_url": "https://api.example.com/v1",
+        "endpoint_tag": None,
+    }
+    assert build_model_path_identity(model, upstream, endpoint_tag="deepinfra/fp8") == {
+        "provider_id": 3,
+        "base_url": "https://api.example.com/v1",
+        "endpoint_tag": "deepinfra/fp8",
+    }
+    assert build_model_path_identity(
+        model, SimpleNamespace(db_id=None, base_url="http://10.0.0.4:8080/v1")
+    ) == {
+        "provider_id": 9,
+        "base_url": "http://localhost",
+        "endpoint_tag": None,
+    }
+    assert build_model_path_identity(model, None) is None
 
 
 @pytest.mark.parametrize(
@@ -241,6 +282,7 @@ async def test_all_producers_mirror_contract(
     )
     assert d["unit"] == "msat"
     assert isinstance(d["pricing"]["formula"], str)
+    assert "model_path" not in d
     if producer == "x_cashu":
         assert error["code"] == "minimum_balance_required"
         assert body["detail"]["type"] == "minimum_balance_required"
@@ -261,6 +303,11 @@ async def test_proxy_auth_handoff_retains_actual_request_pricing() -> None:
     session = AsyncMock()
     session.get.return_value = key
     pricing = {"formula": "context_only", "required_msats": 28989}
+    model_path = {
+        "provider_id": 1,
+        "base_url": "http://localhost",
+        "endpoint_tag": None,
+    }
     with pytest.raises(HTTPException) as raised:
         await get_bearer_token_key(
             {},
@@ -270,11 +317,13 @@ async def test_proxy_auth_handoff_retains_actual_request_pricing() -> None:
             28989,
             "m",
             pricing=pricing,
+            model_path=model_path,
         )
     error = _raised_error(raised.value)
     assert error["code"] == "insufficient_balance"
     assert "for this model" in error["message"]
     assert error["details"]["model"] == "m"
+    assert error["details"]["model_path"] is model_path
     assert error["details"]["pricing"] is pricing
     assert error["details"]["shortfall_msats"] == 7989
 
@@ -326,7 +375,60 @@ async def test_proxy_passes_calculated_trail_into_early_balance_rejection(
     error = _raised_error(raised.value)
     assert raised.value.status_code == 402
     assert error["details"]["model"] == "m"
+    assert error["details"]["model_path"] == {
+        "provider_id": 1,
+        "base_url": "http://localhost",
+        "endpoint_tag": None,
+    }
     pricing = error["details"]["pricing"]
     assert pricing["formula"] == "context_plus_completion"
     assert pricing["required_msats"] == error["details"]["required_msats"]
     assert "prompt_tokens_estimated" in pricing["discounts"]
+
+
+async def test_proxy_pinned_endpoint_402_reports_endpoint_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from routstr import proxy as proxy_module
+    from routstr.upstream.model_paths import encode_model_path
+
+    from .proxy_test_utils import mock_request_stream, patch_proxy_session
+
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    monkeypatch.setattr(settings, "min_request_msat", 1000)
+    request = MagicMock()
+    request.method = "POST"
+    request.headers = {
+        "authorization": "Bearer sk-test",
+        "x-routstr-model-path": encode_model_path(
+            "https://openrouter.ai/api/v1", "m", "deepinfra/fp8"
+        ),
+    }
+    request.state = MagicMock()
+    request.state.request_id = "req-test"
+    mock_request_stream(request, b'{"model":"m","messages":[]}')
+    session = AsyncMock()
+    session.get.return_value = ApiKey(hashed_key="test", balance=0)
+    upstream = Mock()
+    upstream.db_id = 7
+    upstream.provider_type = "openrouter"
+    upstream.base_url = "https://openrouter.ai/api/v1"
+    upstream.supports_anthropic_messages = True
+    model = _model()
+    priced = _model()
+    with (
+        patch.object(proxy_module, "get_candidates", return_value=[(model, upstream)]),
+        patch.object(
+            proxy_module, "_price_pinned_endpoint", AsyncMock(return_value=priced)
+        ),
+        patch_proxy_session(session),
+    ):
+        with pytest.raises(HTTPException) as raised:
+            await proxy_module.proxy(request, "v1/chat/completions")
+    error = _raised_error(raised.value)
+    assert raised.value.status_code == 402
+    assert error["details"]["model_path"] == {
+        "provider_id": 7,
+        "base_url": "https://openrouter.ai/api/v1",
+        "endpoint_tag": "deepinfra/fp8",
+    }

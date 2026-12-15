@@ -615,6 +615,7 @@ async def pay_for_request(
     session: AsyncSession,
     *,
     model: str | None = None,
+    model_path: dict | None = None,
     pricing: dict | None = None,
 ) -> ReservationSnapshot:
     """Reserve funds and return the durable identity for this request."""
@@ -656,6 +657,7 @@ async def pay_for_request(
                 balance_msats=billing_key.balance,
                 reserved_msats=billing_key.reserved_balance,
                 model=model,
+                model_path=model_path,
                 pricing=pricing,
             ),
         )
@@ -748,6 +750,7 @@ async def pay_for_request(
             balance_msats=total_balance,
             reserved_msats=reserved_balance,
             model=model,
+            model_path=model_path,
             pricing=pricing,
         )
         # Preserve the original alias at error.available_balance.

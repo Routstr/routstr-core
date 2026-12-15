@@ -126,6 +126,44 @@ def public_provider_url(base_url: str) -> str:
     return "http://localhost" if address.is_private else base_url
 
 
+def build_model_path_identity(
+    model: Any | None,
+    upstream: Any | None,
+    *,
+    endpoint_tag: str | None = None,
+) -> dict[str, Any] | None:
+    """Identify the priced upstream route for a payment-required response.
+
+    Returns ``None`` when no priced route is known. The base URL is passed
+    through :func:`public_provider_url` so private addresses and explicit
+    ports are not exposed to the client. Known identifiers are always present
+    as keys; unknown ones are ``None``.
+    """
+    if upstream is None:
+        return None
+    provider_id: int | None = None
+    upstream_db_id = getattr(upstream, "db_id", None)
+    if isinstance(upstream_db_id, int) and not isinstance(upstream_db_id, bool):
+        provider_id = upstream_db_id
+    else:
+        model_provider_id = getattr(model, "upstream_provider_id", None)
+        if isinstance(model_provider_id, int) and not isinstance(
+            model_provider_id, bool
+        ):
+            provider_id = model_provider_id
+    raw_base_url = getattr(upstream, "base_url", None)
+    base_url = (
+        public_provider_url(raw_base_url)
+        if isinstance(raw_base_url, str) and raw_base_url
+        else None
+    )
+    return {
+        "provider_id": provider_id,
+        "base_url": base_url,
+        "endpoint_tag": endpoint_tag or None,
+    }
+
+
 def encode_model_path(
     base_url: str,
     model_id: str,

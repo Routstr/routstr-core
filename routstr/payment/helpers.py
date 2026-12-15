@@ -63,7 +63,12 @@ _ENDPOINT_CAP_FIELDS: dict[str, tuple[str, ...]] = {
 
 
 def check_token_balance(
-    headers: dict, body: dict, max_cost_for_model: int, *, pricing: dict | None = None
+    headers: dict,
+    body: dict,
+    max_cost_for_model: int,
+    *,
+    pricing: dict | None = None,
+    model_path: dict | None = None,
 ) -> int | None:
     if x_cashu := headers.get("x-cashu", None):
         cashu_token = x_cashu
@@ -141,6 +146,7 @@ def check_token_balance(
                     required_msats=max_cost_for_model,
                     balance_msats=amount_msat,
                     model=body.get("model", "unknown"),
+                    model_path=model_path,
                     pricing=pricing,
                 ),
                 "reason": "Insufficient balance",
