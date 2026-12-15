@@ -21,7 +21,9 @@ class GroqUpstreamProvider(BaseUpstreamProvider):
         )
 
     @classmethod
-    def _build_from_row(cls, provider_row: "UpstreamProviderRow") -> "GroqUpstreamProvider":
+    def _build_from_row(
+        cls, provider_row: "UpstreamProviderRow"
+    ) -> "GroqUpstreamProvider":
         return cls(
             api_key=provider_row.api_key,
             provider_fee=provider_row.provider_fee,
@@ -38,5 +40,6 @@ class GroqUpstreamProvider(BaseUpstreamProvider):
         }
 
     def transform_model_name(self, model_id: str) -> str:
-        """Strip 'groq/' prefix for Groq API compatibility."""
-        return model_id.removeprefix("groq/")
+        """Strip 'groq/' prefix and resolve discovered native Groq model IDs."""
+        normalized = model_id.removeprefix("groq/")
+        return super().transform_model_name(normalized)

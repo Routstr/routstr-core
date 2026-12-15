@@ -675,6 +675,7 @@ class BaseUpstreamProvider:
     db_id: int | None = None
     _models_cache: list[Model] = []
     _models_by_id: dict[str, Model] = {}
+    _native_model_names: dict[str, str] = {}
     # Last non-empty catalog this worker obtained, before DB overrides and fees.
     # Only ever rebound, never mutated, so the class-level default is safe.
     _upstream_catalog: list[Model] = []
@@ -695,6 +696,7 @@ class BaseUpstreamProvider:
         self.db_id = None
         self._models_cache = []
         self._models_by_id = {}
+        self._native_model_names = {}
 
     def get_litellm_provider_prefix(self) -> str:
         """Resolve the litellm provider prefix for this provider instance.
@@ -1002,7 +1004,9 @@ class BaseUpstreamProvider:
     def transform_model_name(self, model_id: str) -> str:
         """Transform model ID for this provider's API format.
 
-        Base implementation returns model_id unchanged. Override in subclasses for provider-specific transformations.
+        Base implementation resolves any discovered native upstream model name
+        and otherwise returns ``model_id`` unchanged. Override in subclasses for
+        provider-specific transformations.
 
         Args:
             model_id: Model identifier (may include provider prefix)
@@ -1010,7 +1014,7 @@ class BaseUpstreamProvider:
         Returns:
             Transformed model ID for this provider
         """
-        return model_id
+        return self._native_model_names.get(model_id, model_id)
 
     def normalize_request_path(self, path: str, model_obj: Model | None = None) -> str:
         """Normalize request path before forwarding to upstream."""
@@ -6883,7 +6887,8 @@ class BaseUpstreamProvider:
 
             provider_model_ids = self._parse_model_ids(provider_models_response)
 
-            found_models = []
+            found_models: list[Model] = []
+            found_by_id: dict[str, tuple[int, int]] = {}
             not_found_models = []
 
             for model_id in provider_model_ids:
@@ -6891,7 +6896,26 @@ class BaseUpstreamProvider:
                 if or_model:
                     try:
                         model = Model(**or_model)  # type: ignore
-                        found_models.append(model)
+                        # Keep the OpenRouter catalog id so /v1/models and saved
+                        # DB overrides deduplicate as before, while recording a
+                        # distinct native provider id as the leading alias so
+                        # requests and shared snapshots forward the native name.
+                        if model.id != model_id:
+                            existing_aliases = [
+                                alias
+                                for alias in (model.alias_ids or [])
+                                if alias != model_id
+                            ]
+                            model.alias_ids = [model_id, *existing_aliases]
+                        match_rank = self._model_match_rank(model_id, or_model)
+                        rank = match_rank if match_rank is not None else 4
+                        existing = found_by_id.get(model.id)
+                        if existing is None:
+                            found_by_id[model.id] = (len(found_models), rank)
+                            found_models.append(model)
+                        elif rank < existing[1]:
+                            found_models[existing[0]] = model
+                            found_by_id[model.id] = (existing[0], rank)
                     except Exception as e:
                         logger.warning(
                             f"Failed to parse model {model_id}",
@@ -6905,6 +6929,9 @@ class BaseUpstreamProvider:
                     f"({len(not_found_models)}/{len(provider_model_ids)}) unmatched models for {self.provider_type or self.base_url}",
                     extra={"not_found_models": not_found_models},
                 )
+
+            if found_models:
+                self._restore_catalog_state(found_models)
 
             return found_models
 
@@ -6958,19 +6985,38 @@ class BaseUpstreamProvider:
         """Parse model IDs from provider response."""
         return [model.get("id") for model in response.get("data", []) if "id" in model]
 
+    @staticmethod
+    def _model_match_rank(model_id: str, or_model: dict) -> int | None:
+        """Rank how directly an OpenRouter catalog entry matches ``model_id``."""
+        or_id = or_model.get("id")
+        if or_id == model_id:
+            return 0
+        if isinstance(or_id, str) and or_id.split("/")[-1] == model_id:
+            return 1
+        canonical_slug = or_model.get("canonical_slug")
+        if canonical_slug == model_id:
+            return 2
+        if (
+            isinstance(canonical_slug, str)
+            and canonical_slug.split("/")[-1] == model_id
+        ):
+            return 3
+        return None
+
     def _match_model(self, model_id: str, or_models: list[dict]) -> dict | None:
-        """Match provider model ID with OpenRouter model."""
-        return next(
-            (
-                model
-                for model in or_models
-                if (model.get("id") == model_id)
-                or (model.get("id", "").split("/")[-1] == model_id)
-                or (model.get("canonical_slug") == model_id)
-                or (model.get("canonical_slug", "").split("/")[-1] == model_id)
-            ),
-            None,
-        )
+        """Match provider model ID with OpenRouter model, preferring exact matches."""
+        best_model: dict | None = None
+        best_rank: int | None = None
+        for model in or_models:
+            rank = self._model_match_rank(model_id, model)
+            if rank is None:
+                continue
+            if rank == 0:
+                return model
+            if best_rank is None or rank < best_rank:
+                best_model = model
+                best_rank = rank
+        return best_model
 
     async def refresh_models_cache(self) -> None:
         """Refresh the in-memory models cache from upstream API."""
@@ -6986,6 +7032,7 @@ class BaseUpstreamProvider:
                 if not provider.enabled:
                     self._models_cache = []
                     self._models_by_id = {}
+                    self._restore_catalog_state([])
                     return
 
                 db_models = await list_models(
@@ -7038,6 +7085,11 @@ class BaseUpstreamProvider:
 
     def _restore_catalog_state(self, models: list[Model]) -> None:
         """Restore adapter state normally derived during ``fetch_models``."""
+        if type(self).fetch_models is not BaseUpstreamProvider.fetch_models:
+            return
+        self._native_model_names = {
+            model.id: model.alias_ids[0] for model in models if model.alias_ids
+        }
 
     async def _shared_upstream_models(self, provider_id: int) -> list[Model]:
         """This provider's upstream catalog, shared with the other workers.
