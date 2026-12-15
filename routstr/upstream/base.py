@@ -2995,7 +2995,7 @@ class BaseUpstreamProvider:
         ) -> AsyncGenerator[bytes, None]:
             nonlocal usage_finalized, last_model_seen, provider_seen, usage_presence
             nonlocal prompt_usage, inference_geo, speed
-            stored_chunks: list[bytes] = []
+            terminal_seen = False
             usage_seen = False
             input_tokens: int = 0
             output_tokens: int = 0
@@ -3041,11 +3041,20 @@ class BaseUpstreamProvider:
                     total_cost = max(total_cost, _coerce_usd(value))
 
             try:
-                async for chunk in guarded_chunks:
-                    stored_chunks.append(chunk)
-                    terminal_sse_buffer = observe_terminal_sse_bytes(
-                        outcome_state, terminal_sse_buffer, chunk
-                    )
+                while True:
+                    try:
+                        chunk = await anext(guarded_chunks)
+                    except (
+                        StopAsyncIteration,
+                        httpx.ReadError,
+                        httpx.RemoteProtocolError,
+                    ):
+                        break
+
+                    # The guard yields one reassembled event, except for a possible
+                    # EOF tail. Only a delimited event can end the message.
+                    frame_complete = chunk.endswith(b"\n\n")
+                    forward_event = frame_complete
                     try:
                         decoded_chunk = chunk.decode("utf-8", errors="ignore")
                         modified_lines = []
@@ -3058,6 +3067,15 @@ class BaseUpstreamProvider:
                             try:
                                 data = json.loads(payload)
                                 if isinstance(data, dict):
+                                    event_type = data.get("type")
+                                    if event_type in (
+                                        "message_stop",
+                                        "error",
+                                    ) or isinstance(data.get("error"), dict):
+                                        if not frame_complete:
+                                            continue
+                                        terminal_seen = True
+                                    forward_event = True
                                     usage_presence = usage_presence.merged(
                                         event_usage_presence(data)
                                     )
@@ -3191,16 +3209,24 @@ class BaseUpstreamProvider:
                             modified_lines.extend((line, ""))
 
                         if changed:
-                            # The guard keeps an EOF tail unterminated; stamping
-                            # metadata must not manufacture a complete event.
                             ending = decoded_chunk[len(decoded_chunk.rstrip("\r\n")) :]
-                            yield (
+                            rewritten = (
                                 "\n".join(modified_lines).rstrip("\n") + ending
                             ).encode("utf-8")
                         else:
-                            yield chunk
+                            rewritten = chunk
                     except Exception:
-                        yield chunk
+                        rewritten = chunk
+
+                    if not forward_event:
+                        continue
+                    terminal_sse_buffer = observe_terminal_sse_bytes(
+                        outcome_state, terminal_sse_buffer, chunk
+                    )
+                    yield rewritten
+                    if not frame_complete:
+                        # Keep a valid final delta separate from cost and error.
+                        yield b"\n" if chunk.endswith(b"\n") else b"\n\n"
 
                 observe_terminal_sse_bytes(
                     outcome_state, terminal_sse_buffer, final=True
@@ -3226,13 +3252,12 @@ class BaseUpstreamProvider:
                     output_cost,
                 )
 
-                if (
+                cost_event = None
+                # message_start has a placeholder output count. If interrupted
+                # before message_delta, keep its prompt and estimate the output.
+                if total_cost > 0 or (
                     usage_seen
-                    or input_tokens > 0
-                    or output_tokens > 0
-                    or cache_read_input_tokens > 0
-                    or cache_creation_input_tokens > 0
-                    or total_cost > 0
+                    and (terminal_seen or usage_presence.output_source != "missing")
                 ):
                     async with create_session() as new_session:
                         fresh_key = await new_session.get(key.__class__, key.hashed_key)
@@ -3255,14 +3280,7 @@ class BaseUpstreamProvider:
                                     usage_presence=usage_presence,
                                     terminal_usage=outcome_state.usage,
                                 )
-
-                                self.inject_cost_metadata(
-                                    combined_data, cost_data, fresh_key
-                                )
-
                                 usage_finalized = True
-                                # Emit the full combined_data as the cost
-                                yield f"event: cost\ndata: {json.dumps(combined_data)}\n\n".encode()
                             except BaseException as e:
                                 mark_terminal_outcome_unknown(
                                     terminal_outcome,
@@ -3285,19 +3303,35 @@ class BaseUpstreamProvider:
                                 )
                                 raise
 
-                if not usage_finalized:
-                    maybe_cost_event = await finalize_without_usage(
-                        charge_prompt=guarded_chunks.timed_out
-                    )
-                    if maybe_cost_event is not None:
-                        yield maybe_cost_event
-                if guarded_chunks.timed_out:
-                    yield b'event: error\ndata: {"error":{"code":"UPSTREAM_TIMEOUT","message":"Upstream stream stalled"}}\n\n'
+                            self.inject_cost_metadata(
+                                combined_data, cost_data, fresh_key
+                            )
+                            cost_event = f"event: cost\ndata: {json.dumps(combined_data)}\n\n".encode()
 
-            except httpx.ReadError:
                 if not usage_finalized:
-                    await finalize_without_usage()
-                # Upstream dropped the connection mid-stream; response already started, swallow silently
+                    cost_event = await finalize_without_usage(
+                        charge_prompt=guarded_chunks.timed_out
+                        or prompt_usage is not None
+                    )
+                if cost_event is not None:
+                    yield cost_event
+                if not terminal_seen:
+                    if guarded_chunks.timed_out:
+                        code = "UPSTREAM_TIMEOUT"
+                        message = "Upstream stream stalled"
+                    else:
+                        code = "UPSTREAM_STREAM_INTERRUPTED"
+                        message = "Upstream stream ended before message_stop"
+                    error_event = {
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "code": code,
+                            "message": message,
+                        },
+                    }
+                    yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
+
             except Exception:
                 if not usage_finalized:
                     await finalize_without_usage()

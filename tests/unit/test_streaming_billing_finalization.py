@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -894,7 +894,8 @@ async def test_partial_stream_closes_when_billing_db_is_down(
 
 
 @pytest.mark.asyncio
-async def test_messages_streaming_bills_cumulative_usage_once() -> None:
+@pytest.mark.parametrize("ending", ["stop", "read_error", "close_after_cost"])
+async def test_messages_streaming_bills_cumulative_usage_once(ending: str) -> None:
     provider = BaseUpstreamProvider(
         base_url="https://api.example.com", api_key="test-key"
     )
@@ -911,6 +912,8 @@ async def test_messages_streaming_bills_cumulative_usage_once() -> None:
             b'"cache_creation_input_tokens":10661,"cache_read_input_tokens":2839,'
             b'"server_tool_use":{"web_search_requests":1}}}\n\n'
         )
+        if ending != "stop":
+            raise httpx.ReadError("connection lost after message_delta")
         yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
 
     upstream_response = MagicMock(
@@ -935,17 +938,29 @@ async def test_messages_streaming_bills_cumulative_usage_once() -> None:
         return {"total_msats": 0, "total_usd": 0.0}
 
     with (
-        patch("routstr.upstream.base.adjust_payment_for_tokens", adjust),
+        patch(
+            "routstr.upstream.base.adjust_payment_for_tokens", wraps=adjust
+        ) as settled,
         patch("routstr.upstream.base.create_session", return_value=session_context),
+        patch.object(provider, "_release_failed_streaming_reservation") as release,
     ):
         response = await provider.handle_streaming_messages_completion(
             response=upstream_response,
             key=key,
             max_cost_for_model=500,
         )
-        async for _ in response.body_iterator:
-            pass
+        body = cast(AsyncGenerator[bytes, None], response.body_iterator)
+        chunks = []
+        async for chunk in body:
+            chunks.append(chunk)
+            if ending == "close_after_cost" and chunk.startswith(b"event: cost\n"):
+                await body.aclose()
 
+    settled.assert_awaited_once()
+    release.assert_not_awaited()
+    assert sum(chunk.startswith(b"event: error\n") for chunk in chunks) == int(
+        ending == "read_error"
+    )
     assert usage["input_tokens"] == 6
     assert usage["output_tokens"] == 143
     assert usage["cache_creation_input_tokens"] == 10661
@@ -1271,6 +1286,106 @@ async def test_gemini_messages_finalizes_when_response_start_fails() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tail, failure, expected_terminal",
+    [
+        pytest.param(b"", None, "error", id="eof"),
+        pytest.param(b"", httpx.ReadError, "error", id="read-error"),
+        pytest.param(b"", httpx.RemoteProtocolError, "error", id="protocol-error"),
+        pytest.param(
+            b'event: message_stop\ndata: {"type":', None, "error", id="partial-json"
+        ),
+        pytest.param(
+            b'event: message_stop\ndata: {"type":"message_stop"}\n',
+            None,
+            "error",
+            id="unterminated-stop",
+        ),
+        pytest.param(
+            b'event: message_stop\r\ndata: {"type":"message_stop"}\r\n\r\n',
+            httpx.ReadError,
+            "message_stop",
+            id="read-error-after-stop",
+        ),
+        pytest.param(
+            b'data: {"type":"message_stop"}\n\n',
+            None,
+            "message_stop",
+            id="data-only-stop",
+        ),
+        pytest.param(b"", asyncio.CancelledError, None, id="client-cancel"),
+    ],
+)
+async def test_native_messages_stream_terminal_event(
+    tail: bytes, failure: type[BaseException] | None, expected_terminal: str | None
+) -> None:
+    async def chunks() -> AsyncGenerator[bytes, None]:
+        yield b'event: message_start\ndata: {"type":"message_start","message":'
+        yield b'{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+        yield b'event: content_block_delta\ndata: {"type":"content_block_delta",'
+        yield b'"delta":{"type":"text_delta","text":"hello"}}\n\n'
+        if tail:
+            yield tail[: len(tail) // 2]
+            yield tail[len(tail) // 2 :]
+        if failure:
+            raise failure("private upstream details")
+
+    upstream = MagicMock(status_code=200, headers={"content-type": "text/event-stream"})
+    upstream.aiter_bytes = chunks
+    upstream.aclose = AsyncMock()
+    provider = BaseUpstreamProvider("https://unused.example", "test-key")
+    key = ApiKey(hashed_key="messages-interruption", balance=1000)
+    session_context = MagicMock()
+    session_context.__aenter__.return_value.get = AsyncMock(return_value=key)
+    adjust = AsyncMock(return_value={"total_msats": 5, "total_usd": 0.0})
+    with (
+        patch("routstr.upstream.base.adjust_payment_for_tokens", adjust),
+        patch("routstr.upstream.base.create_session", return_value=session_context),
+        patch("routstr.upstream.count_tokens._count_text_with_litellm", return_value=4),
+    ):
+        response = await provider.handle_streaming_messages_completion(
+            upstream, key, 500
+        )
+        body = cast(AsyncGenerator[bytes, None], response.body_iterator)
+        emitted = bytearray()
+        with (
+            pytest.raises(asyncio.CancelledError)
+            if failure is asyncio.CancelledError
+            else nullcontext()
+        ):
+            async for chunk in body:
+                emitted.extend(chunk)
+
+    adjust.assert_awaited_once()
+    upstream.aclose.assert_awaited_once()
+    assert b"private upstream details" not in emitted
+    assert b"hello" in emitted
+    if expected_terminal is None:
+        assert b"event: error" not in emitted
+        return
+
+    frames = bytes(emitted).split(b"\n\n")
+    assert frames.pop() == b""
+    events = [json.loads(frame.split(b"data: ", 1)[1]) for frame in frames]
+    assert [event.get("type") for event in events if "type" in event] == [
+        "message_start",
+        "content_block_delta",
+        expected_terminal,
+    ]
+    assert emitted.count(b"event: cost\n") == 1
+    if expected_terminal == "error":
+        assert frames[-1].startswith(b"event: error\n")
+        assert events[-1]["error"]["type"] == "api_error"
+        assert events[-1]["error"]["code"] == "UPSTREAM_STREAM_INTERRUPTED"
+        assert events[-1]["error"]["message"]
+        assert adjust.await_args is not None
+        usage = adjust.await_args.args[1]["usage"]
+        assert usage["input_tokens"] == 10
+        assert usage["output_tokens"] == 4
+        assert usage["estimated"] is True
+
+
+@pytest.mark.asyncio
 async def test_native_messages_error_event_still_records_its_settlement() -> None:
     provider = BaseUpstreamProvider(
         base_url="https://api.example.com", api_key="test-key"
@@ -1313,9 +1428,12 @@ async def test_native_messages_error_event_still_records_its_settlement() -> Non
             ),
             terminal_outcome=terminal_outcome,
         )
-        async for _ in response.body_iterator:
-            pass
+        chunks = [chunk async for chunk in response.body_iterator]
 
+    assert sum(
+        isinstance(chunk, bytes) and chunk.startswith(b"event: error\n")
+        for chunk in chunks
+    ) == 1
     adjust.assert_awaited_once()
     assert adjust.await_args is not None
     assert adjust.await_args.kwargs["terminal_outcome"] is terminal_outcome

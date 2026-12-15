@@ -510,7 +510,7 @@ async def test_stall_with_no_output_still_pays_the_prompt(
         headers={"content-type": "text/event-stream"},
         request=httpx.Request("POST", "http://upstream"),
     )
-    _, snapshot, _ = await _forward(
+    out, snapshot, _ = await _forward(
         engine,
         path,
         {**body, "stream": True},
@@ -518,6 +518,10 @@ async def test_stall_with_no_output_still_pays_the_prompt(
         native_messages=path.endswith("messages"),
     )
 
+    if path == "v1/messages":
+        assert out.count(b"event: error\n") == 1
+        error = json.loads(out.split(b"event: error\ndata: ", 1)[1])
+        assert error["error"]["code"] == "UPSTREAM_TIMEOUT"
     balance, spent, reserved, _ = await _ledger(engine, snapshot)
     assert 0 < spent < RESERVED
     assert (balance + spent, reserved) == (BALANCE, 0)
@@ -774,6 +778,13 @@ async def test_native_messages_rewrite_preserves_unterminated_sse_tail(
     assert chunks[0][len(chunks[0].rstrip(b"\r\n")) :] == ending.replace(b"\r\n", b"\n")
     assert not chunks[0].endswith(b"\n\n")
     assert json.loads(chunks[0][len(b"data: ") :])["delta"]["text"] == "hello"
+    frames = b"".join(chunks).split(b"\n\n")
+    assert frames.pop() == b""
+    delta, cost, error = frames
+    assert json.loads(delta.removeprefix(b"data: "))["delta"]["text"] == "hello"
+    assert cost.startswith(b"event: cost\n")
+    assert error.startswith(b"event: error\n")
+    assert json.loads(error.split(b"data: ", 1)[1])["type"] == "error"
     assert (await _ledger(engine, snapshot))[2:] == (0, "charged")
     await engine.dispose()
 
