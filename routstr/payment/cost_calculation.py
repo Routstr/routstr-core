@@ -20,7 +20,7 @@ from .usage import (
     parse_token_count,
     usage_field_presence,
 )
-from .usage_multipliers import usage_multiplier
+from .usage_multipliers import response_pricing_dimensions, usage_multiplier
 
 if TYPE_CHECKING:
     from .models import Model
@@ -346,12 +346,16 @@ async def calculate_cost(
             )
 
     # Fall back to token-based pricing
+    dimensions = {
+        **response_pricing_dimensions(response_data),
+        **usage.pricing_dimensions,
+    }
     try:
         pricing_rates = _get_pricing_rates(
             response_data,
             model_obj,
             provider_fee,
-            usage.pricing_dimensions,
+            dimensions,
             prompt_tokens=total_prompt_tokens,
         )
     except ValueError as e:

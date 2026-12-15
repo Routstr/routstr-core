@@ -80,7 +80,12 @@ from ..payment.pricing_tiers import (
     scale_pricing_tiers,
 )
 from ..payment.usage import UsageFieldPresence
-from ..payment.usage_multipliers import pricing_dimensions
+from ..payment.usage_multipliers import (
+    is_known_service_tier,
+    pricing_dimensions,
+    response_pricing_dimensions,
+    sanitize_request_service_tier,
+)
 from ..wallet import (
     SPENT_TOKEN_CODES,
     NoSpendableMint,
@@ -463,6 +468,103 @@ def _inject_cost_response_headers(
     total_usd = float(cost_field(cost_data, "total_usd", 0.0))
     if total_usd:
         headers["X-Routstr-Cost-Usd"] = str(total_usd)
+
+
+def _response_header_service_tier(response: httpx.Response | None) -> str | None:
+    """Read Gemini AI Studio's served-tier response header, if present."""
+    if response is None:
+        return None
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("x-gemini-service-tier")
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized:
+            return normalized
+    return None
+
+
+def _request_service_tier(
+    request_body: bytes | None, model_obj: Model | None
+) -> str | None:
+    """Return the forwarded request's ``service_tier`` when known/priced."""
+    if not request_body:
+        return None
+    try:
+        parsed = json.loads(request_body)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw = parsed.get("service_tier")
+    multipliers = getattr(model_obj, "usage_multipliers", None)
+    if is_known_service_tier(raw, multipliers):
+        assert isinstance(raw, str)
+        return raw.strip().lower()
+    return None
+
+
+def _forwarded_request_dimensions(
+    body: Mapping[str, object], model_obj: Model | None
+) -> dict[str, str]:
+    """Pricing dimensions from ``body``, dropping any unpriced ``service_tier``."""
+    dims = pricing_dimensions(body)
+    tier = dims.get("service_tier")
+    if tier is not None and not is_known_service_tier(
+        tier, getattr(model_obj, "usage_multipliers", None)
+    ):
+        dims.pop("service_tier", None)
+    return dims
+
+
+def _billing_response_with_service_tier(
+    response_data: dict[str, Any],
+    *,
+    response: httpx.Response | None = None,
+    request_body: bytes | None = None,
+    model_obj: Model | None = None,
+    observed_dimensions: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return a billing view of ``response_data`` with served ``service_tier``.
+
+    Precedence:
+    1. ``service_tier`` reported in the response body (``usage``, top-level,
+       ``response``, or ``message``) or observed on an earlier stream chunk.
+    2. ``x-gemini-service-tier`` HTTP response header.
+    3. Known ``service_tier`` from the forwarded request body (for upstreams
+       like Fireworks that honor ``service_tier: "priority"`` without echoing
+       it in responses).
+
+    Never mutates ``response_data`` so client-visible JSON stays unchanged.
+    """
+    result = response_data
+    if observed_dimensions:
+        usage = result.get("usage")
+        if isinstance(usage, dict):
+            missing_usage_dims = {
+                k: v
+                for k, v in observed_dimensions.items()
+                if k != "service_tier" and k not in usage
+            }
+            if missing_usage_dims:
+                result = {**result, "usage": {**usage, **missing_usage_dims}}
+
+    if "service_tier" in response_pricing_dimensions(result):
+        return result
+
+    if observed_dimensions and "service_tier" in observed_dimensions:
+        return {**result, "service_tier": observed_dimensions["service_tier"]}
+
+    header_tier = _response_header_service_tier(response)
+    if header_tier is not None:
+        return {**result, "service_tier": header_tier}
+
+    req_tier = _request_service_tier(request_body, model_obj)
+    if req_tier is not None:
+        return {**result, "service_tier": req_tier}
+
+    return result
 
 
 def _apply_estimated_usage(
@@ -1120,6 +1222,7 @@ class BaseUpstreamProvider:
                 # Route through the instance hook so providers that override the
                 # translation (Tinfoil, Anthropic) also cover this endpoint.
                 self._apply_reasoning_effort(data, model_obj)
+                sanitize_request_service_tier(data, model_obj.usage_multipliers)
 
                 return json.dumps(data).encode()
         except Exception as e:
@@ -1282,6 +1385,9 @@ class BaseUpstreamProvider:
             and model_obj.id not in self._max_tokens_rejecting_models
         ):
             data["max_tokens"] = data.pop("max_completion_tokens")
+            changed = True
+
+        if sanitize_request_service_tier(data, model_obj.usage_multipliers):
             changed = True
 
         if changed:
@@ -1686,7 +1792,12 @@ class BaseUpstreamProvider:
                     try:
                         await adjust_payment_for_tokens(
                             fresh_key,
-                            usage_estimator.response_data(last_model_seen),
+                            _billing_response_with_service_tier(
+                                usage_estimator.response_data(last_model_seen),
+                                response=response,
+                                request_body=request_body,
+                                model_obj=model_obj,
+                            ),
                             new_session,
                             max_cost_for_model,
                             model_obj,
@@ -1885,6 +1996,12 @@ class BaseUpstreamProvider:
                                     usage_chunk_data, last_model_seen
                                 )
                             )
+                            adjustment_input = _billing_response_with_service_tier(
+                                adjustment_input,
+                                response=response,
+                                request_body=request_body,
+                                model_obj=model_obj,
+                            )
                             cost_data = await adjust_payment_for_tokens(
                                 fresh_key,
                                 adjustment_input,
@@ -2051,7 +2168,12 @@ class BaseUpstreamProvider:
 
             cost_data = await adjust_payment_for_tokens(
                 key,
-                response_json,
+                _billing_response_with_service_tier(
+                    response_json,
+                    response=response,
+                    request_body=request_body,
+                    model_obj=model_obj,
+                ),
                 session,
                 deducted_max_cost,
                 model_obj,
@@ -2194,14 +2316,22 @@ class BaseUpstreamProvider:
                         )
                         return
                     try:
-                        await adjust_payment_for_tokens(
-                            fresh_key,
+                        fallback_input = (
                             usage_estimator.billing_data(
                                 usage_chunk_data, last_model_seen
                             )
                             if usage_chunk_data is not None
                             and usage_chunk_data.get("type") == "response.failed"
-                            else usage_estimator.response_data(last_model_seen),
+                            else usage_estimator.response_data(last_model_seen)
+                        )
+                        await adjust_payment_for_tokens(
+                            fresh_key,
+                            _billing_response_with_service_tier(
+                                fallback_input,
+                                response=response,
+                                request_body=request_body,
+                                model_obj=model_obj,
+                            ),
                             new_session,
                             max_cost_for_model,
                             model_obj,
@@ -2350,6 +2480,12 @@ class BaseUpstreamProvider:
                                 else usage_estimator.billing_data(
                                     usage_chunk_data, last_model_seen
                                 )
+                            )
+                            adjustment_input = _billing_response_with_service_tier(
+                                adjustment_input,
+                                response=response,
+                                request_body=request_body,
+                                model_obj=model_obj,
                             )
                             cost_data = await adjust_payment_for_tokens(
                                 fresh_key,
@@ -2566,7 +2702,12 @@ class BaseUpstreamProvider:
 
             cost_data = await adjust_payment_for_tokens(
                 key,
-                response_json,
+                _billing_response_with_service_tier(
+                    response_json,
+                    response=response,
+                    request_body=request_body,
+                    model_obj=model_obj,
+                ),
                 session,
                 deducted_max_cost,
                 model_obj,
@@ -2976,6 +3117,7 @@ class BaseUpstreamProvider:
         usage_presence = UsageFieldPresence()
         inference_geo: str | None = None
         speed: str | None = None
+        service_tier: str | None = None
 
         async def finalize_without_usage(*, charge_prompt: bool = True) -> bytes | None:
             nonlocal usage_finalized
@@ -3005,14 +3147,25 @@ class BaseUpstreamProvider:
                     # for: what the stream reported, else what was requested.
                     if isinstance(billing_data["usage"], dict):
                         billing_data["usage"].update(
-                            pricing_dimensions(usage_estimator.body)
+                            _forwarded_request_dimensions(
+                                usage_estimator.body, model_obj
+                            )
                             | pricing_dimensions(
-                                {"speed": speed, "inference_geo": inference_geo}
+                                {
+                                    "speed": speed,
+                                    "inference_geo": inference_geo,
+                                    "service_tier": service_tier,
+                                }
                             )
                         )
                     cost_data = await adjust_payment_for_tokens(
                         fresh_key,
-                        billing_data,
+                        _billing_response_with_service_tier(
+                            billing_data,
+                            response=response,
+                            request_body=request_body,
+                            model_obj=model_obj,
+                        ),
                         new_session,
                         max_cost_for_model,
                         model_obj,
@@ -3060,7 +3213,7 @@ class BaseUpstreamProvider:
             max_cost_for_model: int,
         ) -> AsyncGenerator[bytes, None]:
             nonlocal usage_finalized, last_model_seen, provider_seen, usage_presence
-            nonlocal prompt_usage, inference_geo, speed
+            nonlocal prompt_usage, inference_geo, speed, service_tier
             stored_chunks: list[bytes] = []
             usage_seen = False
             input_tokens: int = 0
@@ -3192,6 +3345,11 @@ class BaseUpstreamProvider:
                                             "inference_geo"
                                         )
                                         speed = speed or usage.get("speed")
+                                        service_tier = (
+                                            service_tier
+                                            or usage.get("service_tier")
+                                            or msg.get("service_tier")
+                                        )
                                         _absorb_usd(usage)
                                         # litellm-adapted streams open with
                                         # zeroed usage; keep the estimate then.
@@ -3218,6 +3376,11 @@ class BaseUpstreamProvider:
                                             "inference_geo"
                                         )
                                         speed = speed or usage.get("speed")
+                                        service_tier = (
+                                            service_tier
+                                            or usage.get("service_tier")
+                                            or data.get("service_tier")
+                                        )
                                         input_tokens = max(
                                             input_tokens,
                                             usage.get("input_tokens", 0),
@@ -3285,6 +3448,8 @@ class BaseUpstreamProvider:
                     usage_data["inference_geo"] = inference_geo
                 if speed:
                     usage_data["speed"] = speed
+                if service_tier:
+                    usage_data["service_tier"] = service_tier
                 messages_dispatch.embed_usd_costs(
                     usage_data,
                     total_cost,
@@ -3311,7 +3476,12 @@ class BaseUpstreamProvider:
                                 }
                                 cost_data = await adjust_payment_for_tokens(
                                     fresh_key,
-                                    combined_data,
+                                    _billing_response_with_service_tier(
+                                        combined_data,
+                                        response=response,
+                                        request_body=request_body,
+                                        model_obj=model_obj,
+                                    ),
                                     new_session,
                                     max_cost_for_model,
                                     model_obj,
@@ -3416,12 +3586,19 @@ class BaseUpstreamProvider:
                     response_json["usage"] = {
                         **estimated,
                         # Bill the variant the hold was scaled for.
-                        **pricing_dimensions(usage_estimator.body),
+                        **_forwarded_request_dimensions(
+                            usage_estimator.body, model_obj
+                        ),
                     }
 
             cost_data = await adjust_payment_for_tokens(
                 key,
-                response_json,
+                _billing_response_with_service_tier(
+                    response_json,
+                    response=response,
+                    request_body=request_body,
+                    model_obj=model_obj,
+                ),
                 session,
                 deducted_max_cost,
                 model_obj,
@@ -5267,7 +5444,15 @@ class BaseUpstreamProvider:
                         # Merge: message_start has input_tokens, message_delta has output_tokens
                         merged = dict(usage_data)
                         for k, v in message_usage.items():
-                            merged[k] = merged.get(k, 0) + v
+                            if (
+                                isinstance(v, (int, float))
+                                and not isinstance(v, bool)
+                                and isinstance(merged.get(k, 0), (int, float))
+                                and not isinstance(merged.get(k, 0), bool)
+                            ):
+                                merged[k] = merged.get(k, 0) + v
+                            else:
+                                merged[k] = v
                         usage_data = merged
             usage_estimator.observe(data_json)
 
@@ -5294,7 +5479,13 @@ class BaseUpstreamProvider:
             },
         )
 
-        response_data = {"usage": usage_data, "model": model or "unknown"}
+        response_data = _billing_response_with_service_tier(
+            {"usage": usage_data, "model": model or "unknown"},
+            response=response,
+            request_body=request_body,
+            model_obj=model_obj,
+            observed_dimensions=usage_estimator.observed_dimensions,
+        )
         try:
             cost_data = await self.get_x_cashu_cost(
                 response_data, max_cost_for_model, model_obj
@@ -5476,7 +5667,14 @@ class BaseUpstreamProvider:
                 response_json, request_body, model_obj, amount, unit, "chat"
             )
             cost_data = await self.get_x_cashu_cost(
-                response_json, max_cost_for_model, model_obj
+                _billing_response_with_service_tier(
+                    response_json,
+                    response=response,
+                    request_body=request_body,
+                    model_obj=model_obj,
+                ),
+                max_cost_for_model,
+                model_obj,
             )
             if cost_data is not None and cost_data.total_msats == 0:
                 self._log_full_refund(
@@ -6462,7 +6660,13 @@ class BaseUpstreamProvider:
                 },
             )
 
-        response_data = {"usage": usage_data, "model": model or "unknown"}
+        response_data = _billing_response_with_service_tier(
+            {"usage": usage_data, "model": model or "unknown"},
+            response=response,
+            request_body=request_body,
+            model_obj=model_obj,
+            observed_dimensions=usage_estimator.observed_dimensions,
+        )
         try:
             cost_data = await self.get_x_cashu_cost(
                 response_data, max_cost_for_model, model_obj
@@ -6628,7 +6832,14 @@ class BaseUpstreamProvider:
                 response_json, request_body, model_obj, amount, unit, "responses"
             )
             cost_data = await self.get_x_cashu_cost(
-                response_json, max_cost_for_model, model_obj
+                _billing_response_with_service_tier(
+                    response_json,
+                    response=response,
+                    request_body=request_body,
+                    model_obj=model_obj,
+                ),
+                max_cost_for_model,
+                model_obj,
             )
             if cost_data is not None and cost_data.total_msats == 0:
                 self._log_full_refund(
