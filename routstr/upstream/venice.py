@@ -17,9 +17,10 @@ from ..payment.image_pricing import (
     requested_image_count,
     resolution_label,
 )
-from ..payment.models import Architecture, Model, Pricing, TopProvider
+from ..payment.models import Architecture, Model, Pricing, Reasoning, TopProvider
 from . import messages_dispatch
 from .base import BaseUpstreamProvider
+from .reasoning_effort import EFFORT_RANK
 from .stream_ownership import aclose_if_needed
 
 if TYPE_CHECKING:
@@ -291,6 +292,66 @@ def _labels(values: Any, case: Callable[[str], str]) -> list[str]:
     if not isinstance(values, list):
         return []
     return [case(str(value)) for value in values]
+
+
+_EFFORT_RANK_INDEX = {effort: index for index, effort in enumerate(EFFORT_RANK)}
+
+
+def _reasoning(capabilities: Any) -> Reasoning | None:
+    """Translate Venice's capability flags into ``Reasoning`` metadata.
+
+    Venice publishes the effort ladder a model accepts in
+    ``reasoningEffortOptions`` and the level it runs when a request names none
+    in ``defaultReasoningEffort``. Those values are the same vocabulary
+    ``routstr.upstream.reasoning_effort`` snaps requests onto, so the ladder is
+    published as ``supported_efforts`` - sorted highest-first, as OpenRouter
+    publishes the same field, because that order is also the fallback used
+    when a request names no effort.
+
+    ``none`` in the ladder is what makes reasoning optional: a model whose
+    ladder offers it can be turned off (not ``mandatory``), one whose does not
+    cannot. A model that is a plain reasoning toggle publishes no ladder
+    (``supportsReasoning`` without ``supportsReasoningEffort``), and whether it
+    can be disabled at all is not knowable from that flag, so it is left
+    unadvertised rather than guessed.
+    """
+    if not isinstance(capabilities, dict) or not capabilities.get("supportsReasoning"):
+        return None
+
+    options = capabilities.get("reasoningEffortOptions")
+    if not isinstance(options, list):
+        return None
+
+    allowed: list[str] = []
+    for option in options:
+        if not isinstance(option, str):
+            continue
+        level = option.strip().lower()
+        if level in _EFFORT_RANK_INDEX and level not in allowed:
+            allowed.append(level)
+    if not allowed:
+        return None
+
+    allowed.sort(key=_EFFORT_RANK_INDEX.__getitem__)
+
+    default = capabilities.get("defaultReasoningEffort")
+    default_effort = default.strip().lower() if isinstance(default, str) else None
+    if default_effort not in allowed:
+        default_effort = None
+
+    mandatory = "none" not in allowed
+    # A model that always thinks is on by default; an optional one only when
+    # the effort it runs without being asked is not `none`.
+    default_enabled = (
+        default_effort != "none" if default_effort is not None else mandatory
+    )
+
+    return Reasoning(
+        mandatory=mandatory,
+        default_enabled=default_enabled,
+        supported_efforts=allowed,
+        default_effort=default_effort,
+    )
 
 
 class VeniceUpstreamProvider(BaseUpstreamProvider):
@@ -595,6 +656,7 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
                 if max_completion_tokens
                 else None,
             ),
+            reasoning=_reasoning(capabilities),
         )
 
     def _parse_pricing(self, raw: Any, model_type: str) -> Pricing | None:
