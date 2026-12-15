@@ -396,6 +396,7 @@ app.add_middleware(
         "x-routstr-input-cost-msats",
         "x-routstr-output-cost-msats",
         "x-routstr-refund-error",
+        "x-routstr-refund",
         # Image responses relay raw bytes, so attribution travels as headers.
         "x-routstr-provider",
         "x-routstr-provider-url",

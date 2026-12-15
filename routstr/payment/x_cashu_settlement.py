@@ -8,9 +8,11 @@ pending -> refunding -> refunded | failed
 refunding -> pending (mint selection failed with retries enabled, or token reclaimed)
 pending -> charged
 
-Every X-Cashu path settles before the response starts, so a payment still
-``pending`` after the request lifetime is refunded: in full when it delivered
-nothing, or the ``refund_amount`` an earlier claim recorded. A ``refunding``
+Header refunds settle before the response starts. Live SSE payments stay
+``pending`` until stream finalization. Their stored recovery deadline, like
+all pending payments, covers the request lifetime, cleanup and a safety margin
+across workers. An abandoned payment is refunded in full if no usage charge
+was committed, or for the ``refund_amount`` an earlier claim recorded. A ``refunding``
 row that recovery finds stale may have produced a token; it is never retried,
 because minting is not idempotent.
 """
@@ -56,6 +58,9 @@ _settling: set[asyncio.Future[object]] = set()
 # Requests holding a redeemed payment. Uvicorn cancels them at shutdown and
 # starts lifespan shutdown without waiting for their refund handlers to run.
 _paying: set[asyncio.Future[object]] = set()
+# A stream can run in a different task from its handler. Register before
+# returning the response, even if its body is never iterated.
+_live_payments: dict[str, asyncio.Future[object]] = {}
 
 
 abandoned_after_seconds = x_cashu_abandoned_after_seconds
@@ -247,12 +252,24 @@ def payment_finished() -> None:
         _paying.discard(task)  # type: ignore[arg-type]
 
 
+def stream_started(request_id: str) -> None:
+    _live_payments[request_id] = asyncio.get_running_loop().create_future()
+
+
+def stream_finished(request_id: str) -> None:
+    _live_payments.pop(request_id).set_result(None)
+
+
 async def drain_settlements(timeout: float) -> None:
     """Let paid requests and their refunds settle before the loop stops."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     logged = False
-    while pending := {task for task in _paying | _settling if not task.done()}:
+    while pending := {
+        task
+        for task in (*_paying, *_settling, *_live_payments.values())
+        if not task.done()
+    }:
         if not logged:
             logger.info(
                 "Waiting for X-Cashu settlements", extra={"count": len(pending)}
@@ -440,6 +457,8 @@ async def recover_abandoned_payments() -> int:
 
     refunded = 0
     for payment in payments:
+        if payment.request_id in _live_payments:
+            continue
         try:
             if payment.settlement == PENDING:
                 # Shutdown must not interrupt a mint half way through.

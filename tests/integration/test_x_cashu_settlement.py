@@ -35,6 +35,7 @@ from routstr.payment.cost_calculation import MaxCostData
 from routstr.upstream import ehbp as ehbp_module
 from routstr.upstream.base import X_ROUTSTR_REFUND_ERROR_HEADER, BaseUpstreamProvider
 from routstr.upstream.tinfoil_trailer import TrailerResponse
+from routstr.upstream.x_cashu_live import LiveXCashuResponse
 from routstr.wallet import _refund_sweep_once
 
 PAYMENT = "cashuApayment"
@@ -233,6 +234,70 @@ async def _age(session: AsyncSession, seconds: int, token: str = PAYMENT) -> Non
 
 
 # --- live settlement ------------------------------------------------------
+
+
+async def test_live_disconnect_during_mint_leaves_exact_change_claimable(
+    wallet: FakeWallet, integration_session: AsyncSession
+) -> None:
+    request = _request("chat")
+    request.scope["headers"] = [(b"x-routstr-refund", b"sse")]
+    provider = BaseUpstreamProvider(base_url="http://upstream", api_key="test")
+    client = _client(
+        httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=b'data: {"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\n',
+        )
+    )
+    with (
+        patch("routstr.upstream.base.build_x_cashu_client", return_value=client),
+        patch.object(
+            provider,
+            "get_x_cashu_cost",
+            AsyncMock(
+                return_value=MaxCostData(
+                    base_msats=0,
+                    input_msats=1000,
+                    output_msats=4000,
+                    total_msats=5000,
+                )
+            ),
+        ),
+    ):
+        result = await provider.handle_x_cashu(
+            request,
+            PAYMENT,
+            "v1/chat/completions",
+            AMOUNT * 1000,
+            MagicMock(id="m", forwarded_model_id=None),
+            request_body=b'{"model":"m","stream":true}',
+        )
+        assert isinstance(result, LiveXCashuResponse)
+        drain = asyncio.create_task(xs.drain_settlements(timeout=5))
+        assert await anext(result.body_iterator)
+        await _age(integration_session, STALE)
+        assert await xs.recover_abandoned_payments() == 0
+        assert (await _payment(integration_session)).settlement == xs.PENDING
+        assert not drain.done() and not wallet.mints
+        wallet.gate = asyncio.Event()
+        receipt = asyncio.create_task(anext(result.body_iterator))
+        await asyncio.wait_for(wallet.started.wait(), timeout=2)
+        receipt.cancel()
+        wallet.gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await receipt
+        await result.body_iterator.aclose()
+        await drain
+
+    assert wallet.mints == [15]
+    assert (await _payment(integration_session)).settlement == xs.REFUNDED
+    assert await xs.recover_abandoned_payments() == 0
+    assert await _claim(integration_session) == {
+        "token": "cashuBrefund1x15",
+        "sats": "15",
+    }
+    assert await _refunds(integration_session) == [15]
+    client.aclose.assert_awaited_once()
 
 
 async def test_change_is_refunded_and_claimable_once_stored(

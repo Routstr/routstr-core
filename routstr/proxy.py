@@ -78,6 +78,8 @@ from .upstream.request_correction import (
     error_message_from_body,
     extract_error_message,
 )
+from .upstream.stream_ownership import shielded_aclose
+from .upstream.x_cashu_live import REFUND_HEADER, LiveXCashuResponse
 
 logger = get_logger(__name__)
 
@@ -771,15 +773,24 @@ async def proxy(request: Request, path: str) -> Response | StreamingResponse:
         return request_body
     mark(request, "body_read")
 
-    async with create_session() as session:
-        try:
-            return await _proxy(request, path, session, request_body)
-        finally:
-            # Close explicitly so a long stream cannot retain DB resources
-            # while its response body is being sent.
-            close_result = session.close()
-            if inspect.isawaitable(close_result):
-                await close_result
+    result: Response | None = None
+    try:
+        async with create_session() as session:
+            try:
+                result = await _proxy(request, path, session, request_body)
+                return result
+            finally:
+                # Close explicitly so a long stream cannot retain DB resources
+                # while its response body is being sent.
+                close_result = session.close()
+                if inspect.isawaitable(close_result):
+                    await close_result
+    except BaseException:
+        # Session teardown can be cancelled after the payment was handed to
+        # the stream, but before Starlette takes ownership of the response.
+        if isinstance(result, LiveXCashuResponse):
+            await shielded_aclose(result.body_iterator)
+        raise
 
 
 async def _proxy(
@@ -822,6 +833,25 @@ async def _proxy(
             model_id = extract_model_from_responses_request(request_body_dict)
         else:
             model_id = request_body_dict.get("model", "unknown")
+
+    if REFUND_HEADER in headers and (
+        request.headers.getlist(REFUND_HEADER) != ["sse"]
+        or not headers.get("x-cashu")
+        or request.method != "POST"
+        or is_ehbp
+        or _canonical_api_path(path)
+        not in {"chat/completions", "responses", "messages"}
+        or request_body_dict.get("stream") is not True
+        or not getattr(request.state, "request_id", None)
+    ):
+        return create_error_response(
+            "unsupported_request",
+            "X-Routstr-Refund: sse requires a direct X-Cashu streaming Chat, "
+            "Responses or native Messages request. The token was not redeemed.",
+            400,
+            request=request,
+            code="x_cashu_live_unsupported",
+        )
 
     # Set before routing so the completion log is attributed even when the
     # request fails before an upstream is chosen (400/401/402). "unknown" is

@@ -149,7 +149,7 @@ Protected administrative functions:
 
 #### X-Cashu: Stateless Per-Request Payment
 
-Instead of using `Authorization: Bearer sk-...`, you can send a Cashu token directly in the `X-Cashu` header. The response will include an `X-Cashu-Refund` header with your change.
+Instead of using `Authorization: Bearer sk-...`, you can send a Cashu token directly in the `X-Cashu` header. By default, the response includes any change in an `X-Cashu` header.
 
 ```bash
 curl https://provider.example/v1/chat/completions \
@@ -163,7 +163,65 @@ The response includes your change in the same header:
 X-Cashu: cashuA7k2mNp4...
 ```
 
-This is fully stateless—no session, no `/v1/balance/refund` call needed. However, **streaming does not work with `X-Cashu`** because the refund can only be calculated after the full response is generated. If you lose the `X-Cashu` response header before claiming your change, you can reclaim the refund via `POST /v1/wallet/refund` by supplying the original payment token in the `x-cashu` header.
+With the default header mode, even `"stream": true` waits for the entire
+upstream response before sending the first byte. No session is needed.
+
+#### Live X-Cashu streams
+
+To receive incremental output, send **both** `X-Routstr-Refund: sse` and
+`"stream": true` with the direct `X-Cashu` payment:
+
+```bash
+curl -N https://provider.example/v1/chat/completions \
+  -H "X-Cashu: $PAYMENT_TOKEN" -H 'X-Routstr-Refund: sse' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+This works on POST `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`
+with native Messages providers. Translated Messages (LiteLLM), EHBP, other
+endpoints and non-streaming requests are not supported. An unsupported
+opt-in is rejected before redemption. If the provider fails before handoff
+or does not return `text/event-stream`, check the HTTP error and the ordinary
+`X-Cashu` change header instead.
+
+A live response confirms `X-Routstr-Refund: sse` and has **no change header**.
+Upstream data events are forwarded as they complete, without adding costs
+to the usage payload. The node may normalize line endings and omit comments.
+Read the SSE stream **past** `[DONE]`, `response.completed`, `message_stop`,
+or other native terminators. SDKs that stop there will miss the final event.
+Save the token from this node's last `routstr.refund` event, for example:
+
+```text
+event: routstr.refund
+data: {"request_id":"req-123","unit":"sat","charged_msats":2000,"refund_amount":18,"refund_token":"cashuA...","error":null}
+
+```
+
+`refund_amount` is change due in the payment unit (`sat` or `msat`).
+`charged_msats` is the actual amount retained, including rounding up to a
+whole sat for sat payments and capped at the payment. Exact payment still
+gets a receipt with `refund_amount: 0` and `refund_token: null`. This event
+settles payment, not inference success: handle native provider errors too.
+`upstream_interrupted` means a detected transport failure, timeout or
+truncated event. An unexpected pricing failure (`pricing_failed`) refunds
+the payment. `refund_failed` or `payment_settlement_failed` means settlement
+is uncertain (`charged_msats: null`); save any token present even then.
+
+Disconnects stop consumption; the node does not replay the request. It bills
+only usage reported in complete events it observed, including partial usage
+such as Messages input tokens. It does not estimate missing usage or charge
+the maximum instead. Without verifiable usage, change is the entire payment.
+A crash before committing a charge can also leave a full refund for recovery.
+
+**Issuance is not delivery.** Settlement continues on disconnect, but the
+receipt may never arrive. Keep the original token private. If the receipt
+or legacy change header is lost, send that token as `X-Cashu` to
+[`POST /v1/balance/refund`](endpoints.md#refund-balance) to retrieve the
+same stored change; never resend it as payment. Retry `425` after `Retry-After`.
+Already swept change cannot be recovered there. An ambiguous mint or failed
+ledger write can require operator help with the request ID; the node will
+not blindly mint again. Treat receipts as bearer secrets, not log data.
 
 ## Response Headers
 

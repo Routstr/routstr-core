@@ -121,6 +121,7 @@ from .terminal_outcome_tracking import (
     terminal_outcome_context,
 )
 from .tinfoil_trailer import _strip_hop_by_hop_headers
+from .x_cashu_live import REFUND_HEADER, LiveXCashuResponse, open_live_x_cashu_response
 
 if typing.TYPE_CHECKING:
     from .ehbp import ConfidentialInferenceProfile, EHBPForwardingTarget
@@ -951,6 +952,7 @@ class BaseUpstreamProvider:
             "refund-lnurl",
             "key-expiry-time",
             "x-cashu",
+            REFUND_HEADER,
             "x-routstr-model-path",
         ]:
             if headers.pop(header, None) is not None:
@@ -5803,6 +5805,19 @@ class BaseUpstreamProvider:
                 await close_upstream_exchange(response, client)
                 return error_response
 
+            if request.headers.get(REFUND_HEADER) == "sse":
+                return await open_live_x_cashu_response(
+                    response,
+                    client,
+                    _refund,
+                    request_id=request.state.request_id,
+                    amount=amount,
+                    unit=unit,
+                    mint=mint,
+                    model=model_obj,
+                    max_cost=max_cost_for_model,
+                )
+
             if _x_cashu_path_has_settlement_handler(path):
                 logger.debug(
                     "Processing completion/embeddings/messages response",
@@ -5943,6 +5958,9 @@ class BaseUpstreamProvider:
                 request_body=request_body,
                 _refund=_refund,
             )
+            if isinstance(result, LiveXCashuResponse):
+                # The stream finalizer now owns the pending payment.
+                return result
             if not await _refund.settle(request_id):
                 return _x_cashu_unsettled_response(request)
             return result
@@ -6122,6 +6140,19 @@ class BaseUpstreamProvider:
                 error_response.headers[ERROR_SCOPE_HEADER] = ERROR_SCOPE_UPSTREAM
                 await close_upstream_exchange(response, client)
                 return error_response
+
+            if request.headers.get(REFUND_HEADER) == "sse":
+                return await open_live_x_cashu_response(
+                    response,
+                    client,
+                    _refund,
+                    request_id=request.state.request_id,
+                    amount=amount,
+                    unit=unit,
+                    mint=mint,
+                    model=model_obj,
+                    max_cost=max_cost_for_model,
+                )
 
             if path.startswith("responses"):
                 logger.debug(
@@ -6703,6 +6734,19 @@ class BaseUpstreamProvider:
         )
 
         # Reject before redemption so the client keeps its token.
+        if (
+            request.headers.get(REFUND_HEADER) == "sse"
+            and path.rstrip("/").endswith("messages")
+            and not self.supports_anthropic_messages
+        ):
+            return create_error_response(
+                "unsupported_request",
+                "Live X-Cashu requires native Messages support. "
+                "The token was not redeemed.",
+                400,
+                request=request,
+                code="x_cashu_live_unsupported",
+            )
         if not _x_cashu_path_has_settlement_handler(path):
             logger.warning(
                 "Rejecting X-Cashu request for unsupported endpoint",
@@ -6765,6 +6809,9 @@ class BaseUpstreamProvider:
                 request_body=request_body,
                 _refund=_refund,
             )
+            if isinstance(result, LiveXCashuResponse):
+                # The stream finalizer now owns the pending payment.
+                return result
             if not await _refund.settle(request_id):
                 return _x_cashu_unsettled_response(request)
             return result
