@@ -31,8 +31,8 @@ from routstr.core.db import (
     store_cashu_transaction_with_retry,
     total_user_liability,
 )
-from routstr.payment.lnurl import LNURLError, MeltOutcomeAmbiguousError
-from routstr.wallet import with_withdrawable_balances
+from routstr.payment.lnurl import LNURLError, MeltOutcomeAmbiguousError, MeltUnpaidError
+from routstr.wallet import ForeignMintBusyError, with_withdrawable_balances
 
 KEY_HASH = "refundclaimkey"
 ADDRESS = "user@ln.example.com"
@@ -826,23 +826,76 @@ async def test_claim_replays_only_its_token_after_topup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("request_body", "status"),
+    ("body", "status"),
     [
-        (RefundClaimRequest(request_id=uuid4(), expected_msats=BALANCE_MSATS), 409),
-        (RefundClaimRequest(request_id=uuid4()), 404),
-        (RefundClaimRequest(request_id=None), 409),
-        (RefundClaimRequest(request_id=None, expected_msats=7_000_000), 409),
+        ({"request_id": str(uuid4()), "expected_msats": BALANCE_MSATS}, 409),
+        ({"request_id": str(uuid4())}, 404),
+        ({"request_id": None}, 409),
+        ({"request_id": None, "expected_msats": 7_000_000}, 409),
+        ({"request_id": "invalid"}, 422),
+        ({"request_id": str(uuid4()), "expected_msats": "7000000"}, 422),
+        ({"request_id": str(uuid4()), "expected_msats": 0}, 422),
     ],
 )
-async def test_claim_never_debits_on_mismatch_or_unknown_recovery(
-    integration_session: AsyncSession, request_body: RefundClaimRequest, status: int
+async def test_claim_rejects_invalid_requests_without_debit(
+    integration_client: httpx.AsyncClient,
+    integration_session: AsyncSession,
+    body: dict[str, Any],
+    status: int,
 ) -> None:
     await _seed_key(integration_session, balance=7_000_000)
-    with pytest.raises(HTTPException) as error:
-        await claim_refund(request_body, f"Bearer sk-{KEY_HASH}", integration_session)
-    assert error.value.status_code == status
+    response = await integration_client.post(
+        "/v1/balance/refund/claim",
+        json=body,
+        headers={"Authorization": f"Bearer sk-{KEY_HASH}"},
+    )
+    assert response.status_code == status
     assert (await _load_key(integration_session)).balance == 7_000_000
     assert not (await integration_session.exec(select(Refund))).all()
+
+
+@pytest.mark.asyncio
+async def test_claim_requires_authorization(
+    integration_client: httpx.AsyncClient,
+) -> None:
+    response = await integration_client.post(
+        "/v1/balance/refund/claim", json={"request_id": str(uuid4())}
+    )
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ConnectError("offline"), ForeignMintBusyError(), MeltUnpaidError()],
+)
+async def test_failed_claim_requires_new_id(
+    integration_client: httpx.AsyncClient,
+    integration_session: AsyncSession,
+    failure: Exception,
+) -> None:
+    await _seed_key(integration_session)
+    headers = {"Authorization": f"Bearer sk-{KEY_HASH}"}
+    path = "/v1/balance/refund/claim"
+    lookup = {"request_id": str(uuid4())}
+    body: dict[str, Any] = {**lookup, "expected_msats": BALANCE_MSATS}
+    if isinstance(failure, MeltUnpaidError):
+        body["lightning_address"] = ADDRESS
+    with (
+        patch("routstr.refund.get_lnurl_data", AsyncMock()),
+        patch("routstr.refund.send_to_lnurl", _lnurl_stub(failure)),
+        patch("routstr.refund.send_token", AsyncMock(side_effect=failure)),
+    ):
+        first = await integration_client.post(path, headers=headers, json=body)
+    assert first.status_code == 503
+    assert first.json()["detail"]["error"]["code"] == "refund_new_id_required"
+    assert "new request_id" in first.json()["detail"]["error"]["message"]
+    assert (await _load_key(integration_session)).balance == BALANCE_MSATS
+    for retry in (body, lookup):
+        response = await integration_client.post(path, headers=headers, json=retry)
+        assert response.status_code == 409
+        assert response.json()["detail"]["error"]["code"] == "refund_new_id_required"
+    assert (await _load_key(integration_session)).balance == BALANCE_MSATS
 
 
 @pytest.mark.asyncio

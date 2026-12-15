@@ -328,12 +328,14 @@ class RefundClaimRequest(RefundRequest):
 @router.post("/refund/claim")
 async def claim_refund(
     request: RefundClaimRequest,
-    authorization: Annotated[str, Header()],
+    authorization: Annotated[str | None, Header()] = None,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, str]:
     """Use one UUID per withdrawal. Omit expected_msats for recovery only.
 
     A null request_id can only recover a legacy receipt at zero balance.
+    On refund_new_id_required the failed ID is final. Check the balance
+    and obtain fresh approval before submitting a new request_id.
     A distinct route prevents older nodes from ignoring the conditions.
     """
     return await _refund_api_key(request, authorization, session)
@@ -439,6 +441,14 @@ async def refund_wallet_endpoint(
     return await _refund_api_key(refund_request, authorization, session)
 
 
+def _failed_claim_error(status_code: int) -> HTTPException:
+    return refund.refund_failure_error(
+        "Withdrawal failed and balance restored. Check the balance and use a new request_id for a new withdrawal.",
+        "refund_new_id_required",
+        status_code,
+    )
+
+
 async def _refund_api_key(
     refund_request: RefundRequest | None,
     authorization: str | None,
@@ -474,9 +484,7 @@ async def _refund_api_key(
         previous = await session.get(Refund, claim_id)
         if previous and previous.api_key_hashed_key == key.hashed_key:
             if previous.status == "failed":
-                raise HTTPException(
-                    status_code=409, detail="Refund failed. Check your balance."
-                )
+                raise _failed_claim_error(409)
             if previous.status != "paid":
                 raise refund.refund_in_progress_error(previous)
             return await _replay_paid(session, key, previous)
@@ -558,7 +566,16 @@ async def _refund_api_key(
         method="lightning" if destination else "cashu",
         destination=destination,
     )
-    return await refund.execute(session, claim)
+    try:
+        return await refund.execute(session, claim)
+    except HTTPException as exc:
+        # Only a confirmed release allows a new withdrawal. An uncertain
+        # payout must still be recovered with the original ID.
+        if claim_id and exc.status_code == 503:
+            await session.refresh(claim)
+            if claim.status == "failed":
+                raise _failed_claim_error(503) from exc
+        raise
 
 
 @router.get("/history")
