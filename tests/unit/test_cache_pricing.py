@@ -258,6 +258,38 @@ def model_pricing(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cache_read_price", "expected_msats"),
+    [
+        (0.00001, 3),  # 0.1 + 2.7 + 0.2 is exactly 3 msats.
+        (0.000010025, 3),  # 0.2005 rounds half-even to 0.200.
+        (0.00001005, 4),  # 3.001 must still round up.
+    ],
+)
+async def test_token_cost_ceiling_after_component_rounding(
+    model_pricing: Mock, cache_read_price: float, expected_msats: int
+) -> None:
+    model_pricing.sats_pricing = Pricing(
+        prompt=0.0001, completion=0.0003, input_cache_read=cache_read_price
+    )
+    response = {
+        "model": "claude-haiku-5.5",
+        "usage": {
+            "input_tokens": 1,
+            "output_tokens": 9,
+            "cache_read_input_tokens": 20,
+        },
+    }
+
+    result = await calculate_cost(response, max_cost=100000, model_obj=model_pricing)
+
+    assert isinstance(result, CostData)
+    assert result.total_msats == expected_msats
+    assert result.output_msats == 2
+    assert result.input_msats + result.output_msats == result.total_msats
+
+
+@pytest.mark.asyncio
 async def test_deepseek_cache_hits_billed_at_cache_rate(model_pricing: Mock) -> None:
     """The reported overcharge scenario: a 10k-token prompt with 90% cache
     hits costs 2900 msats at honest rates, not the 11000 msats that billing
@@ -333,6 +365,33 @@ async def test_one_hour_cache_writes_billed_at_twice_input(
     assert isinstance(result, CostData)
     assert result.cache_creation_msats == 1850
     assert result.total_msats == 2350
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requests", "price_sats", "expected_msats"),
+    [
+        (9, 0.001, 10),  # 1 msat of input plus exactly 9 msats of search fees.
+        (1, 0.0000001, 2),  # Search fees keep precision below 0.001 msat.
+    ],
+)
+async def test_web_search_fee_in_token_cost_ceiling(
+    model_pricing: Mock, requests: int, price_sats: float, expected_msats: int
+) -> None:
+    model_pricing.sats_pricing.web_search = price_sats
+    response = {
+        "model": "claude-haiku-5.5",
+        "usage": {
+            "input_tokens": 1,
+            "output_tokens": 0,
+            "server_tool_use": {"web_search_requests": requests},
+        },
+    }
+
+    result = await calculate_cost(response, max_cost=100000, model_obj=model_pricing)
+
+    assert isinstance(result, CostData)
+    assert result.total_msats == expected_msats
 
 
 @pytest.mark.asyncio
