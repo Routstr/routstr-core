@@ -468,3 +468,110 @@ def test_image_reservation_covers_a_batch_not_a_token_window() -> None:
     text_model = next(m for m in models if m.id == "venice-uncensored-1-2")
     text_priced = provider._apply_provider_fee_to_model(text_model)
     assert text_priced.pricing.max_cost > 0
+
+
+def _capability_entry(model_id: str, capabilities: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": model_id,
+        "type": "text",
+        "created": 1727966436,
+        "model_spec": {
+            "name": model_id,
+            "availableContextTokens": 262144,
+            "maxCompletionTokens": 128000,
+            "capabilities": capabilities,
+            "pricing": {
+                "input": {"usd": 8, "diem": 8},
+                "output": {"usd": 40, "diem": 40},
+            },
+        },
+    }
+
+
+def _reasoning_of(capabilities: dict[str, Any]) -> Any:
+    models, _ = _fetch(
+        {"object": "list", "data": [_capability_entry("m", capabilities)]}
+    )
+    assert [m.id for m in models] == ["m"]
+    return models[0].reasoning
+
+
+def test_effort_options_become_the_published_allowlist() -> None:
+    """GPT-6.3 Astra's Venice flags: a ladder with no ``none``, so mandatory."""
+    reasoning = _reasoning_of(
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["low", "medium", "high", "xhigh", "max"],
+            "defaultReasoningEffort": "high",
+        }
+    )
+    assert reasoning is not None
+    # Highest-first, the order OpenRouter publishes and the fallback uses.
+    assert reasoning.supported_efforts == ["max", "xhigh", "high", "medium", "low"]
+    assert reasoning.mandatory is True
+    assert reasoning.default_enabled is True
+    assert reasoning.default_effort == "high"
+
+
+def test_a_ladder_offering_none_is_not_mandatory() -> None:
+    reasoning = _reasoning_of(
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["none", "low", "medium", "high"],
+            "defaultReasoningEffort": "medium",
+        }
+    )
+    assert reasoning is not None
+    assert reasoning.supported_efforts == ["high", "medium", "low", "none"]
+    assert reasoning.mandatory is False
+    assert reasoning.default_enabled is True
+    assert reasoning.default_effort == "medium"
+
+
+def test_a_toggle_only_reasoning_model_publishes_no_allowlist() -> None:
+    """``supportsReasoning`` without an effort ladder says a model thinks, but
+    not which levels it takes or whether it can stop - so nothing is guessed."""
+    assert (
+        _reasoning_of(
+            {
+                "supportsReasoning": True,
+                "supportsReasoningEffort": False,
+            }
+        )
+        is None
+    )
+
+
+def test_a_non_reasoning_model_has_no_reasoning_metadata() -> None:
+    assert _reasoning_of({"supportsVision": True}) is None
+
+
+def test_a_default_outside_the_ladder_is_not_advertised() -> None:
+    reasoning = _reasoning_of(
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["low", "high"],
+            "defaultReasoningEffort": "medium",
+        }
+    )
+    assert reasoning is not None
+    assert reasoning.supported_efforts == ["high", "low"]
+    assert reasoning.default_effort is None
+    assert reasoning.mandatory is True
+
+
+def test_unknown_and_non_string_effort_options_are_ignored() -> None:
+    reasoning = _reasoning_of(
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["low", "turbo", 3, " HIGH ", "high"],
+            "defaultReasoningEffort": "HIGH",
+        }
+    )
+    assert reasoning is not None
+    assert reasoning.supported_efforts == ["high", "low"]
+    assert reasoning.default_effort == "high"
