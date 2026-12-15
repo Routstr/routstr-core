@@ -140,13 +140,13 @@ async def test_credited_reports_the_deposit_and_its_key(
 ) -> None:
     await _credit(session)
 
+    row = await session.get(db.CashuTransaction, deposit_row_id(TOKEN))
+    assert row is not None
     assert await _status(client, TOKEN) == {
         "status": "credited",
         "api_key": "sk-" + KEY_HASH,
         "credited_msats": 5_000_000,
-        "credited_at": (
-            await session.get(db.CashuTransaction, deposit_row_id(TOKEN))
-        ).created_at,
+        "credited_at": row.created_at,
     }
 
 
@@ -308,14 +308,14 @@ async def test_a_swap_that_dropped_its_token_hash_is_not_seen(
 async def test_the_status_endpoint_writes_nothing(
     client: AsyncClient, session: AsyncSession
 ) -> None:
-    from sqlmodel import func
+    from sqlmodel import col, func
 
     await _credit(session)
-    before = (await session.exec(select(func.count(db.CashuTransaction.id)))).one()
+    before = (await session.exec(select(func.count(col(db.CashuTransaction.id))))).one()
 
     await _status(client, TOKEN)
 
-    after = (await session.exec(select(func.count(db.CashuTransaction.id)))).one()
+    after = (await session.exec(select(func.count(col(db.CashuTransaction.id))))).one()
     assert before == after
 
 
