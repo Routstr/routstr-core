@@ -1,6 +1,6 @@
 import hashlib
 import time
-from contextlib import nullcontext
+from contextlib import AsyncExitStack
 from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -33,7 +33,6 @@ from .wallet import (
     known_credit,
     recieve_token,
     token_mint_url,
-    wallet_operation_guard,
 )
 
 router = APIRouter()
@@ -583,19 +582,13 @@ async def refund_wallet_endpoint(
         # Stored addresses can rot too; reject before any balance is debited.
         await refund.validate_lightning_destination(destination)
 
-    # A direct send waits on the same reentrant lock as owner withdrawals.
-    # Queue before debiting so a restart while waiting leaves no ambiguous claim.
-    direct = not destination and (
-        not key.refund_mint_url or is_trusted_source_mint(key.refund_mint_url)
-    )
-    if direct:
-        await session.commit()  # Return the connection while waiting for the wallet.
-    async with wallet_operation_guard() if direct else nullcontext():
+    async with AsyncExitStack() as payout:
         claim = await refund.open_claim(
             session,
             key,
             method="lightning" if destination else "cashu",
             destination=destination,
+            payout=payout,
         )
         return await refund.execute(session, claim)
 
