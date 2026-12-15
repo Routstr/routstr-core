@@ -480,3 +480,227 @@ def test_ambiguous_node_claim_rejected(
     repeated = json.dumps(duplicate) + ":"
     mount.write_text(raw.replace(repeated, repeated + "null," + repeated))
     assert listing._read_enclava_origins() == {}
+
+
+@pytest.mark.asyncio
+async def test_rebroadcast_publishes_to_every_relay_even_when_present(
+    monkeypatch: Any,
+) -> None:
+    """The admin button must publish even if relays already hold a match."""
+    _quiet_settings(monkeypatch, nsec=NSEC_A)
+    monkeypatch.setattr(listing.settings, "relays", ["wss://a", "wss://b"])
+    published: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_publish(
+        relay_url: str, event: dict[str, Any], timeout: int = 30
+    ) -> bool:
+        published.append((relay_url, event))
+        return relay_url == "wss://a"
+
+    monkeypatch.setattr(listing, "publish_to_relay", fake_publish)
+    monkeypatch.setattr(listing, "events_semantically_equal", lambda *_: True)
+
+    result = await listing.rebroadcast_listing()
+
+    assert sorted(url for url, _ in published) == ["wss://a", "wss://b"]
+    event = published[0][1]
+    assert event["kind"] == 38421
+    assert ["d", "testprovider"] in event["tags"]
+    assert ["u", "https://node.example.com"] in event["tags"]
+    assert result["event_id"] == event["id"]
+    assert result["provider_id"] == "testprovider"
+    assert result["published"] == 1
+    assert result["total"] == 2
+    assert result["relays"] == [
+        {"url": "wss://a", "ok": True},
+        {"url": "wss://b", "ok": False},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rebroadcast_refuses_without_nsec(monkeypatch: Any) -> None:
+    _quiet_settings(monkeypatch, nsec="")
+    with pytest.raises(listing.ListingUnavailableError, match="nsec"):
+        await listing.rebroadcast_listing()
+
+
+@pytest.mark.asyncio
+async def test_rebroadcast_refuses_without_public_endpoint(
+    monkeypatch: Any,
+) -> None:
+    _quiet_settings(monkeypatch, nsec=NSEC_A)
+    monkeypatch.setattr(listing.settings, "http_url", "http://127.0.0.1:8000")
+    with pytest.raises(listing.ListingUnavailableError, match="endpoint"):
+        await listing.rebroadcast_listing()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["failed_status", "raised"])
+async def test_rebroadcast_refuses_when_all_relay_reads_fail(
+    monkeypatch: Any, failure_mode: str
+) -> None:
+    """Without PROVIDER_ID, a total relay read outage must not publish a fallback coordinate."""
+    _quiet_settings(monkeypatch, nsec=NSEC_A)
+    monkeypatch.setattr(listing.settings, "provider_id", "")
+    monkeypatch.setattr(listing.settings, "relays", ["wss://a", "wss://b"])
+    published: list[str] = []
+
+    async def fake_query(*args: Any, **kwargs: Any) -> listing.EventQueryResult:
+        if failure_mode == "raised":
+            raise OSError("relay unreachable")
+        return listing.EventQueryResult([], listing.QueryStatus.FAILED)
+
+    async def fake_publish(
+        relay_url: str, event: dict[str, Any], timeout: int = 30
+    ) -> bool:
+        published.append(relay_url)
+        return True
+
+    monkeypatch.setattr(listing, "query_listing_events", fake_query)
+    monkeypatch.setattr(listing, "publish_to_relay", fake_publish)
+
+    with pytest.raises(listing.ListingUnavailableError, match="PROVIDER_ID"):
+        await listing.rebroadcast_listing()
+
+    assert published == []
+
+
+@pytest.mark.asyncio
+async def test_rebroadcast_falls_back_to_pubkey_prefix_when_reachable_relay_is_empty(
+    monkeypatch: Any,
+) -> None:
+    """When at least one relay is reachable and has no listing, fallback to pubkey[:12]."""
+    _quiet_settings(monkeypatch, nsec=NSEC_A)
+    monkeypatch.setattr(listing.settings, "provider_id", "")
+    monkeypatch.setattr(listing.settings, "relays", ["wss://failed", "wss://empty"])
+    keypair = listing.nsec_to_keypair(NSEC_A)
+    assert keypair is not None
+    expected_id = keypair[1][:12]
+    published: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_query(
+        relay_url: str, *args: Any, **kwargs: Any
+    ) -> listing.EventQueryResult:
+        if relay_url == "wss://failed":
+            return listing.EventQueryResult([], listing.QueryStatus.FAILED)
+        return listing.EventQueryResult([], listing.QueryStatus.COMPLETE)
+
+    async def fake_publish(
+        relay_url: str, event: dict[str, Any], timeout: int = 30
+    ) -> bool:
+        published.append((relay_url, event))
+        return True
+
+    monkeypatch.setattr(listing, "query_listing_events", fake_query)
+    monkeypatch.setattr(listing, "publish_to_relay", fake_publish)
+
+    result = await listing.rebroadcast_listing()
+
+    assert result["provider_id"] == expected_id
+    assert result["published"] == 2
+    assert sorted(url for url, _ in published) == ["wss://empty", "wss://failed"]
+    assert ["d", expected_id] in published[0][1]["tags"]
+
+
+@pytest.mark.asyncio
+async def test_rebroadcast_reuses_existing_signed_coordinate_without_explicit_provider_id(
+    monkeypatch: Any,
+) -> None:
+    """Without PROVIDER_ID, reuse the single signed coordinate found on reachable relays."""
+    _quiet_settings(monkeypatch, nsec=NSEC_A)
+    monkeypatch.setattr(listing.settings, "provider_id", "")
+    monkeypatch.setattr(listing.settings, "relays", ["wss://failed", "wss://open"])
+    existing = listing.create_listing_event(
+        NSEC_A, "established-node", ["https://node.example.com"]
+    )
+    published: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_query(
+        relay_url: str, *args: Any, **kwargs: Any
+    ) -> listing.EventQueryResult:
+        if relay_url == "wss://failed":
+            return listing.EventQueryResult([], listing.QueryStatus.FAILED)
+        return listing.EventQueryResult([existing], listing.QueryStatus.COMPLETE)
+
+    async def fake_publish(
+        relay_url: str, event: dict[str, Any], timeout: int = 30
+    ) -> bool:
+        published.append((relay_url, event))
+        return True
+
+    monkeypatch.setattr(listing, "query_listing_events", fake_query)
+    monkeypatch.setattr(listing, "publish_to_relay", fake_publish)
+
+    result = await listing.rebroadcast_listing()
+
+    assert result["provider_id"] == "established-node"
+    assert result["published"] == 2
+    assert sorted(url for url, _ in published) == ["wss://failed", "wss://open"]
+    assert ["d", "established-node"] in published[0][1]["tags"]
+
+
+@pytest.mark.asyncio
+async def test_rebroadcast_refuses_on_ambiguous_existing_coordinates(
+    monkeypatch: Any,
+) -> None:
+    """Multiple existing coordinates require an explicit PROVIDER_ID before publishing."""
+    _quiet_settings(monkeypatch, nsec=NSEC_A)
+    monkeypatch.setattr(listing.settings, "provider_id", "")
+    monkeypatch.setattr(listing.settings, "relays", ["wss://open"])
+    first = listing.create_listing_event(NSEC_A, "one", ["https://node.example.com"])
+    second = listing.create_listing_event(NSEC_A, "two", ["https://node.example.com"])
+    published: list[str] = []
+
+    async def fake_query(*args: Any, **kwargs: Any) -> listing.EventQueryResult:
+        return listing.EventQueryResult([first, second], listing.QueryStatus.COMPLETE)
+
+    async def fake_publish(
+        relay_url: str, event: dict[str, Any], timeout: int = 30
+    ) -> bool:
+        published.append(relay_url)
+        return True
+
+    monkeypatch.setattr(listing, "query_listing_events", fake_query)
+    monkeypatch.setattr(listing, "publish_to_relay", fake_publish)
+
+    with pytest.raises(listing.ListingUnavailableError, match="PROVIDER_ID"):
+        await listing.rebroadcast_listing()
+
+    assert published == []
+
+
+@pytest.mark.asyncio
+async def test_rebroadcast_preserves_enclava_node_claims(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Rebroadcast must include the same Enclava attestation tags as the loop."""
+    _quiet_settings(monkeypatch, nsec=NSEC_A)
+    monkeypatch.setattr(listing.settings, "http_url", "https://node.example.com/")
+    monkeypatch.setattr(listing.settings, "relays", ["wss://a"])
+    claim = _node_claim()
+    mount = tmp_path / "ROUTSTR_ENCLAVA_LISTING"
+    mount.write_text(json.dumps({"origins": {"https://node.example.com": claim}}))
+    monkeypatch.setattr(listing, "ENCLAVA_LISTING_FILE", mount)
+    published: list[dict[str, Any]] = []
+
+    async def fake_publish(
+        relay_url: str, event: dict[str, Any], timeout: int = 30
+    ) -> bool:
+        published.append(event)
+        return True
+
+    monkeypatch.setattr(listing, "publish_to_relay", fake_publish)
+
+    await listing.rebroadcast_listing()
+
+    assert len(published) == 1
+    tags = published[0]["tags"]
+    assert [t for t in tags if t[0] == "u"] == [["u", "https://node.example.com"]]
+    assert ["attestation", "enclava-tee", "https://node.example.com"] in tags
+    assert [
+        "enclava-node-v1",
+        "https://node.example.com",
+        claim["organization_id"],
+        claim["application_id"],
+        claim["org_keyring_sha256"],
+    ] in tags
