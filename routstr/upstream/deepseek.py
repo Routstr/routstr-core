@@ -16,8 +16,10 @@ Rates: https://api-docs.deepseek.com/quick_start/pricing (checked 2026-09-30).
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
+from ..payment.models import Model
 from .base import BaseUpstreamProvider
 from .generic import GenericUpstreamProvider
 from .pricing_resolver import ResolvedPricing
@@ -51,6 +53,10 @@ class DeepSeekUpstreamProvider(GenericUpstreamProvider):
     provider_type = "deepseek"
     default_base_url = "https://api.deepseek.com"
     platform_url = "https://platform.deepseek.com/api_keys"
+    supports_anthropic_messages = True
+    # DeepSeek's /anthropic compatibility surface serves /anthropic/v1/messages
+    # but does not implement /v1/messages/count_tokens; keep token counting local.
+    supports_anthropic_count_tokens = False
     litellm_provider_prefix = "deepseek/"
     use_fallback_pricing = False
 
@@ -85,6 +91,74 @@ class DeepSeekUpstreamProvider(GenericUpstreamProvider):
     def transform_model_name(self, model_id: str) -> str:
         """Strip the 'deepseek/' prefix for DeepSeek API compatibility."""
         return model_id.removeprefix("deepseek/")
+
+    def normalize_request_path(
+        self, path: str, model_obj: Model | None = None
+    ) -> str:
+        """Route Anthropic Messages requests onto DeepSeek's ``/anthropic`` prefix."""
+        normalized = super().normalize_request_path(path, model_obj)
+        route = normalized.strip("/")
+        if route == "messages" or route.startswith("messages/"):
+            return f"anthropic/v1/{route}"
+        return normalized
+
+    def prepare_headers(self, request_headers: dict) -> dict:
+        """Prepare headers for DeepSeek, stripping client ``x-api-key`` and setting
+        a default ``anthropic-version`` for native Messages calls."""
+        headers = super().prepare_headers(request_headers)
+        # Drop any client-supplied Anthropic auth header so the caller's key
+        # neither leaks upstream nor overrides our Bearer token on /anthropic.
+        headers = {
+            name: value
+            for name, value in headers.items()
+            if name.lower() != "x-api-key"
+        }
+        if not any(name.lower() == "anthropic-version" for name in headers):
+            headers["anthropic-version"] = "2023-06-01"
+        return headers
+
+    def prepare_request_body(
+        self,
+        body: bytes | None,
+        model_obj: Model,
+        include_stream_usage: bool = False,
+    ) -> bytes | None:
+        """Transform request body for DeepSeek API compatibility.
+
+        - Rewrites OpenAI's ``developer`` message role to ``system`` (DeepSeek
+          rejects ``developer`` with HTTP 400: unknown variant ``developer``).
+        - Strips Anthropic's explicit ``{"type": "custom"}`` tool discriminator,
+          which DeepSeek's ``/anthropic/v1/messages`` endpoint rejects.
+        """
+        body = super().prepare_request_body(body, model_obj, include_stream_usage)
+        if not body:
+            return body
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return body
+        if not isinstance(data, dict):
+            return body
+
+        changed = False
+
+        messages = data.get("messages")
+        if isinstance(messages, list):
+            for message in messages:
+                if isinstance(message, dict) and message.get("role") == "developer":
+                    message["role"] = "system"
+                    changed = True
+
+        tools = data.get("tools")
+        if isinstance(tools, list):
+            for tool in tools:
+                if isinstance(tool, dict) and tool.get("type") == "custom":
+                    tool.pop("type", None)
+                    changed = True
+
+        if not changed:
+            return body
+        return json.dumps(data).encode()
 
     def _native_pricing(
         self, model_id: str, model_spec: dict

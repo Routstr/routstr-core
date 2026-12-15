@@ -16,11 +16,12 @@ import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import litellm
 import pytest
 
+from routstr.core.db import ApiKey
 from routstr.upstream import upstream_provider_classes
 from routstr.upstream.deepseek import DeepSeekUpstreamProvider
 
@@ -295,3 +296,531 @@ async def test_messages_stream_reaches_deepseek_anthropic_endpoint(
     assert len(seen) == 1
     assert seen[0][0] == "/anthropic/v1/messages"
     assert seen[0][1]["model"] == "deepseek-flash"
+
+
+@pytest.mark.asyncio
+async def test_developer_role_rewritten_to_system() -> None:
+    models, _, _ = await _fetch()
+    provider = DeepSeekUpstreamProvider(api_key="sk-test")
+    body = json.dumps(
+        {
+            "model": "deepseek/deepseek-flash",
+            "messages": [
+                {"role": "developer", "content": "Be concise.", "name": "policy"},
+                {
+                    "role": "developer",
+                    "content": [{"type": "text", "text": "Use metric units."}],
+                },
+                {"role": "user", "content": "How tall is Everest?"},
+                {
+                    "role": "assistant",
+                    "content": "8,849 m",
+                    "reasoning_content": "Recall height in meters.",
+                },
+            ],
+        }
+    ).encode()
+
+    out = provider.prepare_request_body(body, models["deepseek-flash"])
+    assert out is not None
+    sent = json.loads(out)
+    assert sent["model"] == "deepseek-flash"
+    assert sent["messages"] == [
+        {"role": "system", "content": "Be concise.", "name": "policy"},
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "Use metric units."}],
+        },
+        {"role": "user", "content": "How tall is Everest?"},
+        {
+            "role": "assistant",
+            "content": "8,849 m",
+            "reasoning_content": "Recall height in meters.",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prepare_request_body_handles_noop_and_malformed_inputs() -> None:
+    models, _, _ = await _fetch()
+    provider = DeepSeekUpstreamProvider(api_key="sk-test")
+    model = models["deepseek-flash"]
+
+    assert provider.prepare_request_body(None, model) is None
+    assert provider.prepare_request_body(b"", model) == b""
+    assert provider.prepare_request_body(b"not-json", model) == b"not-json"
+    assert provider.prepare_request_body(b"[1, 2, 3]", model) == b"[1, 2, 3]"
+
+    unchanged = json.dumps(
+        {
+            "model": "deepseek-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+    ).encode()
+    assert provider.prepare_request_body(unchanged, model) == unchanged
+
+    non_list_messages = json.dumps(
+        {"model": "deepseek-flash", "messages": "unexpected"}
+    ).encode()
+    assert provider.prepare_request_body(non_list_messages, model) == non_list_messages
+
+
+@pytest.mark.asyncio
+async def test_custom_tool_type_stripped_for_anthropic_messages() -> None:
+    models, _, _ = await _fetch()
+    provider = DeepSeekUpstreamProvider(api_key="sk-test")
+    body = json.dumps(
+        {
+            "model": "deepseek/deepseek-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 64,
+            "tools": [
+                {
+                    "type": "custom",
+                    "name": "get_weather",
+                    "description": "Fetch weather",
+                    "input_schema": {"type": "object", "properties": {}},
+                },
+                {
+                    "type": "function",
+                    "function": {"name": "openai_tool", "parameters": {}},
+                },
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                },
+            ],
+        }
+    ).encode()
+
+    out = provider.prepare_request_body(body, models["deepseek-flash"])
+    assert out is not None
+    sent = json.loads(out)
+    assert sent["tools"] == [
+        {
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "input_schema": {"type": "object", "properties": {}},
+        },
+        {
+            "type": "function",
+            "function": {"name": "openai_tool", "parameters": {}},
+        },
+        {
+            "type": "web_search_20250305",
+            "name": "web_search",
+        },
+    ]
+
+
+def test_native_anthropic_messages_flags() -> None:
+    assert DeepSeekUpstreamProvider.supports_anthropic_messages is True
+    assert DeepSeekUpstreamProvider.supports_anthropic_count_tokens is False
+
+
+@pytest.mark.parametrize(
+    "path,expected_normalized,expected_url",
+    [
+        (
+            "v1/messages",
+            "anthropic/v1/messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+        (
+            "messages",
+            "anthropic/v1/messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+        (
+            "v1/messages/",
+            "anthropic/v1/messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+        (
+            "anthropic/v1/messages",
+            "anthropic/v1/messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+        (
+            "v1/messages/count_tokens",
+            "anthropic/v1/messages/count_tokens",
+            "https://api.deepseek.com/anthropic/v1/messages/count_tokens",
+        ),
+        (
+            "v1/chat/completions",
+            "chat/completions",
+            "https://api.deepseek.com/chat/completions",
+        ),
+        (
+            "chat/completions",
+            "chat/completions",
+            "https://api.deepseek.com/chat/completions",
+        ),
+        (
+            "v1/models",
+            "models",
+            "https://api.deepseek.com/models",
+        ),
+    ],
+)
+def test_normalize_request_path_and_url(
+    path: str, expected_normalized: str, expected_url: str
+) -> None:
+    provider = DeepSeekUpstreamProvider(api_key="sk-test")
+    normalized = provider.normalize_request_path(path)
+    assert normalized == expected_normalized
+    assert provider.build_request_url(normalized) == expected_url
+
+
+def test_prepare_headers_strips_client_x_api_key_and_sets_anthropic_version() -> None:
+    provider = DeepSeekUpstreamProvider(api_key="sk-upstream")
+
+    headers = provider.prepare_headers(
+        {
+            "x-api-key": "sk-client-secret",
+            "Authorization": "Bearer sk-client-secret",
+            "content-type": "application/json",
+        }
+    )
+    assert headers["Authorization"] == "Bearer sk-upstream"
+    assert headers["anthropic-version"] == "2023-06-01"
+    assert not any(k.lower() == "x-api-key" for k in headers)
+
+    mixed_case = provider.prepare_headers(
+        {
+            "X-API-Key": "sk-client-secret",
+            "Anthropic-Version": "2024-01-01",
+        }
+    )
+    assert not any(k.lower() == "x-api-key" for k in mixed_case)
+    assert mixed_case["Anthropic-Version"] == "2024-01-01"
+    assert "anthropic-version" not in mixed_case
+
+
+@pytest.mark.asyncio
+async def test_forward_request_messages_routes_natively_without_litellm() -> None:
+    models, _, _ = await _fetch()
+    model = models["deepseek-flash"]
+
+    seen: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+    non_stream_payload = json.dumps(
+        {
+            "id": "msg_native_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "deepseek-flash",
+            "content": [{"type": "text", "text": "hello"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 4},
+        }
+    ).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers["Content-Length"])
+            body = json.loads(self.rfile.read(length))
+            seen.append(
+                (self.path, {k.lower(): v for k, v in self.headers.items()}, body)
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(non_stream_payload)))
+            self.end_headers()
+            self.wfile.write(non_stream_payload)
+
+        def log_message(self, *args: Any) -> None:
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        provider = DeepSeekUpstreamProvider(api_key="sk-deepseek")
+        provider.base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        key = ApiKey(hashed_key="abcdef0123" * 4, balance=1_000_000)
+        request = MagicMock()
+        request.method = "POST"
+        request.query_params = {}
+        request.state.request_id = "req-ds-native"
+        session = MagicMock()
+
+        request_body = json.dumps(
+            {
+                "model": "deepseek/deepseek-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 32,
+                "tools": [
+                    {
+                        "type": "custom",
+                        "name": "lookup",
+                        "input_schema": {"type": "object", "properties": {}},
+                    }
+                ],
+            }
+        ).encode()
+
+        headers = provider.prepare_headers(
+            {
+                "x-api-key": "sk-client-secret",
+                "content-type": "application/json",
+            }
+        )
+        cost_data = {
+            "total_msats": 10,
+            "total_usd": 0.00001,
+            "input_msats": 6,
+            "output_msats": 4,
+            "base_msats": 10,
+            "fee_msats": 0,
+        }
+
+        with (
+            patch.object(
+                provider,
+                "_forward_messages_via_litellm",
+                new=AsyncMock(side_effect=AssertionError("litellm should not run")),
+            ),
+            patch(
+                "routstr.upstream.base.adjust_payment_for_tokens",
+                new=AsyncMock(return_value=cost_data),
+            ),
+        ):
+            response = await provider.forward_request(
+                request=request,
+                path="v1/messages",
+                headers=headers,
+                request_body=request_body,
+                key=key,
+                max_cost_for_model=10_000,
+                session=session,
+                model_obj=model,
+            )
+
+        assert response.status_code == 200
+        assert len(seen) == 1
+        req_path, req_headers, req_json = seen[0]
+        assert req_path == "/anthropic/v1/messages"
+        assert req_headers["authorization"] == "Bearer sk-deepseek"
+        assert req_headers["anthropic-version"] == "2023-06-01"
+        assert "x-api-key" not in req_headers
+        assert req_json["model"] == "deepseek-flash"
+        assert req_json["tools"] == [
+            {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_forward_request_messages_streaming_routes_natively(
+    anthropic_stub: tuple[str, list[tuple[str, dict[str, Any]]]],
+) -> None:
+    api_base, seen = anthropic_stub
+    models, _, _ = await _fetch()
+    model = models["deepseek-flash"]
+    provider = DeepSeekUpstreamProvider(api_key="sk-deepseek")
+    provider.base_url = api_base
+    key = ApiKey(hashed_key="abcdef0123" * 4, balance=1_000_000)
+    request = MagicMock()
+    request.method = "POST"
+    request.query_params = {}
+    request.state.request_id = "req-ds-stream"
+    session = MagicMock()
+
+    request_body = json.dumps(
+        {
+            "model": "deepseek/deepseek-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+            "stream": True,
+        }
+    ).encode()
+    headers = provider.prepare_headers({"content-type": "application/json"})
+
+    mock_session_cm = MagicMock()
+    mock_session_cm.__aenter__ = AsyncMock(return_value=MagicMock(get=AsyncMock(return_value=key)))
+    mock_session_cm.__aexit__ = AsyncMock(return_value=False)
+
+    with (
+        patch.object(
+            provider,
+            "_forward_messages_via_litellm",
+            new=AsyncMock(side_effect=AssertionError("litellm should not run")),
+        ),
+        patch("routstr.upstream.base.create_session", return_value=mock_session_cm),
+        patch(
+            "routstr.upstream.base.adjust_payment_for_tokens",
+            new=AsyncMock(return_value={"total_msats": 5}),
+        ),
+    ):
+        response = await provider.forward_request(
+            request=request,
+            path="v1/messages",
+            headers=headers,
+            request_body=request_body,
+            key=key,
+            max_cost_for_model=10_000,
+            session=session,
+            model_obj=model,
+        )
+        chunks = [
+            chunk if isinstance(chunk, bytes) else chunk.encode()
+            async for chunk in response.body_iterator  # type: ignore[union-attr]
+        ]
+
+    assert response.status_code == 200
+    assert b"message_stop" in b"".join(chunks)
+    assert len(seen) == 1
+    assert seen[0][0] == "/anthropic/v1/messages"
+    assert seen[0][1]["model"] == "deepseek-flash"
+
+
+@pytest.mark.asyncio
+async def test_forward_x_cashu_request_messages_routes_natively(
+    anthropic_stub: tuple[str, list[tuple[str, dict[str, Any]]]],
+) -> None:
+    api_base, seen = anthropic_stub
+    models, _, _ = await _fetch()
+    model = models["deepseek-flash"]
+    provider = DeepSeekUpstreamProvider(api_key="sk-deepseek")
+    provider.base_url = api_base
+    request = MagicMock()
+    request.method = "POST"
+    request.query_params = {}
+    request.state.request_id = "req-ds-xcashu-msg"
+    request_body = json.dumps(
+        {
+            "model": "deepseek/deepseek-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+            "stream": True,
+        }
+    ).encode()
+    request.body = AsyncMock(return_value=request_body)
+    headers = provider.prepare_headers({"content-type": "application/json"})
+
+    with (
+        patch.object(
+            provider,
+            "_forward_x_cashu_messages_via_litellm",
+            new=AsyncMock(side_effect=AssertionError("litellm should not run")),
+        ),
+        patch.object(
+            provider,
+            "send_refund",
+            new=AsyncMock(return_value="refund-token"),
+        ),
+    ):
+        response = await provider.forward_x_cashu_request(
+            request=request,
+            path="v1/messages",
+            headers=headers,
+            amount=5_000,
+            unit="sat",
+            max_cost_for_model=10_000,
+            model_obj=model,
+            mint="https://mint",
+        )
+
+    assert response.status_code == 200
+    assert len(seen) == 1
+    assert seen[0][0] == "/anthropic/v1/messages"
+    assert seen[0][1]["model"] == "deepseek-flash"
+
+
+@pytest.mark.asyncio
+async def test_forward_request_count_tokens_stays_local() -> None:
+    models, _, _ = await _fetch()
+    model = models["deepseek-flash"]
+    provider = DeepSeekUpstreamProvider(api_key="sk-test")
+    key = ApiKey(hashed_key="abcdef0123" * 4, balance=1_000_000)
+    request = MagicMock()
+    request.state.request_id = "req-ds-count"
+    session = MagicMock()
+    revert = AsyncMock()
+
+    request_body = json.dumps(
+        {
+            "model": "deepseek-flash",
+            "messages": [{"role": "user", "content": "count these tokens"}],
+        }
+    ).encode()
+
+    with (
+        patch.object(
+            provider,
+            "prepare_request_body",
+            side_effect=AssertionError("upstream should not be called"),
+        ),
+        patch("routstr.upstream.base.revert_pay_for_request", new=revert),
+    ):
+        response = await provider.forward_request(
+            request=request,
+            path="v1/messages/count_tokens",
+            headers={},
+            request_body=request_body,
+            key=key,
+            max_cost_for_model=10_000,
+            session=session,
+            model_obj=model,
+        )
+
+    revert.assert_awaited_once_with(key, session, 10_000, None)
+    assert response.status_code == 200
+    body = response.body if isinstance(response.body, bytes) else bytes(response.body)
+    payload = json.loads(body.decode())
+    assert isinstance(payload["input_tokens"], int)
+    assert payload["input_tokens"] > 0
+
+
+@pytest.mark.asyncio
+async def test_forward_x_cashu_count_tokens_stays_local_and_refunds() -> None:
+    models, _, _ = await _fetch()
+    model = models["deepseek-flash"]
+    provider = DeepSeekUpstreamProvider(api_key="sk-test")
+    request = MagicMock()
+    request.state.request_id = "req-ds-xcashu-count"
+    request_body = json.dumps(
+        {
+            "model": "deepseek-flash",
+            "messages": [{"role": "user", "content": "count these tokens"}],
+        }
+    ).encode()
+    request.body = AsyncMock(return_value=request_body)
+
+    with (
+        patch.object(
+            provider,
+            "prepare_request_body",
+            side_effect=AssertionError("upstream should not be called"),
+        ),
+        patch.object(
+            provider,
+            "send_refund",
+            new=AsyncMock(return_value="refund-token"),
+        ) as send_refund,
+    ):
+        response = await provider.forward_x_cashu_request(
+            request=request,
+            path="v1/messages/count_tokens",
+            headers={},
+            amount=5_000,
+            unit="sat",
+            max_cost_for_model=10_000,
+            model_obj=model,
+            mint="https://mint",
+        )
+
+    send_refund.assert_awaited_once_with(
+        5_000,
+        "sat",
+        "https://mint",
+        request_id="req-ds-xcashu-count",
+    )
+    assert response.status_code == 200
+    assert response.headers["X-Cashu"] == "refund-token"
+    body = response.body if isinstance(response.body, bytes) else bytes(response.body)
+    payload = json.loads(body.decode())
+    assert isinstance(payload["input_tokens"], int)
+    assert payload["input_tokens"] > 0

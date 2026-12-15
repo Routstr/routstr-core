@@ -656,7 +656,18 @@ class BaseUpstreamProvider:
     platform_url: str | None = None
 
     supports_anthropic_messages: bool = False
+    # Upstreams that serve native ``/v1/messages`` but do not expose
+    # ``/v1/messages/count_tokens`` (e.g. DeepSeek's ``/anthropic`` surface)
+    # set this to ``False`` so token counting stays local instead of 404ing
+    # upstream. ``None`` inherits ``supports_anthropic_messages``.
+    supports_anthropic_count_tokens: bool | None = None
     supports_decisions: bool = False
+
+    @property
+    def _uses_upstream_count_tokens(self) -> bool:
+        if self.supports_anthropic_count_tokens is not None:
+            return self.supports_anthropic_count_tokens
+        return self.supports_anthropic_messages
     # Whether the upstream's chat/completions applies ``max_completion_tokens``.
     # Many OpenAI-compatible APIs read only ``max_tokens`` and ignore it.
     reads_max_completion_tokens: bool = False
@@ -4154,7 +4165,7 @@ class BaseUpstreamProvider:
 
         if (
             route.endswith("messages/count_tokens")
-            and not self.supports_anthropic_messages
+            and not self._uses_upstream_count_tokens
         ):
             # Counted locally for free: release the reservation, or it stays
             # locked until the stale-reservation sweep.
@@ -5670,7 +5681,7 @@ class BaseUpstreamProvider:
 
         if (
             path.endswith("messages/count_tokens")
-            and not self.supports_anthropic_messages
+            and not self._uses_upstream_count_tokens
         ):
             result = count_tokens_locally(request_body, model_obj)
             refund_token = await _refund.send(
