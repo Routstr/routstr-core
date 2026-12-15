@@ -223,8 +223,11 @@ def probe_shape(
             headers["Authorization"] = f"Bearer {api_key}"
         return ProbeShape(f"{base}/models", f"{base}/chat/completions", headers, {}, {})
     chat_path = upstream.normalize_request_path("v1/chat/completions", model)
-    # Azure lists models under ``/openai/models``, not at its endpoint root.
-    if upstream.provider_type == "azure":
+    # Legacy Azure OpenAI lists models under ``/openai/models``, not at its
+    # endpoint root; AI Foundry exposes OpenAI-compatible ``/openai/v1/models``.
+    if upstream.provider_type == "azure" and not getattr(
+        upstream, "is_ai_foundry", False
+    ):
         models_path = "openai/models"
     else:
         models_path = upstream.normalize_request_path("v1/models")
