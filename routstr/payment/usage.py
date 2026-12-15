@@ -96,6 +96,8 @@ class NormalizedUsage(BaseModel):
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     cache_write_1h_tokens: int = 0
+    audio_input_tokens: int = 0
+    cached_audio_input_tokens: int = 0
     web_search_requests: int = 0
     # Price-relevant variants the response reported, e.g. {"speed": "fast"}.
     pricing_dimensions: dict[str, str] = {}
@@ -243,7 +245,161 @@ def _extract_cache_tokens(usage_data: dict) -> tuple[int, int]:
     return cache_read, cache_write
 
 
-def normalize_usage(usage_data: object) -> NormalizedUsage | None:
+def _extract_audio_tokens_from_details(details: object) -> tuple[int, int]:
+    """Extract (audio_input_tokens, cached_audio_input_tokens) from one details dict."""
+    if not isinstance(details, dict):
+        return 0, 0
+    audio_tokens = _first_token_count(details, "audio_tokens", "audio_input_tokens")
+    cached_details = details.get("cached_tokens_details")
+    cached_audio = (
+        _first_token_count(cached_details, "audio_tokens", "audio_input_tokens")
+        if isinstance(cached_details, dict)
+        else 0
+    )
+    if not cached_audio:
+        cached_audio = _first_token_count(
+            details, "cached_audio_tokens", "cached_audio_input_tokens"
+        )
+    return audio_tokens, cached_audio
+
+
+def _extract_audio_input_tokens(usage_data: dict) -> tuple[int, int]:
+    """Pull (audio_input_tokens, cached_audio_input_tokens) from details dicts."""
+    audio_tokens, cached_audio = _extract_audio_tokens_from_details(
+        usage_data.get("prompt_tokens_details")
+    )
+    if not audio_tokens or not cached_audio:
+        input_audio, input_cached_audio = _extract_audio_tokens_from_details(
+            usage_data.get("input_tokens_details")
+        )
+        if not audio_tokens:
+            audio_tokens = input_audio
+        if not cached_audio:
+            cached_audio = input_cached_audio
+    return audio_tokens, cached_audio
+
+
+def _extract_xai_server_side_tool_web_searches(tool_usage: object) -> int:
+    """Count web search calls from xAI's ``server_side_tool_usage`` mapping."""
+    if not isinstance(tool_usage, dict):
+        return 0
+    total = 0
+    for key, value in tool_usage.items():
+        if isinstance(key, str) and "web_search" in key.lower():
+            total += parse_token_count(value)
+    return total
+
+
+def _extract_gemini_web_search_queries(response_data: dict) -> int:
+    """Count Gemini ``groundingMetadata.webSearchQueries`` entries."""
+
+    def _from_grounding(grounding: object) -> int:
+        if not isinstance(grounding, dict):
+            return 0
+        queries = grounding.get("webSearchQueries")
+        if not isinstance(queries, list):
+            queries = grounding.get("web_search_queries")
+        return len(queries) if isinstance(queries, list) else 0
+
+    count = 0
+    for container in (response_data, response_data.get("response")):
+        if not isinstance(container, dict):
+            continue
+        count = max(
+            count,
+            _from_grounding(
+                container.get("groundingMetadata")
+                or container.get("grounding_metadata")
+            ),
+        )
+        candidates = container.get("candidates")
+        if isinstance(candidates, list):
+            candidate_count = sum(
+                _from_grounding(
+                    cand.get("groundingMetadata") or cand.get("grounding_metadata")
+                )
+                for cand in candidates
+                if isinstance(cand, dict)
+            )
+            count = max(count, candidate_count)
+    return count
+
+
+def _extract_responses_web_search_calls(response_data: dict) -> int:
+    """Count OpenAI Responses ``output`` items with ``type == 'web_search_call'``."""
+    count = 0
+    for container in (response_data, response_data.get("response")):
+        if not isinstance(container, dict):
+            continue
+        output = container.get("output")
+        if isinstance(output, list):
+            calls = sum(
+                1
+                for item in output
+                if isinstance(item, dict) and item.get("type") == "web_search_call"
+            )
+            count = max(count, calls)
+    return count
+
+
+def extract_web_search_requests(
+    usage_data: object,
+    response_data: object = None,
+) -> int:
+    """Extract web search count across Anthropic, OpenAI Responses, Gemini, and xAI.
+
+    Takes the maximum across provider representations rather than summing them
+    so payloads that mirror the same searches in more than one field are never
+    double-counted.
+    """
+    anthropic_count = 0
+    xai_tool_count = 0
+    xai_sources_count = 0
+    responses_count = 0
+    gemini_count = 0
+
+    if isinstance(usage_data, dict):
+        server_tool_use = usage_data.get("server_tool_use")
+        if isinstance(server_tool_use, dict):
+            anthropic_count = parse_token_count(
+                server_tool_use.get("web_search_requests")
+            )
+        xai_tool_count = max(
+            xai_tool_count,
+            _extract_xai_server_side_tool_web_searches(
+                usage_data.get("server_side_tool_usage")
+            ),
+        )
+        xai_sources_count = max(
+            xai_sources_count,
+            parse_token_count(usage_data.get("num_sources_used")),
+        )
+
+    if isinstance(response_data, dict):
+        responses_count = _extract_responses_web_search_calls(response_data)
+        gemini_count = _extract_gemini_web_search_queries(response_data)
+        for container in (response_data, response_data.get("response")):
+            if not isinstance(container, dict):
+                continue
+            xai_tool_count = max(
+                xai_tool_count,
+                _extract_xai_server_side_tool_web_searches(
+                    container.get("server_side_tool_usage")
+                ),
+            )
+            xai_sources_count = max(
+                xai_sources_count,
+                parse_token_count(container.get("num_sources_used")),
+            )
+
+    xai_count = xai_tool_count if xai_tool_count > 0 else xai_sources_count
+    return max(anthropic_count, responses_count, gemini_count, xai_count)
+
+
+def normalize_usage(
+    usage_data: object,
+    response_data: object = None,
+) -> NormalizedUsage | None:
     """Map a vendor usage dict onto the canonical shape, or None if absent.
 
     Cached reads and writes are subtracted from the input count exactly once,
@@ -258,6 +414,9 @@ def normalize_usage(usage_data: object) -> NormalizedUsage | None:
 
     output_tokens = _first_token_count(usage_data, "completion_tokens", "output_tokens")
     cache_read, cache_write = _extract_cache_tokens(usage_data)
+    audio_input_tokens, cached_audio_input_tokens = _extract_audio_input_tokens(
+        usage_data
+    )
 
     # ``prompt_tokens`` is the inclusive grand total; ``input_tokens`` (Anthropic
     # native) excludes cached tokens. The field chosen decides whether to subtract.
@@ -279,12 +438,7 @@ def normalize_usage(usage_data: object) -> NormalizedUsage | None:
         if isinstance(cache_creation, dict)
         else 0
     )
-    server_tool_use = usage_data.get("server_tool_use")
-    web_search_requests = (
-        parse_token_count(server_tool_use.get("web_search_requests"))
-        if isinstance(server_tool_use, dict)
-        else 0
-    )
+    web_search_requests = extract_web_search_requests(usage_data, response_data)
 
     return NormalizedUsage(
         input_tokens=input_tokens,
@@ -292,6 +446,8 @@ def normalize_usage(usage_data: object) -> NormalizedUsage | None:
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
         cache_write_1h_tokens=cache_write_1h_tokens,
+        audio_input_tokens=audio_input_tokens,
+        cached_audio_input_tokens=cached_audio_input_tokens,
         web_search_requests=web_search_requests,
         pricing_dimensions=pricing_dimensions(usage_data),
     )

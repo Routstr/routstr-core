@@ -23,6 +23,7 @@ BILLABLE_PRICING_FIELDS = (
     "internal_reasoning",
     "input_cache_read",
     "input_cache_write",
+    "input_audio",
 )
 
 
@@ -70,3 +71,33 @@ def coerce_rate(value: object) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return rate if is_usable_rate(rate) else None
+
+
+def real_request_fee_msats(model_obj: object) -> float:
+    """Return a model's real per-request fee in msats, or ``0.0`` when unpriced.
+
+    ``_update_model_sats_pricing`` fills ``sats_pricing.request`` with
+    ``min_request_msat`` whenever ``pricing.request <= 0`` for catalog display.
+    Only treat ``sats_pricing.request`` as a billable fee when the underlying
+    USD ``pricing.request`` is strictly positive.
+    """
+    if model_obj is None:
+        return 0.0
+    usd_pricing = getattr(model_obj, "pricing", None)
+    sats_pricing = getattr(model_obj, "sats_pricing", None)
+    if usd_pricing is None or sats_pricing is None:
+        return 0.0
+    usd_request = getattr(usd_pricing, "request", 0.0)
+    sats_request = getattr(sats_pricing, "request", 0.0)
+    if (
+        isinstance(usd_request, (int, float))
+        and not isinstance(usd_request, bool)
+        and is_usable_rate(float(usd_request))
+        and usd_request > 0.0
+        and isinstance(sats_request, (int, float))
+        and not isinstance(sats_request, bool)
+        and is_usable_rate(float(sats_request))
+        and sats_request > 0.0
+    ):
+        return float(sats_request) * 1000.0
+    return 0.0

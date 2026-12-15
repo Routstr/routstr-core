@@ -34,6 +34,7 @@ from ..wallet import (
     is_trusted_source_mint,
 )
 from .image_pricing import image_reservation_msats
+from .rates import real_request_fee_msats
 from .responses_input import (
     FILE_ID_URL_PREFIX,
     count_input_images,
@@ -391,6 +392,20 @@ async def calculate_discounted_max_cost(
             discounts["completion_delta_msats"] = delta
             adjusted = adjusted - delta
 
+    # When a model's max_cost is max(prompt, completion) * context_length
+    # rather than max_prompt + max_completion, subtracting both deltas can
+    # push adjusted below the discounted token estimate (even negative),
+    # which would swallow subsequent per-request and web-search fees.
+    discounted_floor_sats = 0.0
+    if discounts["prompt_delta_msats"] > 0:
+        discounted_floor_sats += prompt_tokens * model_pricing.prompt
+    if discounts["completion_delta_msats"] > 0 and max_tokens_int is not None:
+        discounted_floor_sats += max_tokens_int * model_pricing.completion
+    adjusted = max(
+        min(max_cost_for_model, math.ceil(discounted_floor_sats * 1000)),
+        adjusted,
+    )
+
     # ``n`` and ``best_of`` make the upstream generate (and bill) one completion
     # per choice. Legacy /completions additionally generates that set once for
     # every prompt in a prompt batch.
@@ -415,6 +430,22 @@ async def calculate_discounted_max_cost(
     )
     if multiplier != 1.0:
         adjusted = math.ceil(adjusted * multiplier)
+
+    # Per-request fees (pricing.request > 0) are billed on top of tokens at
+    # settlement; reserve them without double-charging min_request_msat.
+    request_fee_msats = real_request_fee_msats(model_obj)
+    if request_fee_msats > 0:
+        if (
+            model_pricing.prompt == 0
+            and model_pricing.completion == 0
+            and model_pricing.max_prompt_cost == 0
+            and model_pricing.max_completion_cost == 0
+            and adjusted == settings.min_request_msat
+        ):
+            adjusted = 0
+        request_fee_ceil = math.ceil(request_fee_msats)
+        discounts["request_fee_msats"] = request_fee_ceil
+        adjusted += request_fee_ceil
 
     # Searches are billed per request on top of tokens, so the token ceiling
     # alone lets a low balance run searches whose charge is then written off.

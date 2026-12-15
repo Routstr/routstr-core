@@ -40,6 +40,7 @@ class Pricing(BaseModel):
     internal_reasoning: float = 0.0
     input_cache_read: float = 0.0
     input_cache_write: float = 0.0
+    input_audio: float = 0.0
     max_prompt_cost: float = 0.0  # in sats not msats
     max_completion_cost: float = 0.0  # in sats not msats
     max_cost: float = 0.0  # in sats not msats

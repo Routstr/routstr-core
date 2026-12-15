@@ -7,7 +7,7 @@ from pydantic.v1 import BaseModel, Field
 from ..core import get_logger
 from ..core.settings import settings
 from .price import sats_usd_price
-from .rates import coerce_rate, is_usable_rate
+from .rates import coerce_rate, is_usable_rate, real_request_fee_msats
 from .usage import (
     UsageFieldPresence,
     normalize_usage,
@@ -116,7 +116,7 @@ def unpriced_cost(
     ):
         presence = usage_field_presence(raw_usage)
     cost = _empty_cost(MaxCostData, presence)
-    usage = normalize_usage(raw_usage)
+    usage = normalize_usage(raw_usage, response_data)
     if usage is not None:
         cost.input_tokens = usage.input_tokens
         cost.output_tokens = usage.output_tokens
@@ -193,7 +193,7 @@ async def calculate_cost(
         if usage_presence is not None
         else usage_field_presence(raw_usage)
     )
-    usage = normalize_usage(raw_usage)
+    usage = normalize_usage(raw_usage, response_data)
 
     if isinstance(raw_usage, dict) and raw_usage.get("estimated") is True:
         presence = usage_field_presence(raw_usage)
@@ -358,11 +358,36 @@ async def calculate_cost(
             pricing_source,
         ) = pricing_rates
 
+    effective_model = model_obj
+    if (
+        pricing_rates is not None
+        and effective_model is None
+        and pricing_source == "configured"
+    ):
+        from ..proxy import get_model_instance
+
+        effective_model = get_model_instance(response_data.get("model", ""))
+
+    audio_input_rate = _get_input_audio_rate(
+        response_data,
+        effective_model,
+        provider_fee,
+        input_rate,
+        pricing_source,
+        usage.pricing_dimensions,
+    )
+
     # Truthiness is not the question: `NaN` and a negative rate are both truthy
     # and sailed past this gate into the token math, while a rate of zero is a
     # price — free — and reading it as a missing one charged the whole
     # reservation for a request the model serves for nothing.
-    rates = (input_rate, output_rate, cache_read_rate, cache_creation_rate)
+    rates = (
+        input_rate,
+        output_rate,
+        cache_read_rate,
+        cache_creation_rate,
+        audio_input_rate,
+    )
     if not all(is_usable_rate(rate) for rate in rates):
         logger.warning(
             "No usable token pricing — releasing the reservation instead of "
@@ -394,10 +419,12 @@ async def calculate_cost(
         )
 
     web_search_msats = 0.0
-    if pricing_rates is not None and model_obj and model_obj.sats_pricing:
+    request_msats = 0.0
+    if pricing_rates is not None and effective_model and effective_model.sats_pricing:
         web_search_msats = (
-            usage.web_search_requests * model_obj.sats_pricing.web_search * 1000
+            usage.web_search_requests * effective_model.sats_pricing.web_search * 1000
         )
+        request_msats = real_request_fee_msats(effective_model)
 
     return _calculate_from_tokens(
         input_tokens,
@@ -413,6 +440,10 @@ async def calculate_cost(
         web_search_msats,
         presence,
         pricing_source,
+        request_msats=request_msats,
+        audio_input_tokens=usage.audio_input_tokens,
+        cached_audio_input_tokens=usage.cached_audio_input_tokens,
+        audio_input_rate=audio_input_rate,
     )
 
 
@@ -666,6 +697,60 @@ def _get_pricing_rates(
     return mspp_1k, mspc_1k, mscr_1k, mscw_1k, source
 
 
+def _get_input_audio_rate(
+    response_data: dict,
+    model_obj: "Model | None",
+    provider_fee: float | None,
+    input_rate: float,
+    pricing_source: str,
+    pricing_dimensions: Mapping[str, str] | None = None,
+) -> float:
+    """Resolve the per-1k-token msats rate for audio input tokens.
+
+    Falls back to ``input_rate`` whenever the model does not declare a positive
+    ``input_audio`` rate.
+    """
+    if pricing_source == "fixed":
+        return input_rate
+
+    from .models import litellm_cost_entry
+
+    response_model = response_data.get("model", "")
+    audio_rate_1k = 0.0
+
+    if model_obj and model_obj.sats_pricing:
+        raw_audio = getattr(model_obj.sats_pricing, "input_audio", 0.0)
+        if isinstance(raw_audio, (int, float)) and not isinstance(raw_audio, bool):
+            audio_sats = float(raw_audio)
+            if not is_usable_rate(audio_sats):
+                return audio_sats
+            if audio_sats > 0.0:
+                audio_rate_1k = audio_sats * 1_000_000.0
+    elif pricing_source == "litellm":
+        pricing_model = (
+            model_obj.forwarded_model_id if model_obj else None
+        ) or response_model
+        pricing = litellm_cost_entry(pricing_model)
+        if pricing is not None:
+            audio_usd = _coerce_usd(pricing.get("input_cost_per_audio_token"))
+            if audio_usd > 0.0:
+                if provider_fee is None:
+                    provider_fee = _resolve_provider_fee(response_model)
+                audio_rate_1k = (
+                    audio_usd * provider_fee * 1_000_000.0 / sats_usd_price()
+                )
+
+    if audio_rate_1k <= 0.0:
+        return input_rate
+
+    multiplier = usage_multiplier(
+        model_obj.usage_multipliers if model_obj else None,
+        pricing_dimensions or {},
+        response_model,
+    )
+    return audio_rate_1k * multiplier
+
+
 def _resolve_provider_fee(model_id: str) -> float:
     """Resolve the provider fee multiplier for the given model id.
 
@@ -805,9 +890,26 @@ def _calculate_from_tokens(
     web_search_msats: float,
     usage_presence: UsageFieldPresence | None = None,
     pricing_source: str = "missing",
+    request_msats: float = 0.0,
+    audio_input_tokens: int = 0,
+    cached_audio_input_tokens: int = 0,
+    audio_input_rate: float | None = None,
 ) -> CostData:
     """Calculate cost from token counts using pricing rates."""
-    calc_input_msats = round(input_tokens / 1000 * input_rate, 3)
+    effective_audio_rate = input_rate if audio_input_rate is None else audio_input_rate
+    safe_cached_audio = min(
+        cached_audio_input_tokens, audio_input_tokens, cache_read_tokens
+    )
+    billable_audio_tokens = min(
+        input_tokens, max(0, audio_input_tokens - safe_cached_audio)
+    )
+    billable_text_tokens = input_tokens - billable_audio_tokens
+
+    calc_input_msats = round(
+        billable_text_tokens / 1000 * input_rate
+        + billable_audio_tokens / 1000 * effective_audio_rate,
+        3,
+    )
     calc_output_msats = round(output_tokens / 1000 * output_rate, 3)
     calc_cache_read_msats = round(cache_read_tokens / 1000 * cache_read_rate, 3)
     calc_cache_write_msats = round(
@@ -821,6 +923,7 @@ def _calculate_from_tokens(
         + calc_cache_read_msats
         + calc_cache_write_msats
         + web_search_msats
+        + request_msats
     )
     total_usd = (token_based_cost / 1000.0) * sats_usd_price()
 
@@ -831,10 +934,12 @@ def _calculate_from_tokens(
             "output_tokens": output_tokens,
             "cache_read_input_tokens": cache_read_tokens,
             "cache_creation_input_tokens": cache_creation_tokens,
+            "audio_input_tokens": billable_audio_tokens,
             "input_cost_msats": calc_input_msats,
             "output_cost_msats": calc_output_msats,
             "cache_read_cost_msats": calc_cache_read_msats,
             "cache_creation_cost_msats": calc_cache_write_msats,
+            "request_fee_msats": request_msats,
             "total_cost_msats": token_based_cost,
             "total_usd": total_usd,
             "model": response_data.get("model", "unknown"),
@@ -854,7 +959,7 @@ def _calculate_from_tokens(
 
     presence = usage_presence if usage_presence is not None else UsageFieldPresence()
     return CostData(
-        base_msats=0,
+        base_msats=int(round(request_msats)),
         input_msats=visible_input_msats,
         output_msats=visible_output_msats,
         total_msats=token_based_cost,
