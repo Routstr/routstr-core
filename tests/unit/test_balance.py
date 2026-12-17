@@ -918,7 +918,9 @@ async def test_apikey_refund_clean_failure_still_restores_balance() -> None:
 
 
 def _deposit_row(token: str = "cashuAtoken", amount: int = 500) -> CashuTransaction:
-    row = _make_cashu_tx(token=token, amount=amount, unit="sat", type="in", request_id=None)
+    row = _make_cashu_tx(
+        token=token, amount=amount, unit="sat", type="in", request_id=None
+    )
     row.source = "apikey"
     return row
 
@@ -965,7 +967,9 @@ async def test_replay_of_another_keys_deposit_still_redeems() -> None:
     row.api_key_hashed_key = "somebody-else"
     session = _session_answering_ledger(row)
 
-    with patch("routstr.balance.credit_balance", AsyncMock(return_value=500_000)) as redeem:
+    with patch(
+        "routstr.balance.credit_balance", AsyncMock(return_value=500_000)
+    ) as redeem:
         body = await topup_wallet_endpoint(
             cashu_token="cashuAtoken", key=key, session=session
         )
@@ -981,7 +985,9 @@ async def test_a_ledger_lookup_failure_does_not_block_a_first_deposit() -> None:
     session = MagicMock()
     session.get = AsyncMock(side_effect=RuntimeError("ledger unavailable"))
 
-    with patch("routstr.balance.credit_balance", AsyncMock(return_value=500_000)) as redeem:
+    with patch(
+        "routstr.balance.credit_balance", AsyncMock(return_value=500_000)
+    ) as redeem:
         body = await topup_wallet_endpoint(
             cashu_token="cashuAtoken", key=key, session=session
         )

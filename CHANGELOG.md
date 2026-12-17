@@ -22,7 +22,8 @@
 - Give a deposit's ledger row a deterministic primary key,
   `sha256("apikey-in\0" + token)`, assigned inside the same transaction that
   moves the balance. Deposits recorded before this change carry a random id and
-  answer `not_seen`; matching them by token would scan the unindexed ledger. The status lookup becomes a primary-key read, and the existing
+  answer `not_seen`; matching them by token would scan the unindexed ledger.
+  The status lookup becomes a primary-key read, and the existing
   duplicate-write guard in that transaction now also makes "one receipt per
   deposit" a database invariant rather than a convention.
 - Replay a deposit instead of failing it. `POST /topup` for a token this key

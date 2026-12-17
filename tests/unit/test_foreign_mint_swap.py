@@ -668,9 +668,7 @@ async def test_swap_in_does_not_replay_another_keys_settlement(
 ) -> None:
     """A token must not be usable to read, or collect, someone else's change."""
     owner = await _make_key(session)
-    stranger = fms.ApiKey(
-        hashed_key="stranger-key", balance=0, refund_currency="sat"
-    )
+    stranger = fms.ApiKey(hashed_key="stranger-key", balance=0, refund_currency="sat")
     session.add(stranger)
     await session.commit()
 
