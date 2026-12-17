@@ -40,7 +40,10 @@ _LITELLM_TIER_KEY_RE = re.compile(
     r"_above_(\d+)k_tokens$"
 )
 
-_DATED_SUFFIX_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+# Snapshot suffixes: OpenAI ``-YYYY-MM-DD``, Anthropic ``-YYYYMMDD``.
+_DATED_SUFFIX_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+# xAI snapshots use ``-MMDD`` (e.g. ``grok-4-0709``).
+_XAI_DATED_SUFFIX_RE = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4})$")
 
 
 class PricingTier(BaseModel):
@@ -198,76 +201,36 @@ def select_pricing_tier(
     return ordered[-1]
 
 
-def has_usable_pricing_tiers(tiers: Sequence[PricingTier] | None) -> bool:
-    """True when ``tiers`` is empty/None or every tier rate is usable."""
-    if not tiers:
-        return True
-    for tier in tiers:
-        if tier.up_to_tokens is not None and (
-            isinstance(tier.up_to_tokens, bool)
-            or not isinstance(tier.up_to_tokens, int)
-            or tier.up_to_tokens <= 0
-        ):
-            return False
-        if not (is_usable_rate(tier.prompt) and is_usable_rate(tier.completion)):
-            return False
-        if tier.input_cache_read is not None and not is_usable_rate(
-            tier.input_cache_read
-        ):
-            return False
-        if tier.input_cache_write is not None and not is_usable_rate(
-            tier.input_cache_write
-        ):
-            return False
-    return True
-
-
 def scale_pricing_tiers(
     tiers: Sequence[PricingTier] | None,
-    factor: float,
+    *,
+    multiplier: float = 1.0,
+    divisor: float = 1.0,
 ) -> list[PricingTier] | None:
-    """Multiply every rate in ``tiers`` by ``factor`` (e.g. provider fee)."""
+    """Return ``tiers`` with every rate set to ``rate * multiplier / divisor``.
+
+    Callers pass ``multiplier=provider_fee`` to apply the fee and
+    ``divisor=sats_to_usd`` to convert USD to sats, mirroring the operations
+    applied to base ``Pricing`` so tier and base rates stay bit-identical.
+    """
     if not tiers:
         return None
+
+    def scale(rate: float) -> float:
+        return float(rate) * multiplier / divisor
+
     return [
         PricingTier(
             up_to_tokens=tier.up_to_tokens,
-            prompt=float(tier.prompt) * factor,
-            completion=float(tier.completion) * factor,
+            prompt=scale(tier.prompt),
+            completion=scale(tier.completion),
             input_cache_read=(
-                float(tier.input_cache_read) * factor
+                scale(tier.input_cache_read)
                 if tier.input_cache_read is not None
                 else None
             ),
             input_cache_write=(
-                float(tier.input_cache_write) * factor
-                if tier.input_cache_write is not None
-                else None
-            ),
-        )
-        for tier in tiers
-    ]
-
-
-def convert_pricing_tiers_to_sats(
-    tiers: Sequence[PricingTier] | None,
-    sats_to_usd: float,
-) -> list[PricingTier] | None:
-    """Convert USD-per-token ``tiers`` to sats-per-token using ``sats_to_usd``."""
-    if not tiers:
-        return None
-    return [
-        PricingTier(
-            up_to_tokens=tier.up_to_tokens,
-            prompt=float(tier.prompt) / sats_to_usd,
-            completion=float(tier.completion) / sats_to_usd,
-            input_cache_read=(
-                float(tier.input_cache_read) / sats_to_usd
-                if tier.input_cache_read is not None
-                else None
-            ),
-            input_cache_write=(
-                float(tier.input_cache_write) / sats_to_usd
+                scale(tier.input_cache_write)
                 if tier.input_cache_write is not None
                 else None
             ),
@@ -286,17 +249,19 @@ def resolve_sats_pricing_tiers(model_obj: "Model | None") -> list[PricingTier] |
     """
     if model_obj is None:
         return None
+    # Callers may pass duck-typed model objects (e.g. ``Mock``) whose missing
+    # attributes are truthy non-sequences; only real tier lists count.
     sats_tiers = getattr(model_obj, "sats_pricing_tiers", None)
-    if sats_tiers:
+    if isinstance(sats_tiers, (list, tuple)) and sats_tiers:
         return list(sats_tiers)
     usd_tiers = getattr(model_obj, "pricing_tiers", None)
-    if not usd_tiers:
+    if not isinstance(usd_tiers, (list, tuple)) or not usd_tiers:
         return None
     try:
         usd_per_sat = sats_usd_price()
         if not is_usable_rate(usd_per_sat) or usd_per_sat <= 0:
             return None
-        return convert_pricing_tiers_to_sats(usd_tiers, usd_per_sat)
+        return scale_pricing_tiers(usd_tiers, divisor=usd_per_sat)
     except Exception:
         return None
 
@@ -496,37 +461,47 @@ def _direct_schedule_rule(
     model_id: str,
     provider_type: str | None,
 ) -> _TierMultiplierRule | None:
-    """Published direct-provider schedule when litellm lacks tier keys."""
+    """Published direct-provider schedule when litellm lacks tier keys.
+
+    Dated snapshot ids (e.g. ``claude-sonnet-4-5-20260101``) resolve to the
+    schedule of their undated base model.
+    """
     bare = model_id.rsplit("/", 1)[-1].lower()
+    dated_suffix_re = (
+        _XAI_DATED_SUFFIX_RE if provider_type == "x-ai" else _DATED_SUFFIX_RE
+    )
+    names = (bare, dated_suffix_re.sub("", bare))
+
     if provider_type == "anthropic":
-        if bare in _ANTHROPIC_200K_EXACT:
+        if any(name in _ANTHROPIC_200K_EXACT for name in names):
             return _ANTHROPIC_SONNET_4_200K
-        if bare in {"claude-haiku-5.5", "claude-haiku-5-5"}:
+        if any(name in {"claude-haiku-5.5", "claude-haiku-5-5"} for name in names):
             return _ANTHROPIC_HAIKU_5_5_100K
         return None
 
     if provider_type == "gemini":
-        if (
-            bare == "gemini-2.5-pro"
-            or bare.startswith("gemini-2.5-pro-preview")
-            or bare == "gemini-pro-latest"
-            or bare.startswith("gemini-3-pro")
-            or bare.startswith("gemini-3.1-pro")
+        if any(
+            name == "gemini-2.5-pro"
+            or name.startswith("gemini-2.5-pro-preview")
+            or name == "gemini-pro-latest"
+            or name.startswith("gemini-3-pro")
+            or name.startswith("gemini-3.1-pro")
+            for name in names
         ):
             return _GEMINI_PRO_200K
         return None
 
     if provider_type in {"openai", "azure"}:
-        undated = _DATED_SUFFIX_RE.sub("", bare)
-        if undated in _OPENAI_272K_BASES:
+        if any(name in _OPENAI_272K_BASES for name in names):
             return _OPENAI_272K
         return None
 
     if provider_type == "x-ai":
-        if bare in _XAI_128K_EXACT:
+        if any(name in _XAI_128K_EXACT for name in names):
             return _XAI_128K
         if any(
-            bare == prefix or bare.startswith(f"{prefix}-")
+            name == prefix or name.startswith(f"{prefix}-")
+            for name in names
             for prefix in _XAI_200K_PREFIXES
         ):
             return _XAI_200K

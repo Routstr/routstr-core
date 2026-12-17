@@ -1,7 +1,6 @@
 import asyncio
 import json
 import random
-from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,7 +16,6 @@ from .pricing_tiers import (
     PricingTier,
     allows_pricing_tiers_backfill,
     backfill_pricing_tiers,
-    convert_pricing_tiers_to_sats,
     scale_pricing_tiers,
 )
 from .rates import BILLABLE_PRICING_FIELDS, coerce_rate, is_usable_rate
@@ -169,25 +167,6 @@ class Model(BaseModel):
         if not value:
             return None
         return value
-
-    def json(self, **kwargs: Any) -> str:
-        exclude = kwargs.get("exclude")
-        extra_exclude: set[str] = set()
-        if not self.pricing_tiers:
-            extra_exclude.add("pricing_tiers")
-        if not self.sats_pricing_tiers:
-            extra_exclude.add("sats_pricing_tiers")
-        if extra_exclude:
-            if exclude is None:
-                kwargs["exclude"] = extra_exclude
-            elif isinstance(exclude, (set, frozenset)):
-                kwargs["exclude"] = set(exclude) | extra_exclude
-            elif isinstance(exclude, dict):
-                merged = dict(exclude)
-                for field_name in extra_exclude:
-                    merged[field_name] = True
-                kwargs["exclude"] = merged
-        return super().json(**kwargs)
 
     def dict(self, **kwargs: object) -> dict:
         data = super().dict(**kwargs)  # type: ignore[arg-type]
@@ -477,7 +456,7 @@ def _build_model_from_row(
         parsed_pricing = Pricing.parse_obj(
             {k: float(v) * provider_fee for k, v in parsed_pricing.dict().items()}
         )
-        pricing_tiers = scale_pricing_tiers(pricing_tiers, provider_fee)
+        pricing_tiers = scale_pricing_tiers(pricing_tiers, multiplier=provider_fee)
     model = Model(
         id=row.id,
         name=row.name,
@@ -691,7 +670,7 @@ def _update_model_sats_pricing(model: Model, sats_to_usd: float) -> Model:
         if (sats.max_cost or 0.0) < min_req_sats:
             sats.max_cost = min_req_sats
 
-        sats_tiers = convert_pricing_tiers_to_sats(model.pricing_tiers, sats_to_usd)
+        sats_tiers = scale_pricing_tiers(model.pricing_tiers, divisor=sats_to_usd)
         return model.copy(
             update={"sats_pricing": sats, "sats_pricing_tiers": sats_tiers}
         )
