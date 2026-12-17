@@ -15,7 +15,6 @@ import pytest
 
 from routstr.payment.image_pricing import per_image_sats
 from routstr.upstream.image_generation import parse_json_body
-from routstr.upstream.reasoning_effort import apply_reasoning_effort
 from routstr.upstream.venice import VeniceUpstreamProvider
 
 
@@ -673,14 +672,19 @@ def _venice_model(capabilities: dict[str, Any]) -> Any:
     return models[0]
 
 
+def _apply(data: dict[str, Any], model: Any) -> bool:
+    return VeniceUpstreamProvider(api_key="sk-test")._apply_reasoning_effort(
+        data, model
+    )
+
+
 @pytest.mark.parametrize(
     "body",
     [
         {},
-        {"thinking": {"type": "disabled"}},
         {"reasoning": {"enabled": False}},
     ],
-    ids=["bare", "thinking-disabled", "reasoning-disabled"],
+    ids=["bare", "reasoning-disabled"],
 )
 def test_requests_that_name_no_effort_reach_venice_unchanged(
     body: dict[str, Any],
@@ -688,7 +692,7 @@ def test_requests_that_name_no_effort_reach_venice_unchanged(
     """Publishing the ladder must not inject an effort or override an off switch."""
     data = {"model": "m", "messages": [{"role": "user", "content": "hi"}], **body}
     expected = {**data}
-    apply_reasoning_effort(data, _venice_model(_ASTRA))
+    _apply(data, _venice_model(_ASTRA))
     assert data == expected
 
 
@@ -702,7 +706,7 @@ def test_none_survives_on_a_ladder_that_offers_it() -> None:
         }
     )
     data = {"model": "m", "reasoning_effort": "none"}
-    assert apply_reasoning_effort(data, model) is False
+    assert _apply(data, model) is False
     assert data["reasoning_effort"] == "none"
 
 
@@ -715,5 +719,42 @@ def test_named_efforts_snap_onto_the_ladder(requested: str, sent: str) -> None:
     ``none`` on a ladder without it (Venice: cannot be disabled) becomes the
     lowest level rather than the default."""
     data = {"model": "m", "reasoning_effort": requested}
-    apply_reasoning_effort(data, _venice_model(_ASTRA))
+    _apply(data, _venice_model(_ASTRA))
     assert data["reasoning_effort"] == sent
+
+
+@pytest.mark.parametrize(
+    ("thinking", "sent"),
+    [
+        ({"type": "disabled"}, {"reasoning": {"enabled": False}}),
+        ({"type": "enabled", "budget_tokens": 1024}, {"reasoning_effort": "high"}),
+        ({"type": "adaptive", "effort": "medium"}, {"reasoning_effort": "medium"}),
+    ],
+    ids=["disabled", "enabled-budget", "adaptive-effort"],
+)
+def test_thinking_is_translated_because_venice_rejects_it(
+    thinking: dict[str, Any], sent: dict[str, Any]
+) -> None:
+    """Venice 400s on ``Unrecognized key(s) in object: 'thinking'``."""
+    data = {"model": "m", "thinking": thinking}
+    assert _apply(data, _venice_model(_ASTRA)) is True
+    assert data == {"model": "m", **sent}
+
+
+def test_disabled_thinking_keeps_reasoning_keys_and_adds_no_effort() -> None:
+    data = {"thinking": {"type": "disabled"}, "reasoning": {"summary": "auto"}}
+    assert _apply(data, _venice_model(_ASTRA)) is True
+    assert data == {"reasoning": {"summary": "auto", "enabled": False}}
+
+
+def test_an_explicit_effort_wins_over_disabled_thinking() -> None:
+    data = {"thinking": {"type": "disabled"}, "reasoning_effort": "medium"}
+    assert _apply(data, _venice_model(_ASTRA)) is True
+    assert data == {"reasoning_effort": "medium"}
+
+
+def test_thinking_is_dropped_for_models_without_a_ladder() -> None:
+    model = _venice_model({"supportsReasoning": True})
+    data = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+    _apply(data, model)
+    assert "thinking" not in data

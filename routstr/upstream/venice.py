@@ -20,7 +20,7 @@ from ..payment.image_pricing import (
 from ..payment.models import Architecture, Model, Pricing, Reasoning, TopProvider
 from . import messages_dispatch
 from .base import BaseUpstreamProvider
-from .reasoning_effort import EFFORT_RANK
+from .reasoning_effort import EFFORT_RANK, apply_reasoning_effort
 from .stream_ownership import aclose_if_needed
 
 if TYPE_CHECKING:
@@ -394,6 +394,32 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
 
     def transform_model_name(self, model_id: str) -> str:
         return model_id.removeprefix("venice/")
+
+    def _apply_reasoning_effort(self, data: dict, model_obj: Model) -> bool:
+        """Venice's chat schema rejects unknown keys, Anthropic ``thinking``
+        included, so it is never forwarded.
+
+        A disabled ``thinking`` with no explicit effort becomes
+        ``reasoning.enabled: false``, the off switch Venice recommends. Venice
+        ignores that switch whenever an effort is sent, so none is added.
+        Any other ``thinking`` has its effort lifted onto ``reasoning_effort``.
+        """
+        thinking = data.get("thinking")
+        reasoning = data.get("reasoning")
+        if (
+            isinstance(thinking, dict)
+            and thinking.get("type") == "disabled"
+            and not thinking.get("effort")
+            and "reasoning_effort" not in data
+            and not (isinstance(reasoning, dict) and reasoning.get("effort"))
+        ):
+            del data["thinking"]
+            data["reasoning"] = {
+                **(reasoning if isinstance(reasoning, dict) else {}),
+                "enabled": False,
+            }
+            return True
+        return apply_reasoning_effort(data, model_obj, drop_thinking=True)
 
     def normalize_image_request_body(self, path: str, body: dict) -> dict:
         quality = body.get("quality")
