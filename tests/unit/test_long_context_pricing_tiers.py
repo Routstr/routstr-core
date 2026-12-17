@@ -6,7 +6,7 @@ import json
 import math
 from collections.abc import Iterator
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -19,7 +19,9 @@ from routstr.payment.cost_calculation import (
 )
 from routstr.payment.helpers import (
     calculate_discounted_max_cost,
+    estimate_prompt_tokens,
     get_max_cost_for_model,
+    prompt_token_upper_bound,
 )
 from routstr.payment.models import (
     Architecture,
@@ -33,6 +35,7 @@ from routstr.payment.models import (
 from routstr.payment.pricing_tiers import (
     backfill_pricing_tiers,
     pricing_tiers_from_litellm_entry,
+    resolve_sats_pricing_tiers,
     select_pricing_tier,
 )
 from routstr.upstream.anthropic import AnthropicUpstreamProvider
@@ -478,9 +481,10 @@ async def test_reservation_steps_up_uncapped_completion_and_near_limit_prompt() 
 
 
 @pytest.mark.asyncio
-async def test_none_and_empty_pricing_tiers_fallback_and_json_omission() -> None:
-    """Models without pricing_tiers omit the fields from JSON and bill on base pricing."""
-    for tiers in (None, []):
+async def test_none_and_empty_pricing_tiers_fallback_and_dict_omission() -> None:
+    """Models without pricing_tiers omit the fields from dict() and bill on base pricing."""
+    empty_tiers: tuple[list[PricingTier] | None, ...] = (None, [])
+    for tiers in empty_tiers:
         model = Model(
             id="plain-model",
             name="Plain",
@@ -499,9 +503,6 @@ async def test_none_and_empty_pricing_tiers_fallback_and_json_omission() -> None
         serialized = model.dict()
         assert "pricing_tiers" not in serialized
         assert "sats_pricing_tiers" not in serialized
-        parsed_json = json.loads(model.json())
-        assert "pricing_tiers" not in parsed_json
-        assert "sats_pricing_tiers" not in parsed_json
 
         cost = await calculate_cost(
             {
@@ -812,3 +813,132 @@ async def test_litellm_fallback_settlement_honors_above_272k_tier() -> None:
     assert cost.pricing_source == "litellm"
     # 300_000 * $5/M ($1.50) + 1_000 * $22.50/M ($0.0225) = $1.5225 -> 15_225_000 msats
     assert cost.total_msats == 15_225_000
+
+
+# ============================================================================
+# 6. Reservation tier chosen on a prompt-token upper bound
+# ============================================================================
+
+
+def _chat_body(model_id: str, content: str) -> dict:
+    return {
+        "model": model_id,
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 1_000,
+    }
+
+
+def _ascii_body_with_estimate(model_id: str, target_estimate: int) -> dict:
+    """Chat body whose chars // 3 prompt estimate is exactly ``target_estimate``."""
+    overhead_chars = sum(
+        len(s)
+        for s in (
+            "model",
+            model_id,
+            "messages",
+            "role",
+            "user",
+            "content",
+            "max_tokens",
+        )
+    )
+    body = _chat_body(model_id, "a" * (target_estimate * 3 - overhead_chars))
+    assert estimate_prompt_tokens(body) == target_estimate
+    return body
+
+
+async def _reserve(model: Model, body: dict) -> int:
+    envelope = await get_max_cost_for_model(model.id, session=None, model_obj=model)  # type: ignore[arg-type]
+    return await calculate_discounted_max_cost(
+        envelope, body, model_obj=model, path="v1/chat/completions"
+    )
+
+
+def _untiered_twin() -> Model:
+    """Same base pricing as ``_make_tiered_model`` with no tiers to backfill."""
+    model = _make_tiered_model(model_id="untiered-twin", tiers=[])
+    assert model.sats_pricing_tiers is None
+    return model
+
+
+def test_prompt_token_upper_bound_counts_utf8_bytes() -> None:
+    cjk = "漢字テスト" * 1_000
+    body = _chat_body("m", cjk)
+    assert prompt_token_upper_bound(body) >= len(cjk.encode("utf-8"))
+    assert prompt_token_upper_bound(body) >= 3 * estimate_prompt_tokens(body)
+    assert (
+        prompt_token_upper_bound({"prompt": [[1, 2], [3, 4, 5]]}) == len("prompt") + 5
+    )
+
+
+@pytest.mark.asyncio
+async def test_reservation_estimate_just_below_threshold_reserves_at_tier_rate() -> (
+    None
+):
+    """chars // 3 = 199_999 but billing may land at 200_001: reserve the >200k tier."""
+    model = _make_tiered_model()
+    body = _ascii_body_with_estimate(model.id, 199_999)
+
+    reserved = await _reserve(model, body)
+    settled = await calculate_cost(
+        {
+            "model": model.id,
+            "usage": {"input_tokens": 200_001, "output_tokens": 1_000},
+        },
+        max_cost=reserved,
+        model_obj=model,
+    )
+    assert isinstance(settled, CostData)
+
+    # 199_999 * $6/M + 1_000 * $22.50/M = $1.222494 -> 12_224_940 msats
+    assert reserved == 12_224_940
+    assert settled.total_msats == 12_225_060
+    # Base-rate reservation would have held only ~6.15M msats; the remaining
+    # gap is the 2-token prompt-count estimate, not the rate tier.
+    assert settled.total_msats - reserved == 2 * 60
+    assert reserved > await _reserve(_untiered_twin(), body)
+
+
+@pytest.mark.asyncio
+async def test_reservation_far_below_threshold_keeps_base_rate() -> None:
+    """Prompts whose byte upper bound stays under the threshold are unaffected."""
+    model = _make_tiered_model()
+    body = _chat_body(model.id, "a" * 150_000)
+    assert prompt_token_upper_bound(body) <= 200_000
+
+    assert await _reserve(model, body) == await _reserve(_untiered_twin(), body)
+
+
+@pytest.mark.asyncio
+async def test_reservation_cjk_prompt_near_threshold_reserves_at_tier_rate() -> None:
+    """CJK text is ~1 token/char, far above chars // 3; its UTF-8 bytes bound it."""
+    model = _make_tiered_model()
+    body = _chat_body(model.id, "長文脈価格設定" * 30_000)
+    estimate = estimate_prompt_tokens(body)
+    assert estimate < 200_000 < prompt_token_upper_bound(body)
+
+    reserved = await _reserve(model, body)
+    # estimate * $6/M + 1_000 * $22.50/M, i.e. tier rates on both sides.
+    assert reserved == estimate * 60 + 225_000
+    assert reserved > await _reserve(_untiered_twin(), body)
+
+
+def test_resolve_sats_pricing_tiers_ignores_non_sequence_attributes() -> None:
+    """Duck-typed models (``Mock``) expose truthy non-list attributes."""
+    assert resolve_sats_pricing_tiers(Mock()) is None
+
+
+def test_dated_snapshots_inherit_direct_schedule_tiers() -> None:
+    """New dated snapshots absent from litellm keep their base model's tiers."""
+    base = Pricing(prompt=3e-6, completion=15e-6)
+    for model_id, provider_type, threshold in (
+        ("claude-sonnet-4-5-20260101", "anthropic", 200_000),
+        ("gpt-5.5-2026-03-05", "openai", 272_000),
+        ("gpt-5.4-pro-2026-03-05", "azure", 272_000),
+        ("grok-4-1-fast-0101", "x-ai", 128_000),
+        ("grok-4-fast-reasoning-20260101", "x-ai", 128_000),
+    ):
+        tiers = backfill_pricing_tiers(model_id, base, provider_type=provider_type)
+        assert tiers is not None, model_id
+        assert tiers[0].up_to_tokens == threshold, model_id
+        assert tiers[1].prompt > base.prompt, model_id

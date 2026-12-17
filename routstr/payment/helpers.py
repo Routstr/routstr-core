@@ -347,9 +347,18 @@ async def calculate_discounted_max_cost(
         )
 
     # Whole-request long-context tiering switches prompt and completion rates
-    # together once total prompt tokens cross the tier threshold.
-    active_tier = select_pricing_tier(
-        resolve_sats_pricing_tiers(model_obj), prompt_tokens
+    # together once total prompt tokens cross the tier threshold. Settlement
+    # picks the tier from billed tokens, so pick the reservation tier from an
+    # upper bound: a prompt that could cross a threshold reserves at the
+    # higher tier instead of under-reserving.
+    pricing_tiers = resolve_sats_pricing_tiers(model_obj)
+    active_tier = (
+        select_pricing_tier(
+            pricing_tiers,
+            max(prompt_tokens, prompt_token_upper_bound(body) + image_tokens),
+        )
+        if pricing_tiers
+        else None
     )
     prompt_rate = (
         active_tier.prompt if active_tier is not None else model_pricing.prompt
@@ -631,6 +640,35 @@ def estimate_prompt_tokens(body: dict) -> int:
     """
     return (
         _sum_string_chars(body) // 3
+        + _count_prompt_token_ids(body.get("prompt"))
+        + _count_prompt_token_ids(body.get("input"))
+    )
+
+
+def _sum_string_utf8_bytes(node: Any) -> int:
+    """Like ``_sum_string_chars`` but counts UTF-8 bytes."""
+    if isinstance(node, str):
+        return len(node.encode("utf-8", errors="surrogatepass"))
+    if isinstance(node, dict):
+        return sum(
+            len(str(key).encode("utf-8", errors="surrogatepass"))
+            + _sum_string_utf8_bytes(value)
+            for key, value in node.items()
+        )
+    if isinstance(node, list):
+        return sum(_sum_string_utf8_bytes(item) for item in node)
+    return 0
+
+
+def prompt_token_upper_bound(body: dict) -> int:
+    """Upper bound on text prompt tokens for the whole provider-bound body.
+
+    Byte-level BPE and byte-fallback tokenizers never emit more than one token
+    per UTF-8 byte, so unlike ``estimate_prompt_tokens`` (chars // 3, which
+    undercounts CJK and code) this cannot fall below the billed prompt.
+    """
+    return (
+        _sum_string_utf8_bytes(body)
         + _count_prompt_token_ids(body.get("prompt"))
         + _count_prompt_token_ids(body.get("input"))
     )
