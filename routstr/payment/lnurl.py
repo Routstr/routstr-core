@@ -7,7 +7,6 @@ import math
 import socket
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict
 
@@ -70,48 +69,14 @@ _MAX_LNURL_RESPONSE_BYTES = 64 * 1024
 _NON_PUBLIC_HOST_SUFFIXES = (".localhost", ".local", ".internal")
 
 
-@dataclass(frozen=True)
-class LNURLInvoicePolicy:
-    default_retry_delay: float = 11
-    max_retry_delay: float = 30
-    max_retries: int = 1
-    min_request_interval: float = 0
+# LNURL servers may rate-limit invoices without Retry-After (Minibits: ~1/10s).
+_INVOICE_RETRY_DELAY = 11.0
+# Payouts hold the wallet lock; never block it longer than this.
+_MAX_INVOICE_RETRY_DELAY = 30.0
 
-
-_DEFAULT_INVOICE_POLICY = LNURLInvoicePolicy()
-_INVOICE_POLICY_OVERRIDES = {
-    "minibits.cash": LNURLInvoicePolicy(min_request_interval=11),
-}
-_INVOICE_REQUEST_LOCKS: dict[str, asyncio.Lock] = {}
-_INVOICE_LAST_REQUEST: dict[str, float] = {}
-
-
-def _invoice_policy_for_host(host: str) -> LNURLInvoicePolicy:
-    host = host.rstrip(".").lower()
-    for suffix, policy in _INVOICE_POLICY_OVERRIDES.items():
-        if host == suffix or host.endswith(f".{suffix}"):
-            return policy
-    return _DEFAULT_INVOICE_POLICY
-
-
-async def _space_invoice_request(
-    host: str, policy: LNURLInvoicePolicy, delay: float
-) -> None:
-    lock = _INVOICE_REQUEST_LOCKS.setdefault(host, asyncio.Lock())
-    async with lock:
-        now = time.monotonic()
-        last_request = _INVOICE_LAST_REQUEST.get(host)
-        spacing = (
-            max(0.0, last_request + policy.min_request_interval - now)
-            if last_request is not None
-            else 0.0
-        )
-        wait = max(delay, spacing)
-        if wait > policy.max_retry_delay:
-            raise LNURLError("LNURL invoice request delay exceeds the allowed maximum")
-        if wait > 0:
-            await asyncio.sleep(wait)
-        _INVOICE_LAST_REQUEST[host] = time.monotonic()
+# Last melt quote per mint as (amount, fee_reserve), to size the next invoice
+# so a payout normally needs a single invoice request.
+_LAST_MELT_FEE_RESERVE: dict[str, tuple[int, int]] = {}
 
 
 async def _require_public_https_destination(url: httpx.URL) -> None:
@@ -305,7 +270,7 @@ async def get_lnurl_data(lnurl: str) -> LNURLData:
     )
 
 
-def _invoice_retry_delay(headers: httpx.Headers, policy: LNURLInvoicePolicy) -> float:
+def _invoice_retry_delay(headers: httpx.Headers) -> float:
     delay = parse_retry_after(headers)
     if delay is not None and math.isfinite(delay) and delay >= 0:
         return delay
@@ -316,7 +281,7 @@ def _invoice_retry_delay(headers: httpx.Headers, policy: LNURLInvoicePolicy) -> 
                 return max(0.0, retry_at.timestamp() - time.time())
         except (TypeError, ValueError, OverflowError, OSError):
             pass
-    return policy.default_retry_delay
+    return _INVOICE_RETRY_DELAY
 
 
 async def get_lnurl_invoice(
@@ -337,24 +302,15 @@ async def get_lnurl_invoice(
     """
     params = {"amount": amount_msat}
     try:
-        host = (httpx.URL(callback_url).host or "").rstrip(".").lower()
-    except httpx.InvalidURL:
-        host = ""
-    policy = _invoice_policy_for_host(host)
-    retry_delay = 0.0
-
-    for attempt in range(policy.max_retries + 1):
-        await _space_invoice_request(host, policy, retry_delay)
-        try:
-            invoice_data = await _fetch_lnurl_json(callback_url, params=params)
-            break
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 429 or attempt >= policy.max_retries:
-                raise
-            retry_delay = _invoice_retry_delay(exc.response.headers, policy)
-            # Payouts hold the wallet lock; don't retry early or block it indefinitely.
-            if retry_delay > policy.max_retry_delay:
-                raise
+        invoice_data = await _fetch_lnurl_json(callback_url, params=params)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 429:
+            raise
+        retry_delay = _invoice_retry_delay(exc.response.headers)
+        if retry_delay > _MAX_INVOICE_RETRY_DELAY:
+            raise
+        await asyncio.sleep(retry_delay)
+        invoice_data = await _fetch_lnurl_json(callback_url, params=params)
 
     if not isinstance(invoice_data.get("pr"), str):
         raise LNURLError("LNURL callback returned no invoice")
@@ -399,6 +355,29 @@ def _select_melt_proofs(
             # Covered but over budget; more proofs only raise input fees.
             break
     return None, max(1, required - min(selected_amount, gross_budget))
+
+
+def _estimate_payable_amount(wallet: Wallet, proofs: list[Proof], budget: int) -> int:
+    """Estimate the largest payable amount before the first invoice request.
+
+    Input fees are exact for the largest-first selection; the fee reserve is
+    scaled from this mint's last quote. The quote loop still corrects misses.
+    """
+    selected: list[Proof] = []
+    selected_amount = 0
+    for proof in sorted(proofs, key=lambda item: item.amount, reverse=True):
+        if getattr(proof, "reserved", False) is True:
+            continue
+        selected.append(proof)
+        selected_amount += proof.amount
+        if selected_amount >= budget:
+            break
+    input_fees = int(wallet.get_fees_for_proofs(selected)) if selected else 0
+    reserve = 0
+    if last := _LAST_MELT_FEE_RESERVE.get(str(wallet.url)):
+        quoted_amount, fee_reserve = last
+        reserve = math.ceil(fee_reserve * budget / quoted_amount)
+    return budget - input_fees - reserve
 
 
 async def raw_send_to_lnurl(
@@ -456,7 +435,9 @@ async def raw_send_to_lnurl(
             f"({min_sendable_sat} - {max_sendable_sat} {unit})"
         )
 
-    final_amount = amount_msat
+    estimate = _estimate_payable_amount(wallet, proofs, amount)
+    estimate_msat = estimate * 1000 if unit == "sat" else (estimate // 1000) * 1000
+    final_amount = max(lnurl_data["min_sendable"], min(amount_msat, estimate_msat))
 
     selected_proofs: list[Proof] | None = None
     # Find the largest amount covered by the budget after reserve and input fees.
@@ -480,6 +461,11 @@ async def raw_send_to_lnurl(
             raise LNURLError(
                 f"LNURL invoice amount does not match the requested amount "
                 f"(quoted {quoted_amount} {unit}, expected {expected_amount} {unit})"
+            )
+        if quoted_amount > 0:
+            _LAST_MELT_FEE_RESERVE[str(wallet.url)] = (
+                quoted_amount,
+                int(melt_quote_resp.fee_reserve),
             )
 
         selected_proofs, shortfall = _select_melt_proofs(
