@@ -3,8 +3,12 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import math
 import socket
+import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict
 
 import httpx
@@ -16,6 +20,7 @@ from ..cashu_compat import install_cashu_httpx_shim, install_cashu_mint_compat
 from ..mint import (
     is_mint_rate_limited,
     is_mint_transport_error,
+    parse_retry_after,
     run_mint_operation,
 )
 
@@ -63,6 +68,50 @@ class MeltUnpaidError(LNURLError):
 _MAX_LNURL_REDIRECTS = 3
 _MAX_LNURL_RESPONSE_BYTES = 64 * 1024
 _NON_PUBLIC_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+@dataclass(frozen=True)
+class LNURLInvoicePolicy:
+    default_retry_delay: float = 11
+    max_retry_delay: float = 30
+    max_retries: int = 1
+    min_request_interval: float = 0
+
+
+_DEFAULT_INVOICE_POLICY = LNURLInvoicePolicy()
+_INVOICE_POLICY_OVERRIDES = {
+    "minibits.cash": LNURLInvoicePolicy(min_request_interval=11),
+}
+_INVOICE_REQUEST_LOCKS: dict[str, asyncio.Lock] = {}
+_INVOICE_LAST_REQUEST: dict[str, float] = {}
+
+
+def _invoice_policy_for_host(host: str) -> LNURLInvoicePolicy:
+    host = host.rstrip(".").lower()
+    for suffix, policy in _INVOICE_POLICY_OVERRIDES.items():
+        if host == suffix or host.endswith(f".{suffix}"):
+            return policy
+    return _DEFAULT_INVOICE_POLICY
+
+
+async def _space_invoice_request(
+    host: str, policy: LNURLInvoicePolicy, delay: float
+) -> None:
+    lock = _INVOICE_REQUEST_LOCKS.setdefault(host, asyncio.Lock())
+    async with lock:
+        now = time.monotonic()
+        last_request = _INVOICE_LAST_REQUEST.get(host)
+        spacing = (
+            max(0.0, last_request + policy.min_request_interval - now)
+            if last_request is not None
+            else 0.0
+        )
+        wait = max(delay, spacing)
+        if wait > policy.max_retry_delay:
+            raise LNURLError("LNURL invoice request delay exceeds the allowed maximum")
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _INVOICE_LAST_REQUEST[host] = time.monotonic()
 
 
 async def _require_public_https_destination(url: httpx.URL) -> None:
@@ -256,6 +305,20 @@ async def get_lnurl_data(lnurl: str) -> LNURLData:
     )
 
 
+def _invoice_retry_delay(headers: httpx.Headers, policy: LNURLInvoicePolicy) -> float:
+    delay = parse_retry_after(headers)
+    if delay is not None and math.isfinite(delay) and delay >= 0:
+        return delay
+    if raw := headers.get("Retry-After"):
+        try:
+            retry_at = parsedate_to_datetime(raw)
+            if retry_at.tzinfo is not None:
+                return max(0.0, retry_at.timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    return policy.default_retry_delay
+
+
 async def get_lnurl_invoice(
     callback_url: str, amount_msat: int
 ) -> tuple[str, dict[str, object]]:
@@ -272,7 +335,26 @@ async def get_lnurl_invoice(
         LNURLError: If the response is invalid
         httpx.HTTPError: If the HTTP request fails
     """
-    invoice_data = await _fetch_lnurl_json(callback_url, params={"amount": amount_msat})
+    params = {"amount": amount_msat}
+    try:
+        host = (httpx.URL(callback_url).host or "").rstrip(".").lower()
+    except httpx.InvalidURL:
+        host = ""
+    policy = _invoice_policy_for_host(host)
+    retry_delay = 0.0
+
+    for attempt in range(policy.max_retries + 1):
+        await _space_invoice_request(host, policy, retry_delay)
+        try:
+            invoice_data = await _fetch_lnurl_json(callback_url, params=params)
+            break
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 429 or attempt >= policy.max_retries:
+                raise
+            retry_delay = _invoice_retry_delay(exc.response.headers, policy)
+            # Payouts hold the wallet lock; don't retry early or block it indefinitely.
+            if retry_delay > policy.max_retry_delay:
+                raise
 
     if not isinstance(invoice_data.get("pr"), str):
         raise LNURLError("LNURL callback returned no invoice")

@@ -32,6 +32,12 @@ LNURL_DATA = {
 EXPECTED_QUOTE_SAT = 999
 
 
+@pytest.fixture(autouse=True)
+def _reset_invoice_rate_limits() -> None:
+    lnurl_module._INVOICE_REQUEST_LOCKS.clear()
+    lnurl_module._INVOICE_LAST_REQUEST.clear()
+
+
 def _wallet(
     quote_amount: int | None = None,
 ) -> tuple[MagicMock, list[MagicMock]]:
@@ -197,6 +203,165 @@ async def test_raw_send_to_lnurl_requotes_for_exact_input_fees_without_recursion
     selected = wallet.melt.await_args.kwargs["proofs"]
     assert sum(proof.amount for proof in selected) == 500
     assert 485 + 10 + wallet.get_fees_for_proofs(selected) == 500
+
+
+@pytest.mark.asyncio
+async def test_raw_send_to_lnurl_retries_rate_limited_fee_adjusted_invoice() -> None:
+    wallet, proofs = _wallet()
+    amounts: list[str] = []
+    sleep = AsyncMock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        amounts.append(request.url.params["amount"])
+        if len(amounts) == 2:
+            return httpx.Response(429)
+        if len(amounts) == 3:
+            sleep.assert_awaited_once_with(11)
+        return httpx.Response(200, json={"pr": f"invoice-{len(amounts)}"})
+
+    with (
+        patch.object(lnurl_module, "get_lnurl_data", return_value=LNURL_DATA),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        patch.object(lnurl_module.asyncio, "sleep", sleep),
+        _mock_client(handler),
+    ):
+        paid = await raw_send_to_lnurl(
+            wallet, proofs, "owner@ln.tld", "sat", amount=1000
+        )
+
+    assert amounts == ["1000000", "999000", "999000"]
+    assert paid == 999_000
+    assert wallet.melt_quote.await_count == 2
+    wallet.melt.assert_awaited_once()
+    assert wallet.melt.await_args.kwargs["invoice"] == "invoice-3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "retry_after", "delay"),
+    [
+        (429, None, 11),
+        (429, "3", 3),
+        (429, "30", 30),
+        (429, "31", None),
+        (429, "Thu, 01 Jan 1970 00:01:57 GMT", 17),
+        (429, "invalid", 11),
+        (429, "-1", 11),
+        (429, "NaN", 11),
+        (500, "3", None),
+    ],
+)
+async def test_get_lnurl_invoice_limits_retries(
+    status: int, retry_after: str | None, delay: int | None
+) -> None:
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+    handler = MagicMock(side_effect=lambda _: httpx.Response(status, headers=headers))
+    with (
+        patch.object(lnurl_module.time, "time", return_value=100),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        patch.object(lnurl_module.asyncio, "sleep", AsyncMock()) as sleep,
+        _mock_client(handler),
+        pytest.raises(httpx.HTTPStatusError) as exc,
+    ):
+        await get_lnurl_invoice("https://ln.tld/cb", 1000)
+
+    assert exc.value.response.status_code == status
+    if delay is None:
+        assert handler.call_count == 1
+        sleep.assert_not_awaited()
+    else:
+        assert handler.call_count == 2
+        sleep.assert_awaited_once_with(delay)
+
+
+def test_lnurl_invoice_policy_lookup() -> None:
+    minibits = lnurl_module._INVOICE_POLICY_OVERRIDES["minibits.cash"]
+
+    assert lnurl_module._invoice_policy_for_host("minibits.cash") is minibits
+    assert lnurl_module._invoice_policy_for_host("pay.minibits.cash") is minibits
+    assert (
+        lnurl_module._invoice_policy_for_host("notminibits.cash")
+        is lnurl_module._DEFAULT_INVOICE_POLICY
+    )
+    assert (
+        lnurl_module._invoice_policy_for_host("unknown.example")
+        is lnurl_module._DEFAULT_INVOICE_POLICY
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_lnurl_invoice_spaces_minibits_requests_per_host() -> None:
+    handler = MagicMock(return_value=httpx.Response(200, json={"pr": "invoice"}))
+    sleep = AsyncMock()
+
+    with (
+        patch.object(lnurl_module.time, "monotonic", return_value=100),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        patch.object(lnurl_module.asyncio, "sleep", sleep),
+        _mock_client(handler),
+    ):
+        await get_lnurl_invoice("https://pay.minibits.cash/cb", 1000)
+        await get_lnurl_invoice("https://pay.minibits.cash/cb", 1000)
+        await get_lnurl_invoice("https://other.example/cb", 1000)
+
+    sleep.assert_awaited_once_with(11)
+    assert handler.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_get_lnurl_invoice_respects_policy_max_retries() -> None:
+    policy = lnurl_module.LNURLInvoicePolicy(default_retry_delay=0, max_retries=2)
+    handler = MagicMock(return_value=httpx.Response(429))
+
+    with (
+        patch.dict(lnurl_module._INVOICE_POLICY_OVERRIDES, {"retry.test": policy}),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        patch.object(lnurl_module.asyncio, "sleep", AsyncMock()) as sleep,
+        _mock_client(handler),
+        pytest.raises(httpx.HTTPStatusError),
+    ):
+        await get_lnurl_invoice("https://retry.test/cb", 1000)
+
+    assert handler.call_count == 3
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_lnurl_invoice_rejects_delay_over_policy_maximum() -> None:
+    policy = lnurl_module.LNURLInvoicePolicy(max_retry_delay=5)
+    handler = MagicMock(return_value=httpx.Response(429, headers={"Retry-After": "6"}))
+
+    with (
+        patch.dict(lnurl_module._INVOICE_POLICY_OVERRIDES, {"limited.test": policy}),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        patch.object(lnurl_module.asyncio, "sleep", AsyncMock()) as sleep,
+        _mock_client(handler),
+        pytest.raises(httpx.HTTPStatusError),
+    ):
+        await get_lnurl_invoice("https://limited.test/cb", 1000)
+
+    assert handler.call_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_lnurl_invoice_rejects_spacing_over_policy_maximum() -> None:
+    policy = lnurl_module.LNURLInvoicePolicy(max_retry_delay=5, min_request_interval=6)
+    handler = MagicMock(return_value=httpx.Response(200, json={"pr": "invoice"}))
+
+    with (
+        patch.dict(lnurl_module._INVOICE_POLICY_OVERRIDES, {"slow.test": policy}),
+        patch.object(lnurl_module.time, "monotonic", return_value=100),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        patch.object(lnurl_module.asyncio, "sleep", AsyncMock()) as sleep,
+        _mock_client(handler),
+    ):
+        await get_lnurl_invoice("https://slow.test/cb", 1000)
+        with pytest.raises(LNURLError, match="delay"):
+            await get_lnurl_invoice("https://slow.test/cb", 1000)
+
+    assert handler.call_count == 1
+    sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio
