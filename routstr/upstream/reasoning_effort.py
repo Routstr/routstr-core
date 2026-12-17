@@ -209,7 +209,15 @@ def apply_reasoning_effort(
 
     existing = data.get("reasoning")
     if isinstance(existing, dict):
-        if existing.get("effort") != resolved:
+        # ``{"enabled": false}`` is an off switch on a model that allows one;
+        # adding an effort next to it asks the upstream to reason again.
+        if (
+            existing.get("enabled") is False
+            and "effort" not in existing
+            and not (reasoning_meta and reasoning_meta.mandatory)
+        ):
+            pass
+        elif existing.get("effort") != resolved:
             data["reasoning"] = {**existing, "effort": resolved}
             changed = True
     elif reasoning_meta and reasoning_meta.mandatory and "reasoning_effort" not in data:

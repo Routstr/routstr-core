@@ -297,6 +297,31 @@ def test_apply_injects_default_when_mandatory() -> None:
     assert data["reasoning_effort"] == "high"
 
 
+def test_apply_leaves_reasoning_disabled_without_an_effort() -> None:
+    data: dict[str, Any] = {"reasoning": {"enabled": False}}
+    assert apply_reasoning_effort(data, _model(reasoning=SOL_REASONING)) is False
+    assert data == {"reasoning": {"enabled": False}}
+
+
+def test_apply_still_maps_an_effort_sent_with_reasoning_disabled() -> None:
+    data: dict[str, Any] = {"reasoning": {"enabled": False, "effort": "minimal"}}
+    assert apply_reasoning_effort(data, _model(reasoning=SOL_REASONING)) is True
+    assert data == {"reasoning": {"enabled": False, "effort": "low"}}
+
+
+def test_apply_forces_an_effort_past_reasoning_disabled_when_mandatory() -> None:
+    data: dict[str, Any] = {"reasoning": {"enabled": False}}
+    model = _model(
+        reasoning={
+            "mandatory": True,
+            "supported_efforts": ["high", "low"],
+            "default_effort": "high",
+        }
+    )
+    assert apply_reasoning_effort(data, model) is True
+    assert data == {"reasoning": {"enabled": False, "effort": "high"}}
+
+
 def test_fee_apply_preserves_reasoning() -> None:
     provider = GenericUpstreamProvider(
         base_url="https://openrouter.ai/api/v1", provider_fee=1.1

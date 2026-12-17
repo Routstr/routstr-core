@@ -15,6 +15,7 @@ import pytest
 
 from routstr.payment.image_pricing import per_image_sats
 from routstr.upstream.image_generation import parse_json_body
+from routstr.upstream.reasoning_effort import apply_reasoning_effort
 from routstr.upstream.venice import VeniceUpstreamProvider
 
 
@@ -497,7 +498,7 @@ def _reasoning_of(capabilities: dict[str, Any]) -> Any:
 
 
 def test_effort_options_become_the_published_allowlist() -> None:
-    """GPT-6.3 Astra's Venice flags: a ladder with no ``none``, so mandatory."""
+    """GPT-6.3 Astra's Venice flags: a ladder with no ``none``."""
     reasoning = _reasoning_of(
         {
             "supportsReasoning": True,
@@ -507,14 +508,14 @@ def test_effort_options_become_the_published_allowlist() -> None:
         }
     )
     assert reasoning is not None
-    # Highest-first, the order OpenRouter publishes and the fallback uses.
+    # Highest-first, the order OpenRouter publishes.
     assert reasoning.supported_efforts == ["max", "xhigh", "high", "medium", "low"]
-    assert reasoning.mandatory is True
+    assert reasoning.mandatory is None
     assert reasoning.default_enabled is True
     assert reasoning.default_effort == "high"
 
 
-def test_a_ladder_offering_none_is_not_mandatory() -> None:
+def test_a_ladder_offering_none_keeps_it() -> None:
     reasoning = _reasoning_of(
         {
             "supportsReasoning": True,
@@ -525,7 +526,7 @@ def test_a_ladder_offering_none_is_not_mandatory() -> None:
     )
     assert reasoning is not None
     assert reasoning.supported_efforts == ["high", "medium", "low", "none"]
-    assert reasoning.mandatory is False
+    assert reasoning.mandatory is None
     assert reasoning.default_enabled is True
     assert reasoning.default_effort == "medium"
 
@@ -560,7 +561,8 @@ def test_a_default_outside_the_ladder_is_not_advertised() -> None:
     assert reasoning is not None
     assert reasoning.supported_efforts == ["high", "low"]
     assert reasoning.default_effort is None
-    assert reasoning.mandatory is True
+    assert reasoning.default_enabled is None
+    assert reasoning.mandatory is None
 
 
 def test_unknown_and_non_string_effort_options_are_ignored() -> None:
@@ -575,3 +577,143 @@ def test_unknown_and_non_string_effort_options_are_ignored() -> None:
     assert reasoning is not None
     assert reasoning.supported_efforts == ["high", "low"]
     assert reasoning.default_effort == "high"
+
+
+_ASTRA = {
+    "supportsReasoning": True,
+    "supportsReasoningEffort": True,
+    "reasoningEffortOptions": ["low", "medium", "high", "xhigh", "max"],
+    "defaultReasoningEffort": "high",
+}
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        None,
+        "reasoning",
+        {
+            "supportsReasoning": False,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["low", "high"],
+        },
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": False,
+            "reasoningEffortOptions": ["low", "high"],
+        },
+        {"supportsReasoning": True, "supportsReasoningEffort": True},
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": [],
+        },
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": "low,high",
+        },
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["none"],
+            "defaultReasoningEffort": "none",
+        },
+    ],
+    ids=[
+        "capabilities-none",
+        "capabilities-not-a-dict",
+        "not-reasoning-with-ladder",
+        "effort-unsupported-with-stale-ladder",
+        "no-ladder",
+        "empty-ladder",
+        "ladder-not-a-list",
+        "ladder-only-none",
+    ],
+)
+def test_capabilities_without_a_usable_ladder_publish_nothing(
+    capabilities: Any,
+) -> None:
+    assert _reasoning_of(capabilities) is None
+
+
+def test_a_default_of_none_is_off_by_default() -> None:
+    reasoning = _reasoning_of(
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["none", "minimal", "low", "high"],
+            "defaultReasoningEffort": "none",
+        }
+    )
+    assert reasoning is not None
+    assert reasoning.supported_efforts == ["high", "low", "minimal", "none"]
+    assert reasoning.default_effort == "none"
+    assert reasoning.default_enabled is False
+
+
+def test_a_ladder_without_a_default_leaves_default_unset() -> None:
+    reasoning = _reasoning_of(
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["minimal", "low"],
+        }
+    )
+    assert reasoning is not None
+    assert reasoning.supported_efforts == ["low", "minimal"]
+    assert reasoning.default_effort is None
+    assert reasoning.default_enabled is None
+
+
+def _venice_model(capabilities: dict[str, Any]) -> Any:
+    models, _ = _fetch(
+        {"object": "list", "data": [_capability_entry("m", capabilities)]}
+    )
+    return models[0]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"thinking": {"type": "disabled"}},
+        {"reasoning": {"enabled": False}},
+    ],
+    ids=["bare", "thinking-disabled", "reasoning-disabled"],
+)
+def test_requests_that_name_no_effort_reach_venice_unchanged(
+    body: dict[str, Any],
+) -> None:
+    """Publishing the ladder must not inject an effort or override an off switch."""
+    data = {"model": "m", "messages": [{"role": "user", "content": "hi"}], **body}
+    expected = {**data}
+    apply_reasoning_effort(data, _venice_model(_ASTRA))
+    assert data == expected
+
+
+def test_none_survives_on_a_ladder_that_offers_it() -> None:
+    model = _venice_model(
+        {
+            "supportsReasoning": True,
+            "supportsReasoningEffort": True,
+            "reasoningEffortOptions": ["none", "low", "medium", "high"],
+            "defaultReasoningEffort": "medium",
+        }
+    )
+    data = {"model": "m", "reasoning_effort": "none"}
+    assert apply_reasoning_effort(data, model) is False
+    assert data["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize(
+    ("requested", "sent"),
+    [("high", "high"), ("minimal", "low"), ("none", "low"), ("ultra", "high")],
+)
+def test_named_efforts_snap_onto_the_ladder(requested: str, sent: str) -> None:
+    """Out-of-ladder values snap to the nearest level instead of a Venice 400;
+    ``none`` on a ladder without it (Venice: cannot be disabled) becomes the
+    lowest level rather than the default."""
+    data = {"model": "m", "reasoning_effort": requested}
+    apply_reasoning_effort(data, _venice_model(_ASTRA))
+    assert data["reasoning_effort"] == sent

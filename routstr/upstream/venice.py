@@ -304,18 +304,25 @@ def _reasoning(capabilities: Any) -> Reasoning | None:
     ``reasoningEffortOptions`` and the level it runs when a request names none
     in ``defaultReasoningEffort``. Those values are the same vocabulary
     ``routstr.upstream.reasoning_effort`` snaps requests onto, so the ladder is
-    published as ``supported_efforts`` - sorted highest-first, as OpenRouter
-    publishes the same field, because that order is also the fallback used
-    when a request names no effort.
+    published as ``supported_efforts``, sorted highest-first as OpenRouter
+    publishes the same field.
 
-    ``none`` in the ladder is what makes reasoning optional: a model whose
-    ladder offers it can be turned off (not ``mandatory``), one whose does not
-    cannot. A model that is a plain reasoning toggle publishes no ladder
-    (``supportsReasoning`` without ``supportsReasoningEffort``), and whether it
-    can be disabled at all is not knowable from that flag, so it is left
-    unadvertised rather than guessed.
+    ``mandatory`` is never set. The shared request rewriter treats it as
+    "inject an effort into every request and rewrite ``none``", which would
+    change bodies Venice accepts today (bare requests, ``none``) and, without
+    a valid default, inject the top of the ladder. Requests that
+    name an effort are still snapped onto the ladder.
+
+    A plain reasoning toggle (``supportsReasoning`` without
+    ``supportsReasoningEffort``) publishes nothing: the flag does not say which
+    levels the model takes, so nothing is guessed. Neither does a ladder that
+    only offers ``none``, which would snap every reasoning request to off.
     """
-    if not isinstance(capabilities, dict) or not capabilities.get("supportsReasoning"):
+    if not isinstance(capabilities, dict):
+        return None
+    if not capabilities.get("supportsReasoning") or not capabilities.get(
+        "supportsReasoningEffort"
+    ):
         return None
 
     options = capabilities.get("reasoningEffortOptions")
@@ -329,7 +336,7 @@ def _reasoning(capabilities: Any) -> Reasoning | None:
         level = option.strip().lower()
         if level in _EFFORT_RANK_INDEX and level not in allowed:
             allowed.append(level)
-    if not allowed:
+    if not allowed or allowed == ["none"]:
         return None
 
     allowed.sort(key=_EFFORT_RANK_INDEX.__getitem__)
@@ -339,16 +346,10 @@ def _reasoning(capabilities: Any) -> Reasoning | None:
     if default_effort not in allowed:
         default_effort = None
 
-    mandatory = "none" not in allowed
-    # A model that always thinks is on by default; an optional one only when
-    # the effort it runs without being asked is not `none`.
-    default_enabled = (
-        default_effort != "none" if default_effort is not None else mandatory
-    )
-
     return Reasoning(
-        mandatory=mandatory,
-        default_enabled=default_enabled,
+        default_enabled=(
+            default_effort != "none" if default_effort is not None else None
+        ),
         supported_efforts=allowed,
         default_effort=default_effort,
     )
