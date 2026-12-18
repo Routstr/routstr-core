@@ -1023,6 +1023,60 @@ def price_entry(model_id: str, cand: Candidate) -> dict[str, float] | None:
             "out": out_rate,
         }
     in_rate, out_rate, cache_read_rate, cache_write_rate = rates[:4]
+    entry = {
+        "in": float(in_rate),
+        "cached_in": float(cache_read_rate),
+        "cache_write": float(cache_write_rate),
+        "out": float(out_rate),
+    }
+    if price_basis() == "list":
+        listed = _list_price_entry(model_id, cand)
+        if listed is not None:
+            # Never below what a plain request of the model costs here.
+            entry = {k: max(v, listed.get(k, v)) for k, v in entry.items()}
+    return entry
+
+
+def price_basis() -> str:
+    """``CONFIDENTIAL_PRICE_BASIS``: ``served`` (default) or ``list``."""
+    basis = str(getattr(settings, "confidential_price_basis", "served") or "served")
+    return basis if basis in ("served", "list") else "served"
+
+
+def _list_price_entry(model_id: str, cand: Candidate) -> dict[str, float] | None:
+    """The rates of the provider's own catalogue row of the model (its list
+    price times ``provider_fee``, before any per-model override row), or
+    ``None`` when the provider's cache has no priced row for it."""
+    from .payment.cost_calculation import _get_pricing_rates
+
+    upstream = getattr(cand, "upstream", None)
+    lookup = getattr(upstream, "get_cached_model_by_id", None)
+    if lookup is None:
+        return None
+    served = getattr(cand, "model", None)
+    keys = [
+        getattr(served, "forwarded_model_id", None),
+        getattr(cand, "provider_model", None),
+        getattr(served, "id", None),
+        model_id,
+    ]
+    listed = None
+    for key in keys:
+        if isinstance(key, str) and key:
+            listed = lookup(key)
+            if listed is not None:
+                break
+    if listed is None or getattr(listed, "sats_pricing", None) is None:
+        return None
+    try:
+        rates = _get_pricing_rates(
+            {"model": model_id}, listed, getattr(upstream, "provider_fee", None)
+        )
+    except Exception:
+        return None
+    if rates is None:
+        return None
+    in_rate, out_rate, cache_read_rate, cache_write_rate = rates[:4]
     return {
         "in": float(in_rate),
         "cached_in": float(cache_read_rate),
@@ -1505,6 +1559,10 @@ async def models_fields() -> dict[str, dict[str, Any]]:
         # Lets a client size its deposit before it fetches the offer.
         **pricing_fields(session_fee_msat(), abandon_fee_msat(), rate_surcharge_pct()),
     }
+    if price_basis() == "list":
+        # Confidential requests are priced from the provider's list price, not
+        # the model's price here (the signed offer has the exact rates).
+        field["price_basis"] = "list"
     out = {model_id: field for model_id in priced_models(side)}
     for model_id in priced_image_models(side, rate_surcharge_pct()):
         # Keyed by the provider's spelling in the offer; /v1/models lists the

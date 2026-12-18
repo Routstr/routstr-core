@@ -4303,3 +4303,61 @@ def test_flat_usage_on_a_chat_request_charges_the_reservation(
     flat = {**_flat_usage(), "model": "test-model"}
     _run_request(monkeypatch, [_request_ok(), _released(), _attest(), flat], 4)
     assert ledger.calls == ["check", "reserve", "charge:rel-1"]
+
+
+def _priced_model(mid: str, prompt: float, completion: float) -> Any:
+    return SimpleNamespace(
+        id=mid,
+        forwarded_model_id=None,
+        usage_multipliers=None,
+        sats_pricing=SimpleNamespace(
+            prompt=prompt,
+            completion=completion,
+            input_cache_read=0,
+            input_cache_write=0,
+            max_cost=0.0,
+            max_prompt_cost=0.0,
+            max_completion_cost=0.0,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("basis", "served", "listed", "want_in", "want_out"),
+    [
+        # Served below list (an override row): "list" bills the list price.
+        ("served", (0.01, 0.1), (0.02, 0.3), 10_000.0, 100_000.0),
+        ("list", (0.01, 0.1), (0.02, 0.3), 20_000.0, 300_000.0),
+        # Served above list on one rate: never below the served price.
+        ("list", (0.03, 0.1), (0.02, 0.3), 30_000.0, 300_000.0),
+    ],
+)
+def test_the_price_basis_list_bills_the_providers_list_price(
+    monkeypatch: pytest.MonkeyPatch,
+    basis: str,
+    served: tuple[float, float],
+    listed: tuple[float, float],
+    want_in: float,
+    want_out: float,
+) -> None:
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    monkeypatch.setattr(settings, "confidential_price_basis", basis)
+    catalogue = {"m": _priced_model("m", *listed)}
+    upstream = SimpleNamespace(
+        provider_fee=1.0, get_cached_model_by_id=lambda k: catalogue.get(k)
+    )
+    cand = conf.Candidate(model=_priced_model("m", *served), upstream=upstream)
+    entry = conf.price_entry("m", cand)
+    assert entry is not None
+    assert (entry["in"], entry["out"]) == (want_in, want_out)
+
+
+def test_the_price_basis_falls_back_to_the_served_price_without_a_list_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    monkeypatch.setattr(settings, "confidential_price_basis", "list")
+    upstream = SimpleNamespace(provider_fee=1.0, get_cached_model_by_id=lambda k: None)
+    cand = conf.Candidate(model=_priced_model("m", 0.01, 0.1), upstream=upstream)
+    entry = conf.price_entry("m", cand)
+    assert entry is not None and (entry["in"], entry["out"]) == (10_000.0, 100_000.0)

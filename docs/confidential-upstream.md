@@ -233,6 +233,14 @@ work.
   prices. The signed offer carries the surcharged prices (the ones billed), so
   the client's rate check is unchanged; the offer also states
   `rate_surcharge_pct`.
+- `CONFIDENTIAL_PRICE_BASIS` (`served` or `list`) picks the per-token rates
+  the surcharge applies to. `served` (the default) is what a plain request of
+  the model costs on this node. `list` is the provider's own catalogue price
+  times `provider_fee`, before any per-model override row (a node that
+  discounts plain requests below list keeps confidential ones at list), and
+  never below the served price. The signed offer carries the resulting rates,
+  so clients need nothing new; `/v1/models` states `price_basis: "list"` in
+  its `confidential_upstream` field.
 - `CONFIDENTIAL_SESSION_FEE_MSAT` (`session_fee_msat`) pays for the handshake.
   It falls due **once per connection**, with the first settlement of a request
   the provider received. A request's receipt names it only when that request
@@ -460,6 +468,7 @@ signed.
 | `CONFIDENTIAL_IDLE_TIMEOUT_S` | seconds without a request in flight after which the node closes a connection (at least 10, never more than the sidecar's `h2.idle_secs` while it serves framing `"2"`); in the signed offer as `idle_timeout_s` | `120` |
 | `CONFIDENTIAL_SESSION_FEE_MSAT` | fee (msat) due once per connection, with its first settlement: on top of a settled 2xx, alone for a provider refusal (429/503/401/402/403); in the signed offer; clients echo it in each request | `0` (off) |
 | `CONFIDENTIAL_ABANDON_FEE_MSAT` | fee (msat) for a request the provider rejected (another 4xx) and for an accepted request dropped before `body_released` once the deposit was released; never below the session fee (0 = equal to it) | `0` (off) |
+| `CONFIDENTIAL_PRICE_BASIS` | `served`: the rates of a plain request here; `list`: the provider's list price × `provider_fee` (before override rows), never below `served` | `served` |
 | `CONFIDENTIAL_RATE_SURCHARGE_PCT` | percentage added to the per-token rates and image prices; the signed offer carries the surcharged prices | `0` (off) |
 | `CONFIDENTIAL_RESERVE_MARGIN_TOKENS` | completion tokens reserved beyond the pinned `max_tokens` (a provider may bill a few more than the cap, and the charge never exceeds the reservation); only the hold grows; a usage with more completion tokens than `max_tokens` plus this is logged as a warning; in the signed offer as `reserve_margin_tokens` | `16` |
 | `CONFIDENTIAL_MAX_ACTIVE_PER_IP` | connections per client address in total (used or not); at the limit a setup closes the address's longest-idle used connection, else is refused (429); 0 disables | `16` |

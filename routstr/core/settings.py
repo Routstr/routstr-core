@@ -6,7 +6,7 @@ import os
 import secrets
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from pydantic.v1 import BaseModel, BaseSettings, Field
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -131,6 +131,14 @@ class Settings(BaseSettings):
     )
     confidential_rate_surcharge_pct: float = Field(
         default=0.0, ge=0, env="CONFIDENTIAL_RATE_SURCHARGE_PCT"
+    )
+    # The base of the confidential per-token rates (before the surcharge):
+    # "served" bills what a plain request of the model costs on this node;
+    # "list" bills the provider's own catalogue price times ``provider_fee``
+    # (the price before any per-model override row), and never less than
+    # the served price. Images are priced as before.
+    confidential_price_basis: Literal["served", "list"] = Field(
+        default="served", env="CONFIDENTIAL_PRICE_BASIS"
     )
     # Completion tokens reserved beyond the pinned max_tokens: providers may
     # bill a few tokens more than the cap, and the charge is capped at the
