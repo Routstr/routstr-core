@@ -5,7 +5,8 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Iterator
+from itertools import chain
+from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 import httpx
 from fastapi import HTTPException, Response
@@ -347,18 +348,13 @@ async def calculate_discounted_max_cost(
         )
 
     # Whole-request long-context tiering switches prompt and completion rates
-    # together once total prompt tokens cross the tier threshold. Settlement
-    # picks the tier from billed tokens, so pick the reservation tier from an
-    # upper bound: a prompt that could cross a threshold reserves at the
-    # higher tier instead of under-reserving.
+    # together once total prompt tokens cross the tier threshold. The tier
+    # comes from the same estimate the reservation charges, so it can only
+    # miss the billed tier within that estimate's error; settlement clamps an
+    # overrun to the caller's unreserved balance.
     pricing_tiers = resolve_sats_pricing_tiers(model_obj)
     active_tier = (
-        select_pricing_tier(
-            pricing_tiers,
-            max(prompt_tokens, prompt_token_upper_bound(body) + image_tokens),
-        )
-        if pricing_tiers
-        else None
+        select_pricing_tier(pricing_tiers, prompt_tokens) if pricing_tiers else None
     )
     prompt_rate = (
         active_tier.prompt if active_tier is not None else model_pricing.prompt
@@ -603,8 +599,11 @@ def estimate_tokens(messages: list) -> int:
     return total // 3
 
 
-def _sum_string_chars(node: Any) -> int:
-    """Recursively sum the length of every string in the tree, keys included.
+def _text_token_counts(node: Any) -> tuple[int, int]:
+    """Return ``(ASCII chars, non-ASCII tokens)`` over every string in the tree.
+
+    A non-ASCII char counts as one token, or two outside the BMP (emoji, rare
+    CJK), since byte-level tokenizers spend about that much on it.
 
     Nothing is excluded. Keys count because JSON-schema property names are
     forwarded to the provider, and no exclusion rule can be trusted here: every
@@ -613,14 +612,25 @@ def _sum_string_chars(node: Any) -> int:
     therefore counted as text too, which only makes the discount smaller.
     """
     if isinstance(node, str):
-        return len(node)
+        if node.isascii():
+            return len(node), 0
+        ascii_chars = len(node.encode("ascii", errors="ignore"))
+        # One UTF-16 unit per char, two outside the BMP.
+        utf16_units = len(node.encode("utf-16-le", errors="surrogatepass")) // 2
+        return ascii_chars, utf16_units - ascii_chars
+    children: Iterable[Any]
     if isinstance(node, dict):
-        return sum(
-            len(str(key)) + _sum_string_chars(value) for key, value in node.items()
-        )
-    if isinstance(node, list):
-        return sum(_sum_string_chars(item) for item in node)
-    return 0
+        children = chain.from_iterable((str(key), value) for key, value in node.items())
+    elif isinstance(node, list):
+        children = node
+    else:
+        return 0, 0
+    ascii_chars = non_ascii_tokens = 0
+    for child in children:
+        child_ascii, child_non_ascii = _text_token_counts(child)
+        ascii_chars += child_ascii
+        non_ascii_tokens += child_non_ascii
+    return ascii_chars, non_ascii_tokens
 
 
 def _count_prompt_token_ids(node: Any) -> int:
@@ -634,41 +644,18 @@ def _count_prompt_token_ids(node: Any) -> int:
 def estimate_prompt_tokens(body: dict) -> int:
     """Conservatively estimate prompt tokens for the whole provider-bound body.
 
+    ASCII text counts three chars per token; English prose and code tokenize
+    at about four. Other scripts (CJK, Cyrillic, Greek) tokenize at roughly
+    one token per char, so they count per char rather than per three.
+
     Every string counts, as do token IDs in legacy ``prompt`` and embeddings
     ``input`` arrays, so no forwarded field can hide prompt weight and shrink
     its reservation.
     """
+    ascii_chars, non_ascii_tokens = _text_token_counts(body)
     return (
-        _sum_string_chars(body) // 3
-        + _count_prompt_token_ids(body.get("prompt"))
-        + _count_prompt_token_ids(body.get("input"))
-    )
-
-
-def _sum_string_utf8_bytes(node: Any) -> int:
-    """Like ``_sum_string_chars`` but counts UTF-8 bytes."""
-    if isinstance(node, str):
-        return len(node.encode("utf-8", errors="surrogatepass"))
-    if isinstance(node, dict):
-        return sum(
-            len(str(key).encode("utf-8", errors="surrogatepass"))
-            + _sum_string_utf8_bytes(value)
-            for key, value in node.items()
-        )
-    if isinstance(node, list):
-        return sum(_sum_string_utf8_bytes(item) for item in node)
-    return 0
-
-
-def prompt_token_upper_bound(body: dict) -> int:
-    """Upper bound on text prompt tokens for the whole provider-bound body.
-
-    Byte-level BPE and byte-fallback tokenizers never emit more than one token
-    per UTF-8 byte, so unlike ``estimate_prompt_tokens`` (chars // 3, which
-    undercounts CJK and code) this cannot fall below the billed prompt.
-    """
-    return (
-        _sum_string_utf8_bytes(body)
+        ascii_chars // 3
+        + non_ascii_tokens
         + _count_prompt_token_ids(body.get("prompt"))
         + _count_prompt_token_ids(body.get("input"))
     )

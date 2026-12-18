@@ -21,7 +21,6 @@ from routstr.payment.helpers import (
     calculate_discounted_max_cost,
     estimate_prompt_tokens,
     get_max_cost_for_model,
-    prompt_token_upper_bound,
 )
 from routstr.payment.models import (
     Architecture,
@@ -816,7 +815,7 @@ async def test_litellm_fallback_settlement_honors_above_272k_tier() -> None:
 
 
 # ============================================================================
-# 6. Reservation tier chosen on a prompt-token upper bound
+# 6. Reservation tier chosen on the reservation's prompt-token estimate
 # ============================================================================
 
 
@@ -829,7 +828,7 @@ def _chat_body(model_id: str, content: str) -> dict:
 
 
 def _ascii_body_with_estimate(model_id: str, target_estimate: int) -> dict:
-    """Chat body whose chars // 3 prompt estimate is exactly ``target_estimate``."""
+    """ASCII chat body whose prompt estimate is exactly ``target_estimate``."""
     overhead_chars = sum(
         len(s)
         for s in (
@@ -861,23 +860,74 @@ def _untiered_twin() -> Model:
     return model
 
 
-def test_prompt_token_upper_bound_counts_utf8_bytes() -> None:
-    cjk = "漢字テスト" * 1_000
-    body = _chat_body("m", cjk)
-    assert prompt_token_upper_bound(body) >= len(cjk.encode("utf-8"))
-    assert prompt_token_upper_bound(body) >= 3 * estimate_prompt_tokens(body)
-    assert (
-        prompt_token_upper_bound({"prompt": [[1, 2], [3, 4, 5]]}) == len("prompt") + 5
+_ENGLISH_PARAGRAPH = (
+    "The committee met on Tuesday to review the quarterly budget and agreed "
+    "that the travel allowance should be reduced for the remainder of the "
+    "year. Several members argued that remote meetings had worked well "
+    "during the winter, while others pointed out that some partners still "
+    "expected to see the team in person before signing a new contract. "
+)
+
+_PYTHON_SNIPPET = """
+def settle(rows: list[dict[str, int]], *, limit: int = 10) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for row in rows[:limit]:
+        key = f"{row['account']}:{row['currency']}"
+        totals[key] = totals.get(key, 0) + int(row["amount_msats"])
+    return {k: v for k, v in sorted(totals.items()) if v > 0}
+"""
+
+
+def _litellm_prompt_tokens(text: str) -> int:
+    from litellm import token_counter
+
+    return int(
+        token_counter(model="gpt-4o", messages=[{"role": "user", "content": text}])
     )
 
 
-@pytest.mark.asyncio
-async def test_reservation_estimate_just_below_threshold_reserves_at_tier_rate() -> (
+def test_estimate_prompt_tokens_counts_ascii_per_three_and_other_chars_per_token() -> (
     None
 ):
-    """chars // 3 = 199_999 but billing may land at 200_001: reserve the >200k tier."""
+    assert estimate_prompt_tokens({"a": "b" * 299}) == 100
+    # One token per CJK/Cyrillic/Greek char, two per char outside the BMP.
+    assert estimate_prompt_tokens({"": "漢字テスト"}) == 5
+    assert estimate_prompt_tokens({"": "Привет"}) == 6
+    assert estimate_prompt_tokens({"": "🙂🚀"}) == 4
+    # ASCII chars are pooled across strings and keys before dividing.
+    assert estimate_prompt_tokens({"ab": "c漢", "d": "ef"}) == 2 + 1
+    assert estimate_prompt_tokens({"": "\ud800"}) == 1
+    assert estimate_prompt_tokens({"prompt": [[1, 2], [3, 4, 5]]}) == 2 + 5
+
+
+def test_estimate_prompt_tokens_covers_english_and_code_without_tripling_them() -> None:
+    """ASCII text reserves above a cl100k count but well under its byte length."""
+    for text in (_ENGLISH_PARAGRAPH * 200, _PYTHON_SNIPPET * 200):
+        counted = _litellm_prompt_tokens(text)
+        estimate = estimate_prompt_tokens({"": text})
+        assert counted <= estimate <= 2 * counted < len(text) / 1.5
+
+
+def test_estimate_prompt_tokens_counts_cjk_at_least_one_token_per_char() -> None:
+    cjk = "長文脈価格設定" * 1_000
+    assert estimate_prompt_tokens({"": cjk}) == len(cjk)
+
+
+@pytest.mark.asyncio
+async def test_reservation_estimate_at_threshold_reserves_at_base_rate() -> None:
     model = _make_tiered_model()
-    body = _ascii_body_with_estimate(model.id, 199_999)
+    for target_estimate in (199_999, 200_000):
+        body = _ascii_body_with_estimate(model.id, target_estimate)
+        reserved = await _reserve(model, body)
+        # estimate * $3/M + 1_000 * $15/M
+        assert reserved == target_estimate * 30 + 150_000
+        assert reserved == await _reserve(_untiered_twin(), body)
+
+
+@pytest.mark.asyncio
+async def test_reservation_estimate_above_threshold_reserves_at_tier_rate() -> None:
+    model = _make_tiered_model()
+    body = _ascii_body_with_estimate(model.id, 200_001)
 
     reserved = await _reserve(model, body)
     settled = await calculate_cost(
@@ -890,37 +940,81 @@ async def test_reservation_estimate_just_below_threshold_reserves_at_tier_rate()
     )
     assert isinstance(settled, CostData)
 
-    # 199_999 * $6/M + 1_000 * $22.50/M = $1.222494 -> 12_224_940 msats
-    assert reserved == 12_224_940
-    assert settled.total_msats == 12_225_060
-    # Base-rate reservation would have held only ~6.15M msats; the remaining
-    # gap is the 2-token prompt-count estimate, not the rate tier.
-    assert settled.total_msats - reserved == 2 * 60
+    # 200_001 * $6/M + 1_000 * $22.50/M = $1.2225060 -> 12_225_060 msats
+    assert reserved == 12_225_060
+    assert settled.total_msats == reserved
     assert reserved > await _reserve(_untiered_twin(), body)
 
 
 @pytest.mark.asyncio
-async def test_reservation_far_below_threshold_keeps_base_rate() -> None:
-    """Prompts whose byte upper bound stays under the threshold are unaffected."""
+async def test_reservation_english_far_below_threshold_keeps_base_rate() -> None:
+    """~250 KB of English is ~55k tokens: its estimate stays far from 200k."""
     model = _make_tiered_model()
-    body = _chat_body(model.id, "a" * 150_000)
-    assert prompt_token_upper_bound(body) <= 200_000
+    text = _ENGLISH_PARAGRAPH * 750
+    assert len(text.encode()) > 250_000
+    assert _litellm_prompt_tokens(text) < 65_000
+    body = _chat_body(model.id, text)
+    assert estimate_prompt_tokens(body) < 100_000
 
     assert await _reserve(model, body) == await _reserve(_untiered_twin(), body)
 
 
 @pytest.mark.asyncio
-async def test_reservation_cjk_prompt_near_threshold_reserves_at_tier_rate() -> None:
-    """CJK text is ~1 token/char, far above chars // 3; its UTF-8 bytes bound it."""
+async def test_reservation_cjk_prompt_below_threshold_covers_one_token_per_char() -> (
+    None
+):
+    model = _make_tiered_model()
+    body = _chat_body(model.id, "長文脈価格設定" * 10_000)
+    estimate = estimate_prompt_tokens(body)
+    assert 70_000 <= estimate < 200_000
+
+    reserved = await _reserve(model, body)
+    settled = await calculate_cost(
+        {
+            "model": model.id,
+            "usage": {"input_tokens": 70_000, "output_tokens": 1_000},
+        },
+        max_cost=reserved,
+        model_obj=model,
+    )
+    assert isinstance(settled, CostData)
+    assert reserved == estimate * 30 + 150_000
+    assert reserved >= settled.total_msats
+
+
+@pytest.mark.asyncio
+async def test_reservation_cjk_prompt_over_threshold_reserves_at_tier_rate() -> None:
     model = _make_tiered_model()
     body = _chat_body(model.id, "長文脈価格設定" * 30_000)
     estimate = estimate_prompt_tokens(body)
-    assert estimate < 200_000 < prompt_token_upper_bound(body)
+    assert estimate > 210_000
 
     reserved = await _reserve(model, body)
     # estimate * $6/M + 1_000 * $22.50/M, i.e. tier rates on both sides.
     assert reserved == estimate * 60 + 225_000
     assert reserved > await _reserve(_untiered_twin(), body)
+
+
+@pytest.mark.asyncio
+async def test_reservation_code_prompt_covers_its_cl100k_count() -> None:
+    model = _make_tiered_model()
+    text = _PYTHON_SNIPPET * 2_000
+    body = _chat_body(model.id, text)
+
+    reserved = await _reserve(model, body)
+    settled = await calculate_cost(
+        {
+            "model": model.id,
+            "usage": {
+                "input_tokens": _litellm_prompt_tokens(text),
+                "output_tokens": 1_000,
+            },
+        },
+        max_cost=reserved,
+        model_obj=model,
+    )
+    assert isinstance(settled, CostData)
+    assert reserved >= settled.total_msats
 
 
 def test_resolve_sats_pricing_tiers_ignores_non_sequence_attributes() -> None:
