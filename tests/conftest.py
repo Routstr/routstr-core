@@ -55,10 +55,13 @@ def _isolate_upstream_cooldowns() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_melt_fee_estimates() -> Iterator[None]:
-    """Clear learned melt fee reserves so one test's quotes can't size the next invoice."""
-    from routstr.payment.lnurl import _LAST_MELT_FEE_RESERVE
+def _isolate_lnurl_payout_state() -> Iterator[None]:
+    """Clear learned melt fee reserves and invoice request times so one test's
+    sends can't size or delay the next test's invoice."""
+    from routstr.payment.lnurl import _LAST_INVOICE_REQUEST, _LAST_MELT_FEE_RESERVE
 
     _LAST_MELT_FEE_RESERVE.clear()
+    _LAST_INVOICE_REQUEST.clear()
     yield
     _LAST_MELT_FEE_RESERVE.clear()
+    _LAST_INVOICE_REQUEST.clear()

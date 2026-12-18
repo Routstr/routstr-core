@@ -7,7 +7,6 @@ import math
 import socket
 import time
 from collections.abc import Awaitable, Callable
-from email.utils import parsedate_to_datetime
 from typing import Any, TypedDict
 
 import httpx
@@ -19,7 +18,6 @@ from ..cashu_compat import install_cashu_httpx_shim, install_cashu_mint_compat
 from ..mint import (
     is_mint_rate_limited,
     is_mint_transport_error,
-    parse_retry_after,
     run_mint_operation,
 )
 
@@ -64,15 +62,24 @@ class MeltUnpaidError(LNURLError):
     """
 
 
+class InvoiceRateLimitedError(httpx.HTTPStatusError):
+    """The LNURL server answered an invoice request with HTTP 429.
+
+    Raised before any melt quote or melt for that invoice, so the send is
+    safe to rerun. It stays an ``HTTPStatusError`` so callers that do not
+    retry handle it like any other failed LNURL request.
+    """
+
+
 _MAX_LNURL_REDIRECTS = 3
 _MAX_LNURL_RESPONSE_BYTES = 64 * 1024
 _NON_PUBLIC_HOST_SUFFIXES = (".localhost", ".local", ".internal")
 
 
-# LNURL servers may rate-limit invoices without Retry-After (Minibits: ~1/10s).
-_INVOICE_RETRY_DELAY = 11.0
-# Payouts hold the wallet lock; never block it longer than this.
-_MAX_INVOICE_RETRY_DELAY = 30.0
+# LNURL servers may rate-limit invoices without Retry-After (Minibits: 1/10s).
+_INVOICE_REQUEST_SPACING = 11.0
+# time.monotonic() of the last invoice request per LNURL host.
+_LAST_INVOICE_REQUEST: dict[str, float] = {}
 
 # Last melt quote per mint as (amount, fee_reserve), to size the next invoice
 # so a payout normally needs a single invoice request.
@@ -270,18 +277,30 @@ async def get_lnurl_data(lnurl: str) -> LNURLData:
     )
 
 
-def _invoice_retry_delay(headers: httpx.Headers) -> float:
-    delay = parse_retry_after(headers)
-    if delay is not None and math.isfinite(delay) and delay >= 0:
-        return delay
-    if raw := headers.get("Retry-After"):
-        try:
-            retry_at = parsedate_to_datetime(raw)
-            if retry_at.tzinfo is not None:
-                return max(0.0, retry_at.timestamp() - time.time())
-        except (TypeError, ValueError, OverflowError, OSError):
-            pass
-    return _INVOICE_RETRY_DELAY
+async def _lnurl_host(lnurl: str) -> str | None:
+    """Host serving an LNURL or Lightning address, None if undecodable.
+
+    Never raises: an unusable address is reported by the send itself.
+    """
+    try:
+        return httpx.URL(await decode_lnurl(lnurl)).host
+    except (LNURLError, ImportError, httpx.InvalidURL):
+        return None
+
+
+async def wait_for_invoice_request_spacing(lnurl: str) -> None:
+    """Sleep until the LNURL host's invoice rate limit allows another request.
+
+    Call this before taking ``wallet_operation_guard``, never inside it: paid
+    requests need that lock and must not stall behind an LNURL rate limit.
+    """
+    host = await _lnurl_host(lnurl)
+    last_request = _LAST_INVOICE_REQUEST.get(host) if host else None
+    if last_request is None:
+        return
+    delay = last_request + _INVOICE_REQUEST_SPACING - time.monotonic()
+    if delay > 0:
+        await asyncio.sleep(delay)
 
 
 async def get_lnurl_invoice(
@@ -298,19 +317,19 @@ async def get_lnurl_invoice(
 
     Raises:
         LNURLError: If the response is invalid
+        InvoiceRateLimitedError: If the LNURL server answers 429
         httpx.HTTPError: If the HTTP request fails
     """
-    params = {"amount": amount_msat}
     try:
-        invoice_data = await _fetch_lnurl_json(callback_url, params=params)
+        invoice_data = await _fetch_lnurl_json(
+            callback_url, params={"amount": amount_msat}
+        )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code != 429:
             raise
-        retry_delay = _invoice_retry_delay(exc.response.headers)
-        if retry_delay > _MAX_INVOICE_RETRY_DELAY:
-            raise
-        await asyncio.sleep(retry_delay)
-        invoice_data = await _fetch_lnurl_json(callback_url, params=params)
+        raise InvoiceRateLimitedError(
+            str(exc), request=exc.request, response=exc.response
+        ) from exc
 
     if not isinstance(invoice_data.get("pr"), str):
         raise LNURLError("LNURL callback returned no invoice")
@@ -448,15 +467,22 @@ async def raw_send_to_lnurl(
     )
     estimate_msat = estimate * 1000 if unit == "sat" else (estimate // 1000) * 1000
     final_amount = max(lnurl_data["min_sendable"], min(amount_msat, estimate_msat))
+    lnurl_host = await _lnurl_host(lnurl)
 
     selected_proofs: list[Proof] | None = None
     # Find the largest amount covered by the budget after reserve and input fees.
     for _ in range(8):
         if final_amount < lnurl_data["min_sendable"]:
             raise LNURLError("Cashu melt fees leave no payable LNURL amount")
-        bolt11_invoice, _ = await get_lnurl_invoice(
-            lnurl_data["callback_url"], final_amount
-        )
+        try:
+            bolt11_invoice, _ = await get_lnurl_invoice(
+                lnurl_data["callback_url"], final_amount
+            )
+        finally:
+            # Recorded after the response so the spacing counts from when the
+            # server has seen the request, including a rejected one.
+            if lnurl_host:
+                _LAST_INVOICE_REQUEST[lnurl_host] = time.monotonic()
         melt_quote_resp = await run_mint_operation(
             lambda: wallet.melt_quote(invoice=bolt11_invoice),
             op_name="lnurl_melt_quote",

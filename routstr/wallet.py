@@ -38,7 +38,12 @@ from .mint import (
     passive_mint_reads,
     run_mint_operation,
 )
-from .payment.lnurl import MeltUnpaidError, raw_send_to_lnurl
+from .payment.lnurl import (
+    InvoiceRateLimitedError,
+    MeltUnpaidError,
+    raw_send_to_lnurl,
+    wait_for_invoice_request_spacing,
+)
 
 # cashu 0.21.x passes the `proxies` kwarg httpx removed in 0.28; see the module
 # docstring. Installed at import so no mint call can run before the patch.
@@ -2165,8 +2170,12 @@ async def _settle_payout_history(
         )
 
 
-async def _payout_mint_and_unit(mint_url: str, unit: str) -> None:
-    """Send only conservatively proven owner funds for one wallet."""
+async def _payout_mint_and_unit(mint_url: str, unit: str) -> bool:
+    """Send only conservatively proven owner funds for one wallet.
+
+    Returns True when the LNURL server rate limited the invoice request, so
+    the caller can rerun the payout once it has released the wallet lock.
+    """
     try:
         # Runs under wallet_operation_guard; a cached wallet may carry a proof
         # snapshot up to 30s stale from another process's reservation, so the
@@ -2180,7 +2189,7 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> None:
             else _sats_to_msats(settings.min_payout_sat)
         )
         if sum(proof.amount for proof in proofs) <= min_amount:
-            return
+            return False
         proofs = await slow_filter_spend_proofs(proofs, wallet)
         await asyncio.sleep(5)
     except Exception as e:
@@ -2188,7 +2197,7 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> None:
             f"Error sending payout: {type(e).__name__}",
             extra={"error": str(e), "mint_url": mint_url, "unit": unit},
         )
-        return
+        return False
 
     # Read liabilities and the other wallets' proofs after this wallet's proofs
     # snapshot and settle delay, while the wallet operation guard excludes
@@ -2211,7 +2220,7 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> None:
             f"Error in periodic payout cycle: {type(e).__name__}",
             extra={"error": str(e), "mint_url": mint_url, "unit": unit},
         )
-        return
+        return False
 
     try:
         max_amount = (
@@ -2275,11 +2284,18 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> None:
                     "amount_received": amount_received,
                 },
             )
+    except InvoiceRateLimitedError:
+        logger.warning(
+            "Payout invoice request was rate limited; the payout will be retried",
+            extra={"mint_url": mint_url, "unit": unit},
+        )
+        return True
     except Exception as e:
         logger.error(
             f"Error sending payout: {type(e).__name__}",
             extra={"error": str(e), "mint_url": mint_url, "unit": unit},
         )
+    return False
 
 
 async def _payout_units(mint_url: str) -> list[str]:
@@ -2308,11 +2324,23 @@ async def periodic_payout() -> None:
 
             for mint_url in _mints_to_inspect():
                 for unit in await _payout_units(mint_url):
-                    # Proof mutation, liability observation, and sending are one
-                    # cross-process critical section. Credits take the same lock.
-                    async with wallet_operation_guard():
-                        await _reconcile_stale_payout_history(mint_url, unit)
-                        await _payout_mint_and_unit(mint_url, unit)
+                    # A rate-limited payout is rerun once per cycle: it has
+                    # already learned the fee reserve, so the rerun sizes its
+                    # invoice in a single request.
+                    for _ in range(2):
+                        # Outside the lock: paid requests must not wait on an
+                        # LNURL rate limit.
+                        await wait_for_invoice_request_spacing(
+                            settings.receive_ln_address
+                        )
+                        # Proof mutation, liability observation, and sending are
+                        # one cross-process critical section. Credits take the
+                        # same lock.
+                        async with wallet_operation_guard():
+                            await _reconcile_stale_payout_history(mint_url, unit)
+                            rate_limited = await _payout_mint_and_unit(mint_url, unit)
+                        if not rate_limited:
+                            break
         except Exception as e:
             logger.error(
                 f"Error in periodic payout cycle: {type(e).__name__}",
@@ -2575,6 +2603,8 @@ async def periodic_routstr_fee_payout() -> None:
             if accumulated_sats < ROUTSTR_FEE_DEFAULT_PAYOUT:
                 continue
 
+            # Outside the lock: paid requests must not wait on an LNURL limit.
+            await wait_for_invoice_request_spacing(ROUTSTR_LN_ADDRESS)
             # Serialize proof refresh, quote creation, checkpointing, sending,
             # and finalization with every other wallet mutation across workers.
             async with wallet_operation_guard():
@@ -2642,6 +2672,13 @@ async def periodic_routstr_fee_payout() -> None:
                     )
                 except _RoutstrFeePayoutAlreadyClaimed:
                     logger.warning("Routstr fee payout was already claimed")
+                    continue
+                except InvoiceRateLimitedError:
+                    logger.warning(
+                        "Routstr fee payout invoice request was rate limited; "
+                        "it will be retried next cycle",
+                        extra={"payout_msats": paid_msats},
+                    )
                     continue
                 except BaseException as e:
                     if attempt_quote_id is None:

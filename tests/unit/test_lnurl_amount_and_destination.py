@@ -7,7 +7,8 @@ is what stops a pre-dispatch failure from stranding proofs.
 
 import math
 import socket
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import ExitStack, asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,11 +18,13 @@ from cashu.core.base import MeltQuoteState
 
 from routstr.payment import lnurl as lnurl_module
 from routstr.payment.lnurl import (
+    InvoiceRateLimitedError,
     LNURLError,
     get_lnurl_data,
     get_lnurl_invoice,
     raw_send_to_lnurl,
 )
+from routstr.wallet import periodic_payout, periodic_routstr_fee_payout
 
 LNURL_DATA = {
     "callback_url": "https://ln.tld/cb",
@@ -201,58 +204,55 @@ async def test_raw_send_to_lnurl_requotes_for_exact_input_fees_without_recursion
 
 
 @pytest.mark.asyncio
-async def test_raw_send_to_lnurl_retries_rate_limited_fee_adjusted_invoice() -> None:
+async def test_raw_send_to_lnurl_aborts_on_rate_limited_invoice_without_waiting() -> (
+    None
+):
+    """Callers hold the wallet lock, so a 429 must surface at once, unmelted."""
     wallet, proofs = _wallet()
     amounts: list[str] = []
-    sleep = AsyncMock()
+    checkpoint = AsyncMock()
 
     def handler(request: httpx.Request) -> httpx.Response:
         amounts.append(request.url.params["amount"])
         if len(amounts) == 2:
-            return httpx.Response(429)
-        if len(amounts) == 3:
-            sleep.assert_awaited_once_with(11)
+            return httpx.Response(429, headers={"Retry-After": "3"})
         return httpx.Response(200, json={"pr": f"invoice-{len(amounts)}"})
 
     with (
         patch.object(lnurl_module, "get_lnurl_data", return_value=LNURL_DATA),
         patch.object(lnurl_module, "_require_public_https_destination"),
-        patch.object(lnurl_module.asyncio, "sleep", sleep),
+        patch.object(lnurl_module.asyncio, "sleep", AsyncMock()) as sleep,
         _mock_client(handler),
+        pytest.raises(httpx.HTTPStatusError) as exc,
     ):
-        paid = await raw_send_to_lnurl(
-            wallet, proofs, "owner@ln.tld", "sat", amount=1000
+        await raw_send_to_lnurl(
+            wallet,
+            proofs,
+            "owner@ln.tld",
+            "sat",
+            amount=1000,
+            on_melt_quote=checkpoint,
         )
 
-    assert amounts == ["1000000", "999000", "999000"]
-    assert paid == 999_000
-    assert wallet.melt_quote.await_count == 2
-    wallet.melt.assert_awaited_once()
-    assert wallet.melt.await_args.kwargs["invoice"] == "invoice-3"
+    assert exc.value.response.status_code == 429
+    assert isinstance(exc.value, InvoiceRateLimitedError)
+    assert amounts == ["1000000", "999000"]
+    sleep.assert_not_awaited()
+    checkpoint.assert_not_awaited()
+    wallet.set_reserved_for_send.assert_not_awaited()
+    wallet.melt.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "retry_after", "delay"),
-    [
-        (429, None, 11),
-        (429, "3", 3),
-        (429, "30", 30),
-        (429, "31", None),
-        (429, "Thu, 01 Jan 1970 00:01:57 GMT", 17),
-        (429, "invalid", 11),
-        (429, "-1", 11),
-        (429, "NaN", 11),
-        (500, "3", None),
-    ],
+    ("status", "retry_after"), [(429, None), (429, "3"), (500, "3")]
 )
-async def test_get_lnurl_invoice_limits_retries(
-    status: int, retry_after: str | None, delay: int | None
+async def test_get_lnurl_invoice_fails_without_retrying(
+    status: int, retry_after: str | None
 ) -> None:
     headers = {"Retry-After": retry_after} if retry_after is not None else {}
     handler = MagicMock(side_effect=lambda _: httpx.Response(status, headers=headers))
     with (
-        patch.object(lnurl_module.time, "time", return_value=100),
         patch.object(lnurl_module, "_require_public_https_destination"),
         patch.object(lnurl_module.asyncio, "sleep", AsyncMock()) as sleep,
         _mock_client(handler),
@@ -261,12 +261,61 @@ async def test_get_lnurl_invoice_limits_retries(
         await get_lnurl_invoice("https://ln.tld/cb", 1000)
 
     assert exc.value.response.status_code == status
-    if delay is None:
-        assert handler.call_count == 1
-        sleep.assert_not_awaited()
-    else:
-        assert handler.call_count == 2
-        sleep.assert_awaited_once_with(delay)
+    assert isinstance(exc.value, InvoiceRateLimitedError) is (status == 429)
+    assert handler.call_count == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_payout_keeps_fee_estimate_for_later_payouts() -> None:
+    """The reserve learned before the 429 lets every later payout size its
+    invoice in one request, and a successful payout does not forget it."""
+    amounts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        amounts.append(request.url.params["amount"])
+        if len(amounts) == 2:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"pr": f"invoice-{len(amounts)}"})
+
+    limited_wallet, limited_proofs = _wallet()
+    # Reserve 1 on the 1000 sat quote leaves 999; reserve 1 on that 999 sat
+    # quote then scales up to 2 sat for a 1000 sat budget.
+    payouts = [_wallet(999), _wallet(998)]
+
+    with (
+        patch.object(lnurl_module, "get_lnurl_data", return_value=LNURL_DATA),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        _mock_client(handler),
+    ):
+        with pytest.raises(InvoiceRateLimitedError):
+            await raw_send_to_lnurl(
+                limited_wallet,
+                limited_proofs,
+                "owner@ln.tld",
+                "sat",
+                amount=1000,
+                scale_fee_reserve=True,
+            )
+        paid = [
+            await raw_send_to_lnurl(
+                wallet,
+                proofs,
+                "owner@ln.tld",
+                "sat",
+                amount=1000,
+                scale_fee_reserve=True,
+            )
+            for wallet, proofs in payouts
+        ]
+
+    limited_wallet.melt.assert_not_awaited()
+    # Two requests for the rate-limited payout, then one per later payout.
+    assert amounts == ["1000000", "999000", "999000", "998000"]
+    assert paid == [999_000, 998_000]
+    for wallet, _ in payouts:
+        wallet.melt_quote.assert_awaited_once()
+        wallet.melt.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -615,3 +664,245 @@ async def test_raw_send_to_lnurl_pays_what_the_input_limit_allows() -> None:
 
     assert paid == limit * 1000
     assert len(wallet.melt.await_args.kwargs["proofs"]) == limit
+
+
+# Minibits allows one invoice request per address in this many seconds.
+_LNURL_RATE_LIMIT_WINDOW = 10
+_PAYOUT_INTERVAL = 987
+
+
+class _PayoutCycleDone(Exception):
+    """Raised by the patched sleep when the second payout cycle would start."""
+
+
+class _PayoutCycle:
+    """Fake LNURL server, wallet lock and sleep for one payout cycle.
+
+    ``events`` holds the ordered lock/unlock/invoice events, with every sleep
+    taken in between as a float. ``logger`` replaces the wallet module's.
+    """
+
+    def __init__(self, invoice_statuses: list[int]) -> None:
+        self.events: list[str | float] = []
+        self.amounts: list[str] = []
+        self.logger = MagicMock()
+        self._statuses = iter(invoice_statuses)
+        self._cycles = 0
+
+    def lnurl_server(self, request: httpx.Request) -> httpx.Response:
+        self.events.append("invoice")
+        self.amounts.append(request.url.params["amount"])
+        return httpx.Response(next(self._statuses), json={"pr": "lnbc1..."})
+
+    async def sleep(self, seconds: float) -> None:
+        if seconds != _PAYOUT_INTERVAL:
+            self.events.append(float(seconds))
+            return
+        self._cycles += 1
+        if self._cycles == 2:
+            raise _PayoutCycleDone
+
+    @asynccontextmanager
+    async def guard(self) -> AsyncIterator[None]:
+        self.events.append("lock")
+        try:
+            yield
+        finally:
+            self.events.append("unlock")
+
+    def patches(self, wallet: MagicMock, proofs: list[MagicMock]) -> ExitStack:
+        """Patch the wallet module around a payout of ``proofs``."""
+
+        @asynccontextmanager
+        async def session() -> AsyncIterator[MagicMock]:
+            yield MagicMock()
+
+        stack = ExitStack()
+        wallet_patches: dict[str, object] = {
+            "asyncio.sleep": self.sleep,
+            "wallet_operation_guard": self.guard,
+            "logger": self.logger,
+            "get_wallet": AsyncMock(return_value=wallet),
+            "get_proofs_per_mint_and_unit": MagicMock(return_value=proofs),
+            "slow_filter_spend_proofs": AsyncMock(side_effect=lambda proofs, _: proofs),
+            "_owner_balance_for_mint_and_unit": AsyncMock(return_value=1000),
+            "_record_payout_history": AsyncMock(),
+            "_settle_payout_history": AsyncMock(),
+            "db.create_session": session,
+        }
+        for target, replacement in wallet_patches.items():
+            stack.enter_context(patch(f"routstr.wallet.{target}", replacement))
+        stack.enter_context(
+            patch.object(lnurl_module, "get_lnurl_data", return_value=LNURL_DATA)
+        )
+        stack.enter_context(
+            patch.object(lnurl_module, "_require_public_https_destination")
+        )
+        stack.enter_context(_mock_client(self.lnurl_server))
+        return stack
+
+
+async def _run_payout_cycle(
+    wallet: MagicMock,
+    proofs: list[MagicMock],
+    *,
+    mints: list[str],
+    invoice_statuses: list[int],
+) -> _PayoutCycle:
+    """Run one periodic_payout cycle against a fake LNURL server."""
+    from routstr.core.settings import settings
+
+    cycle = _PayoutCycle(invoice_statuses)
+    with cycle.patches(wallet, proofs) as stack:
+        for name, value in {
+            "cashu_mints": mints,
+            "primary_mint": mints[0],
+            "receive_ln_address": "owner@ln.tld",
+            "payout_interval_seconds": _PAYOUT_INTERVAL,
+            "min_payout_sat": 10,
+        }.items():
+            stack.enter_context(patch.object(settings, name, value))
+        for target, replacement in {
+            "_payout_units": AsyncMock(return_value=["sat"]),
+            "_reconcile_stale_payout_history": AsyncMock(),
+            "db.get_routstr_fee": AsyncMock(
+                return_value=MagicMock(accumulated_msats=0)
+            ),
+        }.items():
+            stack.enter_context(patch(f"routstr.wallet.{target}", replacement))
+        with pytest.raises(_PayoutCycleDone):
+            await periodic_payout()
+    return cycle
+
+
+def _sleeps(events: list[str | float], *, locked: bool) -> list[float]:
+    """Sleeps taken while the wallet lock was (or was not) held."""
+    held = False
+    sleeps: list[float] = []
+    for event in events:
+        if isinstance(event, float):
+            if held is locked:
+                sleeps.append(event)
+        elif event in ("lock", "unlock"):
+            held = event == "lock"
+    return sleeps
+
+
+@pytest.mark.asyncio
+async def test_periodic_payout_spaces_invoice_requests_outside_the_wallet_lock() -> (
+    None
+):
+    """Two mints pay the same address: the second request must wait out the
+    LNURL rate limit, and wait with the lock released so paid requests run."""
+    wallet, proofs = _wallet(1000)
+    wallet.melt_quote.return_value.fee_reserve = 0
+
+    cycle = await _run_payout_cycle(
+        wallet,
+        proofs,
+        mints=["http://mint-a:3338", "http://mint-b:3338"],
+        invoice_statuses=[200, 200],
+    )
+    events = cycle.events
+
+    assert cycle.amounts == ["1000000", "1000000"]
+    assert wallet.melt.await_count == 2
+    first_unlock = events.index("unlock")
+    # Nothing to wait for before the first request; the wait for the second
+    # falls between the first payout's unlock and the second payout's lock.
+    assert _sleeps(events[:first_unlock], locked=False) == []
+    assert sum(_sleeps(events, locked=False)) > _LNURL_RATE_LIMIT_WINDOW
+    assert all(held < _LNURL_RATE_LIMIT_WINDOW for held in _sleeps(events, locked=True))
+
+
+@pytest.mark.asyncio
+async def test_periodic_payout_reruns_rate_limited_payout_once_outside_the_lock() -> (
+    None
+):
+    wallet, proofs = _wallet()
+
+    cycle = await _run_payout_cycle(
+        wallet,
+        proofs,
+        mints=["http://mint-a:3338"],
+        invoice_statuses=[200, 429, 200],
+    )
+    events = cycle.events
+
+    # The rerun sizes its only invoice from the quote that preceded the 429.
+    assert cycle.amounts == ["1000000", "999000", "999000"]
+    wallet.melt.assert_awaited_once()
+    assert events.count("lock") == 2
+    _, rate_limited, rerun = (i for i, e in enumerate(events) if e == "invoice")
+    # The lock is released right after the 429 and the wait happens before the
+    # rerun takes it again.
+    after_rate_limit = events[rate_limited + 1 : rerun]
+    assert after_rate_limit[0] == "unlock"
+    assert sum(_sleeps(after_rate_limit, locked=False)) > _LNURL_RATE_LIMIT_WINDOW
+    assert all(held < _LNURL_RATE_LIMIT_WINDOW for held in _sleeps(events, locked=True))
+    cycle.logger.error.assert_not_called()
+    cycle.logger.warning.assert_called_once()
+    assert "retried" in cycle.logger.warning.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_periodic_payout_leaves_twice_rate_limited_payout_for_next_cycle() -> (
+    None
+):
+    wallet, proofs = _wallet()
+
+    cycle = await _run_payout_cycle(
+        wallet,
+        proofs,
+        mints=["http://mint-a:3338"],
+        invoice_statuses=[429, 429],
+    )
+
+    assert cycle.amounts == ["1000000", "1000000"]
+    assert cycle.events.count("lock") == 2
+    # The spacing before the rerun also counts from a rejected request.
+    assert sum(_sleeps(cycle.events, locked=False)) > _LNURL_RATE_LIMIT_WINDOW
+    wallet.melt_quote.assert_not_awaited()
+    wallet.melt.assert_not_awaited()
+    cycle.logger.error.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fee_payout_spaces_invoice_request_outside_the_wallet_lock() -> None:
+    """The fee address shares its LNURL host's limit with other payouts, and a
+    429 is left for the next cycle without a checkpoint or an alert."""
+    seed_wallet, seed_proofs = _wallet(1000)
+    seed_wallet.melt_quote.return_value.fee_reserve = 0
+    fee_wallet, fee_proofs = _wallet()
+    fee = MagicMock(
+        accumulated_msats=1_000_000, payout_in_progress_msats=0, payout_started_at=None
+    )
+    checkpoint = AsyncMock()
+    cycle = _PayoutCycle([200, 429])
+
+    with cycle.patches(fee_wallet, fee_proofs) as stack:
+        for target, replacement in {
+            "routstr.auth.ROUTSTR_FEE_DEFAULT_PAYOUT": 1,
+            "routstr.auth.ROUTSTR_FEE_PAYOUT_INTERVAL_SECONDS": _PAYOUT_INTERVAL,
+            "routstr.auth.ROUTSTR_LN_ADDRESS": "fees@ln.tld",
+            "routstr.wallet.db.get_routstr_fee": AsyncMock(return_value=fee),
+            "routstr.wallet.db.reset_routstr_fee": checkpoint,
+        }.items():
+            stack.enter_context(patch(target, replacement))
+        await raw_send_to_lnurl(
+            seed_wallet, seed_proofs, "owner@ln.tld", "sat", amount=1000
+        )
+        with pytest.raises(_PayoutCycleDone):
+            await periodic_routstr_fee_payout()
+
+    events = cycle.events
+    assert events.count("invoice") == 2
+    assert sum(_sleeps(events[: events.index("lock")], locked=False)) > (
+        _LNURL_RATE_LIMIT_WINDOW
+    )
+    assert _sleeps(events, locked=True) == []
+    fee_wallet.melt.assert_not_awaited()
+    checkpoint.assert_not_awaited()
+    cycle.logger.error.assert_not_called()
+    cycle.logger.critical.assert_not_called()
+    cycle.logger.warning.assert_called_once()
