@@ -17,9 +17,10 @@ from ..payment.image_pricing import (
     requested_image_count,
     resolution_label,
 )
-from ..payment.models import Architecture, Model, Pricing, TopProvider
+from ..payment.models import Architecture, Model, Pricing, Reasoning, TopProvider
 from . import messages_dispatch
 from .base import BaseUpstreamProvider
+from .reasoning_effort import EFFORT_RANK, apply_reasoning_effort
 from .stream_ownership import aclose_if_needed
 
 if TYPE_CHECKING:
@@ -293,6 +294,67 @@ def _labels(values: Any, case: Callable[[str], str]) -> list[str]:
     return [case(str(value)) for value in values]
 
 
+_EFFORT_RANK_INDEX = {effort: index for index, effort in enumerate(EFFORT_RANK)}
+
+
+def _reasoning(capabilities: Any) -> Reasoning | None:
+    """Translate Venice's capability flags into ``Reasoning`` metadata.
+
+    Venice publishes the effort ladder a model accepts in
+    ``reasoningEffortOptions`` and the level it runs when a request names none
+    in ``defaultReasoningEffort``. Those values are the same vocabulary
+    ``routstr.upstream.reasoning_effort`` snaps requests onto, so the ladder is
+    published as ``supported_efforts``, sorted highest-first as OpenRouter
+    publishes the same field.
+
+    ``mandatory`` is never set. The shared request rewriter treats it as
+    "inject an effort into every request and rewrite ``none``", which would
+    change bodies Venice accepts today (bare requests, ``none``) and, without
+    a valid default, inject the top of the ladder. Requests that
+    name an effort are still snapped onto the ladder.
+
+    A plain reasoning toggle (``supportsReasoning`` without
+    ``supportsReasoningEffort``) publishes nothing: the flag does not say which
+    levels the model takes, so nothing is guessed. Neither does a ladder that
+    only offers ``none``, which would snap every reasoning request to off.
+    """
+    if not isinstance(capabilities, dict):
+        return None
+    if not capabilities.get("supportsReasoning") or not capabilities.get(
+        "supportsReasoningEffort"
+    ):
+        return None
+
+    options = capabilities.get("reasoningEffortOptions")
+    if not isinstance(options, list):
+        return None
+
+    allowed: list[str] = []
+    for option in options:
+        if not isinstance(option, str):
+            continue
+        level = option.strip().lower()
+        if level in _EFFORT_RANK_INDEX and level not in allowed:
+            allowed.append(level)
+    if not allowed or allowed == ["none"]:
+        return None
+
+    allowed.sort(key=_EFFORT_RANK_INDEX.__getitem__)
+
+    default = capabilities.get("defaultReasoningEffort")
+    default_effort = default.strip().lower() if isinstance(default, str) else None
+    if default_effort not in allowed:
+        default_effort = None
+
+    return Reasoning(
+        default_enabled=(
+            default_effort != "none" if default_effort is not None else None
+        ),
+        supported_efforts=allowed,
+        default_effort=default_effort,
+    )
+
+
 class VeniceUpstreamProvider(BaseUpstreamProvider):
     """Upstream provider for the Venice.ai API.
 
@@ -302,6 +364,7 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
     """
 
     provider_type = "venice"
+    reads_max_completion_tokens = True
     default_base_url = "https://api.venice.ai/api/v1"
     platform_url = "https://venice.ai/settings/api"
 
@@ -331,6 +394,32 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
 
     def transform_model_name(self, model_id: str) -> str:
         return model_id.removeprefix("venice/")
+
+    def _apply_reasoning_effort(self, data: dict, model_obj: Model) -> bool:
+        """Venice's chat schema rejects unknown keys, Anthropic ``thinking``
+        included, so it is never forwarded.
+
+        A disabled ``thinking`` with no explicit effort becomes
+        ``reasoning.enabled: false``, the off switch Venice recommends. Venice
+        ignores that switch whenever an effort is sent, so none is added.
+        Any other ``thinking`` has its effort lifted onto ``reasoning_effort``.
+        """
+        thinking = data.get("thinking")
+        reasoning = data.get("reasoning")
+        if (
+            isinstance(thinking, dict)
+            and thinking.get("type") == "disabled"
+            and not thinking.get("effort")
+            and "reasoning_effort" not in data
+            and not (isinstance(reasoning, dict) and reasoning.get("effort"))
+        ):
+            del data["thinking"]
+            data["reasoning"] = {
+                **(reasoning if isinstance(reasoning, dict) else {}),
+                "enabled": False,
+            }
+            return True
+        return apply_reasoning_effort(data, model_obj, drop_thinking=True)
 
     def normalize_image_request_body(self, path: str, body: dict) -> dict:
         quality = body.get("quality")
@@ -594,6 +683,7 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
                 if max_completion_tokens
                 else None,
             ),
+            reasoning=_reasoning(capabilities),
         )
 
     def _parse_pricing(self, raw: Any, model_type: str) -> Pricing | None:

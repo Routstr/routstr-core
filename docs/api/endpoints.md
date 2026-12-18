@@ -631,6 +631,64 @@ token. The change fields are omitted when the mint returns no change. Change is
 only returned when the swap completes within the request (HTTP 200); a swap
 that answers 409 and is finished later by the node does not return change.
 
+Replaying a token this key already deposited is answered from the ledger with
+the same `msats` — and, for a foreign-mint deposit, the same `change_token` —
+instead of being refused as already spent. Replaying a token from a **different**
+key is still refused.
+
+### Check a Top-Up's Outcome
+
+Did this node credit this deposit, and to which key? Use this after a deposit
+whose response was lost (timeout, dropped connection, cancelled request).
+
+```http
+POST /v1/balance/topup/status
+Authorization: Bearer sk-...
+Content-Type: application/json
+```
+
+`/v1/wallet/topup/status` is a deprecated alias.
+
+**Request Body:**
+
+```json
+{
+  "cashu_token": "cashuAeyJ0..."
+}
+```
+
+**Response:**
+
+```json
+{
+  "status": "credited",
+  "api_key": "sk-abc...",
+  "credited_msats": 5000000,
+  "credited_at": 1770000000
+}
+```
+
+| `status` | What the caller may conclude |
+|----------|------------------------------|
+| `credited` | This deposit credited this key. The fields above are its receipt. Do not deposit again and do not reclaim the token. |
+| `pending` | The node has a matching operation with no final receipt yet. Keep your recovery state and ask again; do not deposit again. |
+| `ambiguous` | The node has a matching record that does not prove either outcome. Keep your recovery state and let the node's reconciliation finish. |
+| `not_seen` | No record is visible **for this key, now**. This is not proof that nothing was dispatched, that the token is unspent, or that no deposit was credited elsewhere. |
+
+The query is read-only: it never redeems, credits, refunds or contacts the mint,
+and the status of an undeposited token is unaffected by asking. It is scoped to
+the credential presented — a `sk-` key or a `cashu` token — so a token cannot be
+used to read another key's deposits.
+
+The answer is exact-token only: the same serialized string that was submitted to
+`POST /topup`, minus whitespace. An equivalent re-encoding of the same proofs is
+a different token for this query, and a deposit this node recorded before row
+ids were derived from the token answers `not_seen`. Both cases are why
+`not_seen` is not evidence of non-payment.
+
+A node that does not implement this endpoint answers `404`/`405`; treat that as
+"unsupported", not as `not_seen`, and fall back to the mint's proof states.
+
 ### Refund Balance
 
 Pay out the current balance. The key remains valid at zero balance and can be topped up again. The payout goes to a Lightning address when one is given (in the request or stored on the key), otherwise a Cashu token is returned.
@@ -719,13 +777,15 @@ Returns the change token in the body and in an `X-Cashu` response header. Other 
 | Status | Meaning |
 |--------|---------|
 | `404` | No request was paid with this token. |
-| `425` | The request is still in flight, or its refund is being minted. Retry after `Retry-After` seconds. |
+| `425` | The request is still in flight, its refund is being minted, or a refund that failed before any token was created is waiting to be retried. Retry after `Retry-After` seconds. |
 | `409` `token_already_spent` / `payment_fully_charged` | The request used the whole payment; no change is owed. Drop the token. |
-| `409` `refund_failed` / `refund_unresolved` | Minting the refund failed. Contact the operator with the `payment_request_id` from the body (the paid request's id, not this call's `request_id`). |
+| `409` `refund_failed` / `refund_unresolved` | The outcome of minting the refund is unknown. Contact the operator with the `payment_request_id` from the body (the paid request's id, not this call's `request_id`). |
 | `409` `refund_unavailable` / `refund_not_recorded` | Paid before this node recorded refund outcomes; contact the operator with the `payment_request_id` from the body if change is owed. |
 | `410` | The change was swept after going unclaimed. |
 
-If the node stops while a paid request is in flight and before its charge is settled, the payment is refunded in full, less the mint's input fee for redeeming it: at once on a graceful shutdown, otherwise once the request lifetime the node had when the payment was accepted (`MAX_REQUEST_LIFETIME_SECONDS` plus `REQUEST_CLEANUP_TIMEOUT_SECONDS` and a minute) has passed. Until then the endpoint answers `425`. If a change refund was already minting after inference completed, that refund is awaited and the charge stands; a second refund is never minted. If the mint's outcome is unknown, the refund is not retried and the endpoint answers `409` `refund_unresolved` for manual reconciliation.
+If the node stops while a paid request is in flight and before its charge is settled, the payment is refunded in full, less the mint's input fee for redeeming it: at once on a graceful shutdown, otherwise once the request lifetime the node had when the payment was accepted (`MAX_REQUEST_LIFETIME_SECONDS` plus `REQUEST_CLEANUP_TIMEOUT_SECONDS` and a minute) has passed. Until then the endpoint answers `425`. If a change refund was already minting after inference completed, that refund is awaited and the charge stands; a second refund is never minted. With `X_CASHU_RETRY_UNMINTED_REFUNDS=true`, a refund blocked at mint selection (for example while every trusted mint is cooling down) is retried for the recorded amount. With retries disabled, or if a wallet failure might already have swapped or reserved proofs, the endpoint answers `409` `refund_unresolved` for manual reconciliation.
+
+**Operator rollout:** First upgrade every process sharing the settlement database with the flag off (the default). Only then enable it. To roll back, disable it on all writers and keep the upgraded recovery workers running until no incoming `pending` or `refunding` row has a `refund_amount` different from `amount`. Do not run an older worker against undrained change: it interprets pending payments as full refunds.
 
 ## Confidential Upstream
 

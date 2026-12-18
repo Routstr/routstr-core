@@ -1235,6 +1235,10 @@ def preferred_trusted_mint() -> str:
     raise ValueError("No trusted mint is configured")
 
 
+class NoSpendableMint(ValueError):
+    """Mint selection failed before send touched any proofs."""
+
+
 async def find_trusted_mint_with_funds(
     amount: int,
     unit: str,
@@ -1250,7 +1254,7 @@ async def find_trusted_mint_with_funds(
         balances[mint_url] = sum(proof.amount for proof in proofs)
         if balances[mint_url] >= amount:
             return mint_url
-    raise ValueError(
+    raise NoSpendableMint(
         f"No trusted mint has {amount} {unit} available; balances={balances}"
     )
 
@@ -1293,6 +1297,40 @@ def _trusted_destination_candidates(
     if not selected:
         raise ValueError("At least one trusted destination mint is required")
     return selected
+
+
+async def known_credit(
+    cashu_token: str, key: db.ApiKey, session: db.AsyncSession
+) -> int | None:
+    """The msats this deposit already added to ``key``, or None if it did not.
+
+    Lets a caller replay the receipt for a deposit it already made instead of
+    redeeming the same token again (which the mint would refuse as already
+    spent) or swapping it twice. Read-only.
+
+    A lookup that cannot be answered returns None rather than raising. The
+    fallback is the deposit path this node had before the ledger was
+    searchable: redeem, and let the mint refuse a spent token. A failure here
+    therefore degrades the answer, never the accounting.
+    """
+    from .topup_status import credited_row_for_token, normalize_token
+
+    try:
+        row = await credited_row_for_token(session, normalize_token(cashu_token))
+    except Exception as error:
+        logger.warning(
+            "Could not check whether this deposit was already credited",
+            extra={
+                "event": "cashu_topup_replay_lookup_failed",
+                "key_hash": key.hashed_key[:8],
+                "error": str(error),
+                "error_type": type(error).__name__,
+            },
+        )
+        return None
+    if row is None or row.api_key_hashed_key != key.hashed_key:
+        return None
+    return _sats_to_msats(row.amount) if row.unit == "sat" else row.amount
 
 
 async def credit_balance(
@@ -1374,6 +1412,11 @@ async def _apply_credit_locked(
     the key's refund destination when the key has none yet. When ``swap_id`` is
     present, the same transaction also claims the swap's ``minted`` state, so
     reconciliation can never apply one minted quote twice.
+
+    The ledger row's primary key is derived from the token, inside this
+    transaction, so ``POST .../topup/status`` can find it without scanning and a
+    duplicate id would surface as a write failure here rather than as two
+    receipts for one deposit.
     """
     original_amount = amount
     if unit == "sat":
@@ -1421,8 +1464,11 @@ async def _apply_credit_locked(
                     "Swapped funds were already credited or their journal vanished"
                 )
 
+        from .topup_status import deposit_row_id, normalize_token
+
         session.add(
             db.CashuTransaction(
+                id=deposit_row_id(normalize_token(token)),
                 token=token,
                 amount=original_amount,
                 unit=unit,

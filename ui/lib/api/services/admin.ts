@@ -90,6 +90,16 @@ export type AnalyticsSharingStatus = {
   retry_in_seconds: number | null;
 };
 
+export type AnnouncementRebroadcast = {
+  ok: boolean;
+  event_id: string;
+  pubkey: string;
+  provider_id: string;
+  published: number;
+  total: number;
+  relays: { url: string; ok: boolean }[];
+};
+
 export type CertifyProviderRequest = {
   model_id?: string;
   model_path?: string;
@@ -898,6 +908,13 @@ export class AdminService {
     return await apiClient.patch<{ ok: boolean; npub: string }>(
       '/admin/api/nsec',
       { nsec }
+    );
+  }
+
+  static async rebroadcastAnnouncement(): Promise<AnnouncementRebroadcast> {
+    return await apiClient.post<AnnouncementRebroadcast>(
+      '/admin/api/nostr/announce',
+      {}
     );
   }
 

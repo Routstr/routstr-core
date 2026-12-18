@@ -53,6 +53,15 @@ _UNSUPPORTED_PARAM_PREFIX_RE = re.compile(
 )
 
 
+# Google's unknown-field error, e.g. 'Unknown name "store": Cannot find field.'
+# Nested fields ('Unknown name "x" at ...') don't match.
+_UNKNOWN_FIELD_RE = re.compile(
+    r"unknown\s+name\s+[`'\"](?P<param>[a-zA-Z_][a-zA-Z0-9_]*)[`'\"]\s*:\s*"
+    r"cannot\s+find\s+field",
+    re.IGNORECASE,
+)
+
+
 # Matches upstream error text that rejects a param and names its replacement,
 # e.g. OpenAI's "Unsupported parameter: 'max_tokens' is not supported with this
 # model. Use 'max_completion_tokens' instead." Both names must be quoted so a
@@ -99,6 +108,9 @@ def error_message_from_body(body: bytes | str) -> str:
         if isinstance(body, bytes):
             body = body.decode("utf-8", errors="ignore")
         return body[:500]
+    # Google wraps the error envelope in a list.
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
     if isinstance(data, dict):
         err = data.get("error")
         if isinstance(err, dict):
@@ -212,12 +224,33 @@ def strip_unsupported_param(body: dict, error_message: str) -> tuple[dict, str] 
     return new_body, param
 
 
+# OpenAI bookkeeping fields that never change the response. Only these are
+# dropped on an unknown-field error; a semantic field such as
+# ``response_format`` or ``tools`` surfaces the error instead.
+_UNKNOWN_FIELD_STRIPPABLE = frozenset(
+    {"store", "metadata", "user", "safety_identifier", "prompt_cache_key"}
+)
+
+
+def strip_unknown_field(body: dict, error_message: str) -> tuple[dict, str] | None:
+    """Drop a bookkeeping field Google rejected as an unknown name."""
+    match = _UNKNOWN_FIELD_RE.search(error_message)
+    if not match:
+        return None
+    param = match.group("param")
+    if param not in body or param not in _UNKNOWN_FIELD_STRIPPABLE:
+        return None
+    new_body = {k: v for k, v in body.items() if k != param}
+    return new_body, param
+
+
 # Ordered pipeline of correctors tried on each recoverable rejection.
 # Renaming runs first so a param with a named replacement keeps its value
 # instead of being dropped.
 DEFAULT_CORRECTORS: tuple[Corrector, ...] = (
     rename_unsupported_param,
     strip_unsupported_param,
+    strip_unknown_field,
 )
 
 

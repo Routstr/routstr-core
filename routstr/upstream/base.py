@@ -77,6 +77,7 @@ from ..payment.usage import UsageFieldPresence
 from ..payment.usage_multipliers import pricing_dimensions
 from ..wallet import (
     SPENT_TOKEN_CODES,
+    NoSpendableMint,
     classify_redemption_error,
     recieve_token,
     send_token,
@@ -159,6 +160,10 @@ class _XCashuRefundError(Exception):
         self.token = token
 
 
+class _XCashuRefundNotCreated(HTTPException):
+    """Mint selection failed before the wallet started creating the refund."""
+
+
 class _XCashuRefundUnavailable(Exception):
     """Another settlement of this payment already owns its refund."""
 
@@ -169,6 +174,7 @@ class _XCashuRefund:
         self.token: str | None = None
         self.error: Exception | None = None
         self.claimed = False
+        self.reopened = False
         self.served = False
         self._minting: asyncio.Future[str] | None = None
 
@@ -199,12 +205,21 @@ class _XCashuRefund:
                 amount, unit, mint, request_id=request_id
             )
         except Exception as error:
-            # Minting may have consumed proofs; only the database write is retryable.
+            # Once a token exists it is never minted again; only a refund that
+            # created no token is retryable.
             self.error = error
             if isinstance(error, _XCashuRefundError):
                 self.token = error.token
+            if self.claimed and isinstance(error, _XCashuRefundNotCreated):
+                self.reopened = await x_cashu_settlement.reopen_unminted_refund(
+                    request_id
+                )
+            elif self.claimed:
+                await x_cashu_settlement.finish_refund(request_id, refunded=False)
             logger.error(
-                "X-Cashu refund failed; operator reconciliation required",
+                "X-Cashu refund failed; will retry"
+                if self.reopened
+                else "X-Cashu refund failed; operator reconciliation required",
                 extra={
                     "request_id": request_id,
                     "amount": amount,
@@ -213,8 +228,6 @@ class _XCashuRefund:
                     "error_type": type(error).__name__,
                 },
             )
-            if self.claimed:
-                await x_cashu_settlement.finish_refund(request_id, refunded=False)
             raise
         await x_cashu_settlement.finish_refund(request_id, refunded=True)
         return self.token
@@ -276,10 +289,14 @@ class _XCashuRefund:
                 {
                     "error": {
                         "message": (
-                            "Refund failed; contact the operator with this request_id. "
-                            "Do not resend the original payment token."
-                            if failed
-                            else "Payment succeeded but the upstream request failed"
+                            "Payment succeeded but the upstream request failed"
+                            if not failed
+                            else "Refund failed; claim it later at /v1/balance/refund "
+                            "with the original X-Cashu token. Do not resend it as "
+                            "payment."
+                            if self.reopened
+                            else "Refund failed; contact the operator with this "
+                            "request_id. Do not resend the original payment token."
                         ),
                         "type": "internal_error" if failed else "upstream_error",
                         "code": "refund_failed"
@@ -640,6 +657,9 @@ class BaseUpstreamProvider:
 
     supports_anthropic_messages: bool = False
     supports_decisions: bool = False
+    # Whether the upstream's chat/completions applies ``max_completion_tokens``.
+    # Many OpenAI-compatible APIs read only ``max_tokens`` and ignore it.
+    reads_max_completion_tokens: bool = False
     # When None, the prefix is detected from `base_url` at dispatch time
     # (see `get_litellm_provider_prefix`). Subclasses set this to lock the
     # provider regardless of URL.
@@ -1240,6 +1260,9 @@ class BaseUpstreamProvider:
             return message, upstream_code
         try:
             data = json.loads(body_bytes)
+            # Google wraps the error envelope in a list.
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                data = data[0]
             if isinstance(data, dict):
                 err = data.get("error")
                 if isinstance(err, dict):
@@ -5016,7 +5039,12 @@ class BaseUpstreamProvider:
                     "mint": mint,
                 },
             )
-            raise HTTPException(
+            error_type = (
+                _XCashuRefundNotCreated
+                if isinstance(error, NoSpendableMint)
+                else HTTPException
+            )
+            raise error_type(
                 status_code=401,
                 detail={
                     "error": {

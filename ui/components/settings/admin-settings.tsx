@@ -6,6 +6,7 @@ import {
   AdminService,
   type AnalyticsSharingStatus,
 } from '@/lib/api/services/admin';
+import { getApiErrorMessage } from '@/lib/api/errors';
 import {
   Card,
   CardContent,
@@ -95,6 +96,7 @@ export function AdminSettings() {
   const [passwordSaving, setPasswordSaving] = useState(false);
   const [analyticsStatus, setAnalyticsStatus] =
     useState<AnalyticsSharingStatus | null>(null);
+  const [rebroadcasting, setRebroadcasting] = useState(false);
 
   useEffect(() => {
     loadSettings();
@@ -166,6 +168,28 @@ export function AdminSettings() {
       toast.error(message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRebroadcast = async () => {
+    try {
+      setRebroadcasting(true);
+      const result = await AdminService.rebroadcastAnnouncement();
+      const failed = result.relays
+        .filter((relay) => !relay.ok)
+        .map((relay) => relay.url);
+      const summary = `Sent to ${result.published}/${result.total} relays`;
+      if (failed.length) {
+        toast.warning(summary, { description: `Failed: ${failed.join(', ')}` });
+      } else {
+        toast.success(summary);
+      }
+    } catch (err) {
+      toast.error(
+        getApiErrorMessage(err, 'Failed to rebroadcast the announcement')
+      );
+    } finally {
+      setRebroadcasting(false);
     }
   };
 
@@ -618,6 +642,44 @@ export function AdminSettings() {
               />
             </div>
             {renderSecretField('nsec', 'Private Key (nsec)', 'nsec1...')}
+            <div className='flex flex-col gap-2 border-t pt-4 sm:flex-row sm:items-center sm:justify-between'>
+              <div className='space-y-1'>
+                <Label>Provider announcement</Label>
+                <p className='text-muted-foreground text-sm'>
+                  Re-publish this node&apos;s listing (kind 38421) to all
+                  configured relays now, signed with the saved nsec.
+                </p>
+              </div>
+              <Button
+                variant='outline'
+                onClick={handleRebroadcast}
+                disabled={
+                  loading ||
+                  saving ||
+                  rebroadcasting ||
+                  nostrChanged ||
+                  relaysChanged ||
+                  basicInfoChanged ||
+                  cashuMintsChanged ||
+                  !initialSettings.nsec
+                }
+                title={
+                  nostrChanged ||
+                  relaysChanged ||
+                  basicInfoChanged ||
+                  cashuMintsChanged
+                    ? 'Save your changes first'
+                    : !initialSettings.nsec
+                      ? 'Set and save an nsec first'
+                      : undefined
+                }
+                className='w-full sm:w-auto'
+              >
+                {rebroadcasting
+                  ? 'Broadcasting...'
+                  : 'Rebroadcast announcement'}
+              </Button>
+            </div>
           </CardContent>
           {nostrChanged ? (
             <CardFooter className='justify-start'>

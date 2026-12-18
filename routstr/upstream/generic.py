@@ -177,6 +177,7 @@ class GenericUpstreamProvider(BaseUpstreamProvider):
                     created = model_data.get("created", 0)
                     owned_by = model_data.get("owned_by", "unknown")
                     model_spec = model_data.get("model_spec", {})
+                    reasoning = model_data.get("reasoning")
 
                     resolved = self._native_pricing(model_id, model_spec)
                     if resolved is None and self.use_fallback_pricing:
@@ -260,6 +261,7 @@ class GenericUpstreamProvider(BaseUpstreamProvider):
                             enabled=enabled,
                             upstream_provider_id=None,
                             canonical_slug=None,
+                            reasoning=reasoning,
                         )
                     )
 

@@ -554,6 +554,8 @@ async def test_failover_beyond_balance_envelope_is_rejected(
         "cheap.example.com",
         "cheap.example.com",
     ]
+
+
 @pytest.fixture
 async def raised_envelope_provider_maps(
     patched_db_engine: None,
@@ -1082,3 +1084,347 @@ async def test_nested_param_rejection_keeps_parent_param(
         for _, body in sent_bodies
     )
     assert sent_bodies[-1][0] == "expensive.example.com"
+
+
+def _google_unknown_field(name: str) -> bytes:
+    """Google's list-wrapped rejection of an unknown top-level request field."""
+    return json.dumps(
+        [
+            {
+                "error": {
+                    "code": 400,
+                    "message": "Invalid JSON payload received. "
+                    f'Unknown name "{name}": Cannot find field.',
+                    "status": "INVALID_ARGUMENT",
+                }
+            }
+        ]
+    ).encode()
+
+
+def _json_error(status_code: int, content: bytes) -> httpx.Response:
+    return httpx.Response(
+        status_code, content=content, headers={"content-type": "application/json"}
+    )
+
+
+async def _post_with_transport(
+    client: AsyncClient,
+    fake_transport: Any,
+    url: str,
+    payload: dict[str, Any],
+) -> tuple[Any, bytes]:
+    with (
+        patch(
+            "httpx.AsyncHTTPTransport.handle_async_request",
+            side_effect=fake_transport,
+        ),
+        patch(
+            "routstr.payment.cost_calculation.sats_usd_price",
+            return_value=0.0005,
+        ),
+    ):
+        response = await client.post(url, json=payload)
+        content = await response.aread()
+    return response, content
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 500])
+@pytest.mark.parametrize("endpoint", ["chat", "chat-stream", "responses"])
+async def test_google_unknown_store_is_corrected_on_same_upstream(
+    authenticated_client: AsyncClient,
+    dual_provider_maps: tuple[_StaticProvider, _StaticProvider],
+    status_code: int,
+    endpoint: str,
+) -> None:
+    """Google's 'Unknown name "store"' is stripped and retried in place."""
+    sent_bodies: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_transport(
+        request: httpx.Request, *args: Any, **kwargs: Any
+    ) -> httpx.Response:
+        body = json.loads(await request.aread())
+        sent_bodies.append((request.url.host, body))
+        if "store" in body:
+            return _json_error(status_code, _google_unknown_field("store"))
+        if endpoint == "chat-stream":
+            return _successful_stream_response()
+        if endpoint == "responses":
+            return _successful_responses_api_response()
+        return _successful_upstream_response()
+
+    if endpoint == "responses":
+        url = "/v1/responses"
+        payload: dict[str, Any] = {"model": "dual-model", "store": False, "input": "hi"}
+    else:
+        url = "/v1/chat/completions"
+        payload = {
+            "model": "dual-model",
+            "store": False,
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        if endpoint == "chat-stream":
+            payload["stream"] = True
+
+    response, content = await _post_with_transport(
+        authenticated_client, fake_transport, url, payload
+    )
+
+    assert response.status_code == 200, content
+    assert [host for host, _ in sent_bodies] == [
+        "cheap.example.com",
+        "cheap.example.com",
+    ]
+    assert sent_bodies[0][1]["store"] is False
+    assert sent_bodies[1][1] == {
+        k: v for k, v in sent_bodies[0][1].items() if k != "store"
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("response_format", {"type": "json_object"}),
+        ("tool_choice", "auto"),
+    ],
+)
+async def test_google_unknown_semantic_field_fails_over_with_body_intact(
+    authenticated_client: AsyncClient,
+    dual_provider_maps: tuple[_StaticProvider, _StaticProvider],
+    field: str,
+    value: Any,
+) -> None:
+    """A semantic field is never stripped, so a fallback still honours it."""
+    sent_bodies: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_transport(
+        request: httpx.Request, *args: Any, **kwargs: Any
+    ) -> httpx.Response:
+        body = json.loads(await request.aread())
+        sent_bodies.append((request.url.host, body))
+        if request.url.host == "cheap.example.com":
+            return _json_error(400, _google_unknown_field(field))
+        return _successful_upstream_response()
+
+    response, content = await _post_with_transport(
+        authenticated_client,
+        fake_transport,
+        "/v1/chat/completions",
+        {
+            "model": "dual-model",
+            field: value,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 200, content
+    assert [host for host, _ in sent_bodies] == [
+        "cheap.example.com",
+        "expensive.example.com",
+    ]
+    assert all(body[field] == value for _, body in sent_bodies)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_correction_is_local_to_the_rejecting_upstream(
+    authenticated_client: AsyncClient,
+    dual_provider_maps: tuple[_StaticProvider, _StaticProvider],
+) -> None:
+    """A param one upstream rejected still reaches the fallback."""
+    sent_bodies: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_transport(
+        request: httpx.Request, *args: Any, **kwargs: Any
+    ) -> httpx.Response:
+        body = json.loads(await request.aread())
+        sent_bodies.append((request.url.host, body))
+        if request.url.host == "cheap.example.com":
+            if "temperature" in body:
+                return _json_error(
+                    400,
+                    json.dumps(
+                        {"error": {"message": _UNSUPPORTED_TEMPERATURE}}
+                    ).encode(),
+                )
+            return _json_error(
+                401, json.dumps({"error": {"message": "bad key"}}).encode()
+            )
+        return _successful_upstream_response()
+
+    response, content = await _post_with_transport(
+        authenticated_client,
+        fake_transport,
+        "/v1/chat/completions",
+        {
+            "model": "dual-model",
+            "temperature": 0.2,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 200, content
+    assert [host for host, _ in sent_bodies] == [
+        "cheap.example.com",
+        "cheap.example.com",
+        "expensive.example.com",
+    ]
+    assert "temperature" not in sent_bodies[1][1]
+    assert sent_bodies[2][1]["temperature"] == 0.2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fallback_rejecting_the_same_param_is_corrected_again(
+    authenticated_client: AsyncClient,
+    dual_provider_maps: tuple[_StaticProvider, _StaticProvider],
+) -> None:
+    """Each candidate gets its own correction budget."""
+    sent_bodies: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_transport(
+        request: httpx.Request, *args: Any, **kwargs: Any
+    ) -> httpx.Response:
+        body = json.loads(await request.aread())
+        sent_bodies.append((request.url.host, body))
+        if "store" in body:
+            return _json_error(400, _google_unknown_field("store"))
+        if request.url.host == "cheap.example.com":
+            return _json_error(
+                401, json.dumps({"error": {"message": "bad key"}}).encode()
+            )
+        return _successful_upstream_response()
+
+    response, content = await _post_with_transport(
+        authenticated_client,
+        fake_transport,
+        "/v1/chat/completions",
+        {
+            "model": "dual-model",
+            "store": True,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert response.status_code == 200, content
+    assert [(host, "store" in body) for host, body in sent_bodies] == [
+        ("cheap.example.com", True),
+        ("cheap.example.com", False),
+        ("expensive.example.com", True),
+        ("expensive.example.com", False),
+    ]
+
+
+def _google_missing_signature_error() -> bytes:
+    """Google's 400 for a functionCall part without a thought_signature."""
+    return json.dumps(
+        [
+            {
+                "error": {
+                    "code": 400,
+                    "message": "Function call is missing a thought_signature in "
+                    "functionCall parts. This is required for tools to work "
+                    "correctly, and missing thought_signature may lead to "
+                    "degraded model performance. Additional data, function call "
+                    "`default_api:bash` , position 2.",
+                    "status": "INVALID_ARGUMENT",
+                }
+            }
+        ]
+    ).encode()
+
+
+def _static_gemini_provider(base_url: str, model: Model) -> Any:
+    """A Gemini provider with a fixed catalog, for the compat-surface path."""
+    from routstr.upstream.gemini import GeminiUpstreamProvider
+
+    provider = GeminiUpstreamProvider(
+        base_url=base_url, api_key="key-gemini", provider_fee=1.0
+    )
+    provider.get_cached_models = lambda: [model]  # type: ignore[method-assign]
+
+    async def _no_refresh() -> None:
+        pass
+
+    provider.refresh_models_cache = _no_refresh  # type: ignore[method-assign]
+    return provider
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_gemini_replayed_tool_call_without_signature_reaches_upstream(
+    authenticated_client: AsyncClient,
+) -> None:
+    """A replay that drops ``extra_content`` still satisfies Gemini.
+
+    Gemini's compat surface returns the thought signature as
+    ``tool_calls[].extra_content.google.thought_signature``, a field
+    OpenAI-shaped clients do not round-trip. The second turn of a tool-use
+    conversation must therefore carry Google's documented dummy signature or
+    the upstream rejects the whole request with a 400.
+    """
+    provider = _static_gemini_provider(
+        "https://gemini.example.com/v1beta",
+        _make_model("gemini/gemini-3-flash", 0.001, 0.002),
+    )
+    sent_bodies: list[dict[str, Any]] = []
+
+    async def fake_transport(
+        request: httpx.Request, *args: Any, **kwargs: Any
+    ) -> httpx.Response:
+        body = json.loads(await request.aread())
+        sent_bodies.append(body)
+        tool_call = body["messages"][1]["tool_calls"][0]
+        signature = ((tool_call.get("extra_content") or {}).get("google") or {}).get(
+            "thought_signature"
+        )
+        if not signature:
+            return _json_error(400, _google_missing_signature_error())
+        return _successful_upstream_response()
+
+    async for _ in _install_providers([provider]):
+        response, content = await _post_with_transport(
+            authenticated_client,
+            fake_transport,
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3-flash",
+                "messages": [
+                    {"role": "user", "content": "check the repo"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_9420914712999283340",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": '{"command":"git status"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_9420914712999283340",
+                        "content": "clean",
+                    },
+                ],
+                "tools": [{"type": "function", "function": {"name": "bash"}}],
+            },
+        )
+
+    assert response.status_code == 200, content
+    # Corrected before the wire, so no reactive retry was needed.
+    assert len(sent_bodies) == 1
+    assert (
+        sent_bodies[0]["messages"][1]["tool_calls"][0]["extra_content"]["google"][
+            "thought_signature"
+        ]
+        == "skip_thought_signature_validator"
+    )

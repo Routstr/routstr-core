@@ -350,19 +350,14 @@ async def latest_open(session: AsyncSession, key: ApiKey) -> Refund | None:
     return await _latest_with_status(session, key, REFUND_OPEN_STATUSES)
 
 
-async def latest_stuck(session: AsyncSession, key: ApiKey) -> Refund | None:
-    """Latest claim the reconciler gave up on; needs operator recovery."""
-    return await _latest_with_status(session, key, ("stuck",))
-
-
 async def latest_terminal(session: AsyncSession, key: ApiKey) -> Refund | None:
-    """Latest paid refund of either method.
+    """Latest issued or stuck refund. A stuck claim must not replay an older payout.
 
     Cashu tokens are normally served from cashu_transactions, which tracks
     collection and sweeping; the claim row is the fallback when that ledger
     write failed after the token was already issued.
     """
-    return await _latest_with_status(session, key, ("paid",))
+    return await _latest_with_status(session, key, ("paid", "stuck"))
 
 
 def _delivered_amount_msats(refund: Refund) -> int:

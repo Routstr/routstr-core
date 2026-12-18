@@ -15,6 +15,7 @@ from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from ..nostr.analytics_runtime import analytics_status
+from ..nostr.listing import ListingUnavailableError, rebroadcast_listing
 from ..payment.models import (
     REQUIRED_PRICING_FIELDS,
     Model,
@@ -367,6 +368,22 @@ async def update_nsec(request: Request, payload: NsecUpdate) -> dict[str, object
     settings.nsec = nsec
     settings.npub = npub
     return {"ok": True, "npub": npub}
+
+
+@admin_router.post("/api/nostr/announce", dependencies=[Depends(require_admin_api)])
+async def rebroadcast_provider_announcement() -> dict[str, object]:
+    # Re-publish the kind 38421 provider announcement to every configured relay
+    # now, instead of waiting for the daily re-announce (or signing it by hand
+    # with the nsec outside the node).
+    try:
+        result = await rebroadcast_listing()
+    except ListingUnavailableError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not result["published"]:
+        raise HTTPException(
+            status_code=502, detail="No relay accepted the announcement"
+        )
+    return {"ok": True, **result}
 
 
 class AdminLoginRequest(BaseModel):

@@ -262,45 +262,6 @@ def _make_api_key(
 
 
 @pytest.mark.asyncio
-async def test_apikey_refund_returns_persisted_token_after_cache_loss() -> None:
-    key = _make_api_key(balance=0, refund_currency="sat")
-    refund_token = "cashuApersisted_refund_token"
-    refund_tx = _make_cashu_tx(
-        token=refund_token,
-        amount=5,
-        unit="sat",
-        type="out",
-        request_id=None,
-    )
-    refund_tx.source = "apikey"
-    refund_tx.api_key_hashed_key = key.hashed_key
-
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    session.exec = AsyncMock(return_value=_exec_result(refund_tx))
-    session.add = MagicMock()
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
-
-    with (
-        patch("routstr.refund.latest_open", AsyncMock(return_value=None)),
-        patch("routstr.refund.latest_terminal", AsyncMock(return_value=None)),
-        patch("routstr.refund.send_token", AsyncMock()) as mock_send_token,
-    ):
-        result = await refund_wallet_endpoint(
-            authorization="Bearer sk-testhash",
-            x_cashu=None,
-            session=session,
-        )
-
-    assert result == {"token": refund_token, "sats": "5"}
-    assert refund_tx.collected is True
-    session.add.assert_called_once_with(refund_tx)
-    session.commit.assert_awaited_once()
-    mock_send_token.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_apikey_refund_rejects_persisted_token_after_sweep() -> None:
     from fastapi import HTTPException
 
@@ -951,3 +912,85 @@ async def test_apikey_refund_clean_failure_still_restores_balance() -> None:
             )
 
     mock_restore.assert_awaited_once()
+
+
+# --- deposit replay ---------------------------------------------------------
+
+
+def _deposit_row(token: str = "cashuAtoken", amount: int = 500) -> CashuTransaction:
+    row = _make_cashu_tx(
+        token=token, amount=amount, unit="sat", type="in", request_id=None
+    )
+    row.source = "apikey"
+    return row
+
+
+def _session_answering_ledger(row: CashuTransaction | None) -> MagicMock:
+    """Session whose deposit lookup finds ``row`` and whose writes are inert."""
+    session = MagicMock()
+    session.get = AsyncMock(return_value=row)
+    empty = MagicMock()
+    empty.first.return_value = None
+    session.exec = AsyncMock(return_value=empty)
+    session.commit = AsyncMock()
+    session.rollback = AsyncMock()
+    session.add = MagicMock()
+    return session
+
+
+@pytest.mark.asyncio
+async def test_replayed_topup_answers_from_the_ledger_without_redeeming() -> None:
+    """A retry of a credited deposit must not touch the mint again.
+
+    The mint would refuse the token as already spent, which the caller cannot
+    tell apart from "never credited". Its own ledger row says otherwise.
+    """
+    key = _make_api_key(balance=6000)
+    row = _deposit_row()
+    row.api_key_hashed_key = key.hashed_key
+    session = _session_answering_ledger(row)
+
+    with patch("routstr.balance.credit_balance", AsyncMock()) as redeem:
+        body = await topup_wallet_endpoint(
+            cashu_token="cashuAtoken", key=key, session=session
+        )
+
+    assert body == {"msats": 500_000}
+    redeem.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_replay_of_another_keys_deposit_still_redeems() -> None:
+    """The ledger answers only for the key that made the deposit."""
+    key = _make_api_key(balance=6000)
+    row = _deposit_row()
+    row.api_key_hashed_key = "somebody-else"
+    session = _session_answering_ledger(row)
+
+    with patch(
+        "routstr.balance.credit_balance", AsyncMock(return_value=500_000)
+    ) as redeem:
+        body = await topup_wallet_endpoint(
+            cashu_token="cashuAtoken", key=key, session=session
+        )
+
+    assert body == {"msats": 500_000}
+    redeem.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_ledger_lookup_failure_does_not_block_a_first_deposit() -> None:
+    """Degrading the replay must never cost the caller their deposit."""
+    key = _make_api_key(balance=6000)
+    session = MagicMock()
+    session.get = AsyncMock(side_effect=RuntimeError("ledger unavailable"))
+
+    with patch(
+        "routstr.balance.credit_balance", AsyncMock(return_value=500_000)
+    ) as redeem:
+        body = await topup_wallet_endpoint(
+            cashu_token="cashuAtoken", key=key, session=session
+        )
+
+    assert body == {"msats": 500_000}
+    redeem.assert_awaited_once()

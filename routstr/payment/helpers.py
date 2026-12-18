@@ -1,8 +1,11 @@
+import asyncio
 import base64
 import json
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from io import BytesIO
-from typing import Any
+from typing import TYPE_CHECKING, Any, Iterator
 
 import httpx
 from fastapi import HTTPException, Response
@@ -39,12 +42,29 @@ from .responses_input import (
 )
 from .usage_multipliers import pricing_dimensions, usage_multiplier
 
+if TYPE_CHECKING:
+    from ..upstream.base import BaseUpstreamProvider
+
 logger = get_logger(__name__)
+
+# A completion cap's spellings, and the ones each text endpoint reads. An
+# upstream drops a spelling its API does not have (OpenRouter ignores fields
+# it does not know), so a cap only bounds it when the upstream reads one.
+# On chat, ``max_completion_tokens`` counts only for an upstream that reads it
+# (``reads_max_completion_tokens``): Ollama, DeepSeek and others read only
+# ``max_tokens``.
+_COMPLETION_CAP_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_ENDPOINT_CAP_FIELDS: dict[str, tuple[str, ...]] = {
+    "chat/completions": ("max_tokens",),
+    "completions": ("max_tokens",),
+    "responses": ("max_output_tokens",),
+    "messages": ("max_tokens",),
+}
 
 
 def check_token_balance(
     headers: dict, body: dict, max_cost_for_model: int, *, pricing: dict | None = None
-) -> None:
+) -> int | None:
     if x_cashu := headers.get("x-cashu", None):
         cashu_token = x_cashu
         logger.debug(
@@ -62,7 +82,7 @@ def check_token_balance(
                 "auth_preview": auth[:20] + "..." if len(auth) > 20 else auth,
             },
         )
-        return
+        return None
     else:
         logger.error("No authentication token provided")
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -83,7 +103,7 @@ def check_token_balance(
 
     # Handle regular API keys (sk-*)
     if cashu_token.startswith("sk-"):
-        return
+        return None
 
     try:
         token_obj = deserialize_token_from_string(cashu_token)
@@ -129,6 +149,8 @@ def check_token_balance(
                 "type": "minimum_balance_required",
             },
         )
+
+    return amount_msat
 
 
 async def get_max_cost_for_model(
@@ -198,6 +220,38 @@ async def get_max_cost_for_model(
     return max(settings.min_request_msat, settings.fixed_cost_per_request * 1000)
 
 
+class RequestBodyEstimateCache:
+    """Request-local memoization for candidate-independent body estimates."""
+
+    def __init__(self, body: dict) -> None:
+        self._body = body
+        self._estimate_task: asyncio.Task[tuple[int, int]] | None = None
+
+    async def get(self) -> tuple[int, int]:
+        if self._estimate_task is None:
+            self._estimate_task = asyncio.create_task(
+                _estimate_request_prompt_and_image_tokens(self._body)
+            )
+        return await self._estimate_task
+
+
+_request_body_estimates: ContextVar[RequestBodyEstimateCache | None] = ContextVar(
+    "request_body_estimates", default=None
+)
+
+
+@contextmanager
+def use_request_body_estimates(
+    estimates: RequestBodyEstimateCache,
+) -> Iterator[None]:
+    """Make request-local estimates available without changing call signatures."""
+    token = _request_body_estimates.set(estimates)
+    try:
+        yield
+    finally:
+        _request_body_estimates.reset(token)
+
+
 async def calculate_discounted_max_cost(
     max_cost_for_model: int,
     body: dict,
@@ -205,12 +259,13 @@ async def calculate_discounted_max_cost(
     path: str = "",
     *,
     pricing_trail: dict | None = None,
+    upstream: "BaseUpstreamProvider | None" = None,
 ) -> int:
     """Calculate the discounted max cost for a request using model pricing when available.
 
     Completion discounts are trimmed from the largest declared cap among
-    ``max_tokens`` and ``max_completion_tokens`` (chat/completions) or
-    ``max_output_tokens`` (responses).
+    ``max_tokens``, ``max_completion_tokens`` and ``max_output_tokens``, when
+    ``upstream`` reads one of those sent on this endpoint.
     """
 
     def finish(required: int, adjusted: int | None = None) -> int:
@@ -274,25 +329,13 @@ async def calculate_discounted_max_cost(
 
     adjusted = max_cost_for_model
 
-    messages = body.get("messages")
-    # Estimated over the whole body: a discount driven by message text alone lets
-    # a caller hide prompt weight elsewhere, shrink the reservation, and be billed
-    # for work the reservation never covered.
-    prompt_tokens = estimate_prompt_tokens(body)
-
-    # Images are billed as tokens by the upstream but carry no text for
-    # ``estimate_prompt_tokens`` to count, so they are estimated separately and
-    # added on both the chat (``messages``) and Responses (``input``) paths.
-    image_tokens = 0
-    if isinstance(messages, list):
-        image_tokens += await estimate_image_tokens_in_messages(messages)
-    input_data = body.get("input")
-    if isinstance(input_data, list):
-        converted = responses_input_to_messages(input_data)
-        if converted is None:
-            image_tokens += count_input_images(input_data) * _MAX_ORIGINAL_IMAGE_TOKENS
-        else:
-            image_tokens += await estimate_image_tokens_in_messages(converted)
+    # Prompt and image estimates depend only on the provider-bound request body.
+    # Candidate pricing remains below, but remote image fetches must share the
+    # proxy request's single fetch budget rather than restarting per candidate.
+    request_estimates = _request_body_estimates.get()
+    if request_estimates is None:
+        request_estimates = RequestBodyEstimateCache(body)
+    prompt_tokens, image_tokens = await request_estimates.get()
     if image_tokens > 0:
         logger.debug(
             "Found images in request",
@@ -301,7 +344,6 @@ async def calculate_discounted_max_cost(
                 "image_tokens": image_tokens,
             },
         )
-        prompt_tokens += image_tokens
 
     discounts.update(
         prompt_tokens_estimated=prompt_tokens,
@@ -323,27 +365,21 @@ async def calculate_discounted_max_cost(
     # (Responses API). When a request declares more than one, reserve against
     # the largest: upstream precedence between the fields varies by provider,
     # so the smaller cap may not be honored and the reservation must never
-    # under-cover what the upstream could bill.
-    max_tokens_int: int | None = None
-    for cap_field in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
-        cap_raw = body.get(cap_field)
-        if cap_raw is None:
-            continue
-        try:
-            cap_int = int(cap_raw)
-        except (TypeError, ValueError):
-            logger.warning(
-                "Invalid completion token cap; ignoring in cost adjustment",
-                extra={
-                    "field": cap_field,
-                    "value": str(cap_raw)[:64],
-                    "model": model,
-                },
-            )
-            continue
-        max_tokens_int = (
-            cap_int if max_tokens_int is None else max(max_tokens_int, cap_int)
-        )
+    # under-cover what the upstream could bill. For the same reason a cap
+    # counts only when the upstream reads one of the names sent and every
+    # value is a positive 64-bit integer (no upstream takes a larger count).
+    endpoint = path.strip("/").removeprefix("v1/")
+    read_fields = _ENDPOINT_CAP_FIELDS.get(endpoint, ())
+    if (
+        endpoint == "chat/completions"
+        and upstream is not None
+        and upstream.reads_max_completion_tokens
+    ):
+        read_fields += ("max_completion_tokens",)
+    caps = [body[f] for f in _COMPLETION_CAP_FIELDS if body.get(f) is not None]
+    valid = [cap for cap in caps if type(cap) is int and 0 < cap < 2**63]
+    read = any(body.get(f) is not None for f in read_fields)
+    max_tokens_int = max(valid) if read and len(valid) == len(caps) else None
 
     discounts["completion_cap_used"] = max_tokens_int
     if max_tokens_int is not None:
@@ -354,6 +390,20 @@ async def calculate_discounted_max_cost(
             delta = math.floor(estimated_completion_delta_sats * 1000)
             discounts["completion_delta_msats"] = delta
             adjusted = adjusted - delta
+
+    # ``n`` and ``best_of`` make the upstream generate (and bill) one completion
+    # per choice. Legacy /completions additionally generates that set once for
+    # every prompt in a prompt batch.
+    choices = generated_completion_count(body, path)
+    discounts["completion_choices"] = choices
+    discounts["completion_prompt_count"] = legacy_completion_prompt_count(body, path)
+    if choices > 1:
+        per_choice_sats = max_completion_allowed_sats
+        if max_tokens_int is not None:
+            per_choice_sats = min(
+                per_choice_sats, max(0, max_tokens_int) * model_pricing.completion
+            )
+        adjusted += math.ceil((choices - 1) * per_choice_sats * 1000)
 
     # Settlement scales every token rate when the response reports fast mode
     # or US-only inference, so the hold scales by the same factor up front.
@@ -426,6 +476,49 @@ def reserved_web_searches(body: dict) -> int:
     return total
 
 
+# Far above anything fundable; keeps float hold arithmetic finite for absurd ``n``.
+MAX_COMPLETION_CHOICES = 2**20
+
+
+def completion_choice_count(body: dict) -> int:
+    """Number of completions the upstream may generate: the larger of ``n`` and ``best_of``."""
+    count = 1
+    for field in ("n", "best_of"):
+        raw = body.get(field)
+        if raw is None:
+            continue
+        try:
+            # Round fractional values up so the hold never under-reserves.
+            value = math.ceil(raw) if isinstance(raw, float) else int(raw)
+            count = max(count, value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return min(count, MAX_COMPLETION_CHOICES)
+
+
+def legacy_completion_prompt_count(body: dict, path: str) -> int:
+    """Prompt count for legacy /completions, where prompt arrays may be batches."""
+    canonical_path = path.strip("/")
+    if canonical_path.startswith("v1/"):
+        canonical_path = canonical_path[3:]
+    if canonical_path != "completions":
+        return 1
+
+    prompt = body.get("prompt")
+    if not isinstance(prompt, list) or not prompt:
+        return 1
+    if all(isinstance(token, int) and not isinstance(token, bool) for token in prompt):
+        return 1
+    if all(isinstance(item, (str, list)) for item in prompt):
+        return len(prompt)
+    return 1
+
+
+def generated_completion_count(body: dict, path: str) -> int:
+    """Total generated completions after choice and legacy prompt multiplicity."""
+    return completion_choice_count(body) * legacy_completion_prompt_count(body, path)
+
+
 def estimate_tokens(messages: list) -> int:
     """Estimate tokens for text content, excluding image_url fields."""
     total = 0
@@ -483,6 +576,26 @@ def estimate_prompt_tokens(body: dict) -> int:
         + _count_prompt_token_ids(body.get("prompt"))
         + _count_prompt_token_ids(body.get("input"))
     )
+
+
+async def _estimate_request_prompt_and_image_tokens(body: dict) -> tuple[int, int]:
+    """Return candidate-independent prompt and image token estimates."""
+    prompt_tokens = estimate_prompt_tokens(body)
+    image_tokens = 0
+
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        image_tokens += await estimate_image_tokens_in_messages(messages)
+
+    input_data = body.get("input")
+    if isinstance(input_data, list):
+        converted = responses_input_to_messages(input_data)
+        if converted is None:
+            image_tokens += count_input_images(input_data) * _MAX_ORIGINAL_IMAGE_TOKENS
+        else:
+            image_tokens += await estimate_image_tokens_in_messages(converted)
+
+    return prompt_tokens + image_tokens, image_tokens
 
 
 IMAGE_FETCH_TIMEOUT_SECONDS = 10.0

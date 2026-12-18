@@ -431,3 +431,181 @@ async def test_post_and_stream_surfaces_shutdown_as_503() -> None:
                 "https://gemini.example", "key", {"model": "m"}, None
             )
     assert exc_info.value.status_code == 503
+
+
+def _gemini_provider_and_model() -> tuple[Any, Any]:
+    from routstr.upstream.gemini import GeminiUpstreamProvider
+
+    provider = GeminiUpstreamProvider(api_key="k")
+    model = MagicMock()
+    model.id = "gemini/gemini-3-flash"
+    model.forwarded_model_id = None
+    model.canonical_slug = None
+    return provider, model
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("store", False),
+        ("store", True),
+        ("metadata", {"session": "s1"}),
+        ("safety_identifier", "user-hash"),
+        ("prompt_cache_key", "conversation-1"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_prepare_request_body_drops_openai_bookkeeping_fields(
+    field: str, value: Any, stream: bool
+) -> None:
+    provider, model = _gemini_provider_and_model()
+    body = json.dumps(
+        {"model": "gemini-3-flash", field: value, "stream": stream, "messages": []}
+    ).encode()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        out = provider.prepare_request_body(body, model, include_stream_usage=True)
+    assert out is not None
+    data = json.loads(out)
+    assert field not in data
+    assert data["model"] == "gemini-3-flash"
+    assert data["stream"] is stream
+
+
+def test_prepare_request_body_without_store_is_untouched() -> None:
+    provider, model = _gemini_provider_and_model()
+    body = json.dumps({"model": "gemini-3-flash", "messages": []}).encode()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        assert provider.prepare_request_body(body, model) == body
+
+
+def test_prepare_request_body_forwards_the_modern_completion_cap() -> None:
+    """``max_completion_tokens`` reaches the upstream that the reservation credits.
+
+    ``reads_max_completion_tokens`` discounts the hold against this field, so
+    dropping it on the way out would reserve against a cap the upstream never
+    received.
+    """
+    provider, model = _gemini_provider_and_model()
+    assert provider.reads_max_completion_tokens is True
+    body = json.dumps(
+        {"model": "gemini-3-flash", "max_completion_tokens": 32000, "messages": []}
+    ).encode()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        out = provider.prepare_request_body(body, model)
+    assert out is not None
+    assert json.loads(out)["max_completion_tokens"] == 32000
+
+
+@pytest.mark.parametrize("body", [None, b"", b"not json", b"[1, 2]"])
+def test_prepare_request_body_passes_through_non_object(body: bytes | None) -> None:
+    provider, model = _gemini_provider_and_model()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        assert provider.prepare_request_body(body, model) == body
+
+
+def _replayed_tool_call_body(tool_call: dict[str, Any] | None = None) -> bytes:
+    """A second-turn chat body replaying an assistant tool call."""
+    if tool_call is None:
+        tool_call = {
+            "id": "call_9420914712999283340",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": '{"command":"git status"}',
+            },
+        }
+    return json.dumps(
+        {
+            "model": "gemini-3-flash",
+            "messages": [
+                {"role": "user", "content": "check the repo"},
+                {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_9420914712999283340",
+                    "content": "clean",
+                },
+            ],
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+        }
+    ).encode()
+
+
+def test_prepare_request_body_injects_dummy_signature_on_replayed_tool_call() -> None:
+    """A client that drops ``extra_content`` must not trip Gemini's 400.
+
+    OpenAI-shaped clients keep only ``id``/``type``/``function`` from a tool
+    call, so the thought signature the compat surface returned is gone by the
+    next turn. Google's documented escape hatch is the dummy signature.
+    """
+    provider, model = _gemini_provider_and_model()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        out = provider.prepare_request_body(_replayed_tool_call_body(), model)
+
+    assert out is not None
+    data = json.loads(out)
+    tool_call = data["messages"][1]["tool_calls"][0]
+    assert (
+        tool_call["extra_content"]["google"]["thought_signature"]
+        == DUMMY_THOUGHT_SIGNATURE
+    )
+    # The parts of the tool call a client did keep survive verbatim.
+    assert tool_call["id"] == "call_9420914712999283340"
+    assert tool_call["function"] == {
+        "name": "bash",
+        "arguments": '{"command":"git status"}',
+    }
+    assert data["messages"][0] == {"role": "user", "content": "check the repo"}
+    assert data["messages"][2]["tool_call_id"] == "call_9420914712999283340"
+
+
+def test_prepare_request_body_keeps_the_real_thought_signature() -> None:
+    """A client that round-trips ``extra_content`` keeps its real signature."""
+    provider, model = _gemini_provider_and_model()
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "bash", "arguments": "{}"},
+        "extra_content": {
+            "google": {"thought_signature": "real-signature"},
+            "vendor": {"kept": True},
+        },
+    }
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        out = provider.prepare_request_body(_replayed_tool_call_body(tool_call), model)
+
+    assert out is not None
+    data = json.loads(out)
+    extra = data["messages"][1]["tool_calls"][0]["extra_content"]
+    assert extra["google"]["thought_signature"] == "real-signature"
+    assert extra["vendor"] == {"kept": True}
+
+
+def test_prepare_request_body_signature_injection_is_idempotent() -> None:
+    provider, model = _gemini_provider_and_model()
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        first = provider.prepare_request_body(_replayed_tool_call_body(), model)
+        assert first is not None
+        second = provider.prepare_request_body(first, model)
+
+    # Nothing left to change, so the body is returned untouched.
+    assert second == first
+
+
+def test_prepare_request_body_drops_store_and_injects_signature_together() -> None:
+    """Both corrections land in one pass over the same body."""
+    provider, model = _gemini_provider_and_model()
+    body = json.loads(_replayed_tool_call_body())
+    body["store"] = False
+    with patch.object(provider, "_apply_reasoning_effort", return_value=False):
+        out = provider.prepare_request_body(json.dumps(body).encode(), model)
+
+    assert out is not None
+    data = json.loads(out)
+    assert "store" not in data
+    assert (
+        data["messages"][1]["tool_calls"][0]["extra_content"]["google"][
+            "thought_signature"
+        ]
+        == DUMMY_THOUGHT_SIGNATURE
+    )

@@ -72,46 +72,84 @@ never sends `EOSE` makes provider-id lookup fail and pauses stats publication.
 
 ## Enclava deployment handoff (optional)
 
-An Enclava node can add an **origin-specific release claim** to its existing
-38421. A release claim advertises that origin as a `u`, too. It does not change
-node identity, mark a review positive, prove the process is attested, or alter
-other HTTP/onion endpoints' trust. See [the release-team 8428 format](enclava-release.md).
+For each configured origin the node signs two tags in **its own** kind 38421:
 
-```json
-["attestation", "enclava-tee", "https://api.example.com", "<64 lowercase hex event ID>"]
+```text
+["attestation", "enclava-tee", origin]
+["enclava-node-v1", origin, organization_id, application_id, org_keyring_sha256]
 ```
 
-Deployment tooling should take `IMAGE` (the full `ghcr.io/…@sha256:…`
-reference), `BUILD_ID` and `EVENT_ID` **from the same successful trusted release
-job**, plus the operator's HTTPS `ORIGIN`. Never take these from an unverified
-relay search. From the authenticated Enclava project containing `enclava.toml`,
-with those variables and `STORAGE_PASSWORD_FILE` set:
+The first tag advertises the capability; the second is the operator's
+attribution claim for that origin. `v1` versions this tag's schema; it is not
+the retired v1 kind-8428 release record described in
+[the release format](enclava-release.md).
+
+Clients consume the tuple. The Routstr SDK requires exactly one 5-element
+`enclava-node-v1` tag for the selected origin, validates the org/app UUIDs and
+keyring fingerprint, and rejects the listing (the TEE pin fails closed) if the
+tuple is missing, duplicated, has extra elements, or carries non-canonical
+values. The three values become the expected org/app identity and
+`trusted_org_keyring_sha256` in the verifier policy for the digest the enclave
+attests (SDK: `EnclavaRelease.verifyEnclavaListing`,
+`EnclavaIdentityPolicy.buildEnclavaPolicyForDigest`).
+
+The tuple authorizes nothing on its own. The listing **does not name or select
+a release or release signer**; the client must independently verify a
+[Routstr team release](enclava-release.md) matching the running image and
+verify the fresh channel-bound evidence against both the approved release and
+the operator's claim. No per-node team signature is needed. Changing the tuple
+changes the signed event, so the node republishes. A non-Enclava HTTP or onion
+endpoint gets neither tag.
+
+Deploy the intended `IMAGE` by digest. For the listing, use **your Enclava
+deployment**, not image CI or a public Nostr listing. For an existing node,
+inspect public observations with:
+
+```sh
+enclava describe "$ORIGIN" --json | jq '{organization_id:.platform.organization_id,
+  application_id:.platform.application_id,
+  org_keyring_sha256:.observed_anchors.org_keyring_sha256}'
+```
+
+Use the canonical origin you operate. Confirm the IDs against your Enclava
+account/app and the fingerprint against your org keyring before publishing;
+`describe` reports observations, not independent approval. For a new deployment,
+if these values aren't available yet, deploy first, then deliver the listing
+config once confirmed. Set `ORG_ID`, `APP_ID`, `KEYRING_SHA256` to the three
+confirmed public values. No secret key or verifier policy goes in this file.
+
+From the authenticated Enclava project containing `enclava.toml`:
 
 ```sh
 set -eu
-: "${IMAGE:?}" "${BUILD_ID:?}" "${EVENT_ID:?}" "${ORIGIN:?}" "${STORAGE_PASSWORD_FILE:?}"
+: "${IMAGE:?}" "${ORIGIN:?}" "${STORAGE_PASSWORD_FILE:?}"
+: "${ORG_ID:?}" "${APP_ID:?}" "${KEYRING_SHA256:?}"
 listing=$(mktemp)
 trap 'rm -f "$listing"' EXIT
-jq -cn --arg build "$BUILD_ID" --arg origin "$ORIGIN" --arg id "$EVENT_ID" \
-  '{build_id:$build, origins:{($origin):$id}}' > "$listing"
+jq -cn --arg origin "$ORIGIN" \
+  --arg org "$ORG_ID" --arg app "$APP_ID" --arg keyring "$KEYRING_SHA256" \
+  '{origins:{($origin):{organization_id:$org,
+     application_id:$app, org_keyring_sha256:$keyring}}}' > "$listing"
 enclava deploy --no-input --image "$IMAGE" \
   --storage-password-file "$STORAGE_PASSWORD_FILE" \
   --set-file "ROUTSTR_ENCLAVA_LISTING=$listing"
 ```
 
 `origins` maps each canonical public DNS HTTPS origin (no credentials, path,
-trailing slash, or default port) to its own 8428 ID. Include only origins you
-intend to advertise. The Enclava image auto-generates a node identity on first
-boot if needed; no admin or `HTTP_URL` edit is necessary for these origins.
+trailing slash, or default port) to its own claims. IDs are lowercase hyphenated
+UUIDs; the keyring fingerprint is 64 lowercase hex digits (no prefix). The
+only top-level field is `origins`, and each entry requires exactly the three
+fields shown above. **Migration:** replace the old build-scoped config with
+the object above. Origin entries that are bare release IDs or include release
+IDs/keys are rejected, not carried forward. Invalid entries or duplicate JSON
+keys invalidate the entire mapping rather than signing a partial claim.
 
-The node reads only the public `ROUTSTR_ENCLAVA_LISTING` config file under
-`/state/.enclava/config`, not the whole directory and not a shell environment
-file. The listing worker polls for config delivered after boot. A missing or
-invalid value produces no new attestation claims. Config storage can survive an
-upgrade: the file must match `ROUTSTR_ENCLAVA_BUILD_ID` baked into the image by
-CI. This rejects stale config from other builds; the build ID is a configuration
-guard, **not** a digest or cryptographic proof. Always supply the intended
-mapping on deploy, including when reusing the same image. To stop claiming TEE
+The node reads only the public `ROUTSTR_ENCLAVA_LISTING` file under
+`/state/.enclava/config`. It never fetches an advertised URL or substitutes
+values for the operator. The worker polls for config delivered after boot and
+signs changes automatically. An unchanged node identity config can be reused
+when the image changes. Missing/invalid config produces no new Enclava claims.
+To stop claiming TEE
 for a node that will still be advertised, deploy `origins:{}` with a regular
 HTTP/onion endpoint configured. As with any ordinary node, if no endpoints
 remain the publisher idles; it does not erase previously cached relay events.
