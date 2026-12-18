@@ -2246,6 +2246,7 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> None:
                     unit,
                     amount=payout_amount,
                     on_melt_quote=record_payout,
+                    scale_fee_reserve=True,
                 )
             except Exception as e:
                 if payout_quote_id is not None:
@@ -2637,6 +2638,7 @@ async def periodic_routstr_fee_payout() -> None:
                         "sat",
                         amount=payout_sats,
                         on_melt_quote=checkpoint_quote,
+                        scale_fee_reserve=True,
                     )
                 except _RoutstrFeePayoutAlreadyClaimed:
                     logger.warning("Routstr fee payout was already claimed")

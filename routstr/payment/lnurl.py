@@ -357,11 +357,14 @@ def _select_melt_proofs(
     return None, max(1, required - min(selected_amount, gross_budget))
 
 
-def _estimate_payable_amount(wallet: Wallet, proofs: list[Proof], budget: int) -> int:
+def _estimate_payable_amount(
+    wallet: Wallet, proofs: list[Proof], budget: int, *, scale_fee_reserve: bool
+) -> int:
     """Estimate the largest payable amount before the first invoice request.
 
     Input fees are exact for the largest-first selection; the fee reserve is
-    scaled from this mint's last quote. The quote loop still corrects misses.
+    optionally scaled from this mint's last quote. The quote loop only
+    shrinks the amount, so an overestimated reserve is never paid out.
     """
     selected: list[Proof] = []
     selected_amount = 0
@@ -374,7 +377,7 @@ def _estimate_payable_amount(wallet: Wallet, proofs: list[Proof], budget: int) -
             break
     input_fees = int(wallet.get_fees_for_proofs(selected)) if selected else 0
     reserve = 0
-    if last := _LAST_MELT_FEE_RESERVE.get(str(wallet.url)):
+    if scale_fee_reserve and (last := _LAST_MELT_FEE_RESERVE.get(str(wallet.url))):
         quoted_amount, fee_reserve = last
         reserve = math.ceil(fee_reserve * budget / quoted_amount)
     return budget - input_fees - reserve
@@ -388,6 +391,7 @@ async def raw_send_to_lnurl(
     amount: int | None = None,
     *,
     on_melt_quote: Callable[[str, str], Awaitable[None]] | None = None,
+    scale_fee_reserve: bool = False,
 ) -> int:
     """Send funds to an LNURL address.
 
@@ -395,6 +399,10 @@ async def raw_send_to_lnurl(
         wallet: Wallet instance
         lnurl: LNURL string (can be lightning:, user@host, bech32, or direct URL)
         amount: Amount to send in the specified currency unit
+        scale_fee_reserve: Size the first invoice from this mint's last quote.
+            Fee reserves have a fixed floor, so scaling can overestimate and
+            pay less than the budget allows. Only callers that carry the
+            remainder forward (payouts) should enable it.
 
     Returns:
         Amount actually paid in the specified currency unit
@@ -435,7 +443,9 @@ async def raw_send_to_lnurl(
             f"({min_sendable_sat} - {max_sendable_sat} {unit})"
         )
 
-    estimate = _estimate_payable_amount(wallet, proofs, amount)
+    estimate = _estimate_payable_amount(
+        wallet, proofs, amount, scale_fee_reserve=scale_fee_reserve
+    )
     estimate_msat = estimate * 1000 if unit == "sat" else (estimate // 1000) * 1000
     final_amount = max(lnurl_data["min_sendable"], min(amount_msat, estimate_msat))
 
@@ -462,7 +472,7 @@ async def raw_send_to_lnurl(
                 f"LNURL invoice amount does not match the requested amount "
                 f"(quoted {quoted_amount} {unit}, expected {expected_amount} {unit})"
             )
-        if quoted_amount > 0:
+        if scale_fee_reserve and quoted_amount > 0:
             _LAST_MELT_FEE_RESERVE[str(wallet.url)] = (
                 quoted_amount,
                 int(melt_quote_resp.fee_reserve),

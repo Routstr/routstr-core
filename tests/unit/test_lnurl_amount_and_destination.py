@@ -287,15 +287,52 @@ async def test_raw_send_to_lnurl_sizes_next_invoice_from_last_mint_quote() -> No
         _mock_client(handler),
     ):
         await raw_send_to_lnurl(
-            first_wallet, first_proofs, "owner@ln.tld", "sat", amount=1000
+            first_wallet,
+            first_proofs,
+            "owner@ln.tld",
+            "sat",
+            amount=1000,
+            scale_fee_reserve=True,
         )
         paid = await raw_send_to_lnurl(
-            second_wallet, second_proofs, "owner@ln.tld", "sat", amount=1000
+            second_wallet,
+            second_proofs,
+            "owner@ln.tld",
+            "sat",
+            amount=1000,
+            scale_fee_reserve=True,
         )
 
     assert amounts == ["1000000", "999000", "998000"]
     assert paid == 998_000
     second_wallet.melt_quote.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_raw_send_to_lnurl_ignores_learned_reserve_by_default() -> None:
+    """Refunds settle the full amount, so a reserve learned from a small quote
+    (fixed floor, high ratio) must not shrink the invoice."""
+    amounts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        amounts.append(request.url.params["amount"])
+        return httpx.Response(200, json={"pr": f"invoice-{len(amounts)}"})
+
+    lnurl_module._LAST_MELT_FEE_RESERVE["https://mint.test"] = (10, 2)
+    wallet, proofs = _wallet()
+
+    with (
+        patch.object(lnurl_module, "get_lnurl_data", return_value=LNURL_DATA),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        _mock_client(handler),
+    ):
+        paid = await raw_send_to_lnurl(
+            wallet, proofs, "owner@ln.tld", "sat", amount=1000
+        )
+
+    assert amounts == ["1000000", "999000"]
+    assert paid == 999_000
+    assert lnurl_module._LAST_MELT_FEE_RESERVE["https://mint.test"] == (10, 2)
 
 
 @pytest.mark.asyncio
