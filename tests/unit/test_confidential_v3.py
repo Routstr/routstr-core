@@ -3543,6 +3543,59 @@ async def test_an_evicted_request_without_a_deposit_keeps_the_abandon_fee(
         assert any(c.startswith("fee:") for c in ledger.calls), ledger.calls
 
 
+async def test_the_deposit_verdict_waits_for_a_settlement_that_is_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settlement holds ``state.lock`` while it writes. A connection end
+    that meets it decides the deposit only after it: read earlier, the
+    verdict would see the request as abandoned and charge the deposit,
+    and the settlement would then charge the request as well."""
+    _Ledger(monkeypatch, deposit=DEP, fees=FEES)
+    state = cws.SessionState()
+    state.framing, state.sid, state.h2_ready, state.h2_n = "2", SID, True, 1
+    state.h2_deposit = await cws.reserve_deposit("sk-x", SIG)
+    state.billing = await cws.reserve(
+        "sk-x", "test-model", 16, SIG, session_fee_due=True
+    )
+    state.engaged = True
+    writing = asyncio.Event()
+
+    async def slow_settlement() -> None:
+        async with state.lock:
+            writing.set()
+            await asyncio.sleep(0.05)
+            state.h2_settled += 1  # the request reached its settlement
+
+    settle = asyncio.create_task(slow_settlement())
+    await writing.wait()
+    deposit = await cws._h2_end_deposit(state, "client_gone")
+    await settle
+    assert deposit is not None
+    assert (deposit["outcome"], deposit["reason"]) == ("released", "request_settled")
+    assert not state.h2_deposit_for_request
+
+
+async def test_the_pump_does_not_read_the_next_request_as_a_failed_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The check after a settlement is about the request it settled: when
+    the client's next request was reserved before the pump resumed, that
+    request is not a settlement that failed."""
+    state = cws.SessionState()
+    state.sid, state.h2_n = SID, 1
+    first, nxt = object(), object()
+    state.billing = first
+
+    async def settle(_msg: Any, _ws: Any, st: Any) -> None:
+        st.billing = nxt  # settled, and the next request already reserved
+
+    monkeypatch.setattr(cws, "_settle", settle)
+    errors: list[Any] = []
+    monkeypatch.setattr(cws, "_node_error", lambda *a: errors.append(a))
+    await cws._on_sidecar_text(json.dumps({"type": "usage", "sid": SID, "n": 1}), None, state)  # type: ignore[arg-type]
+    assert errors == []
+
+
 def _const_status(status: str | None) -> Any:
     async def read(_billing: Any) -> str | None:
         return status

@@ -76,6 +76,7 @@ import stat
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from typing import Any, TypeGuard
 
 import websockets
@@ -1431,6 +1432,10 @@ async def _on_sidecar_text(
                 extra={"sid": _short(state.sid)},
             )
             return None
+        # The request this usage settles: the check below is about it, not
+        # about a next request the client may have had reserved by the time
+        # this task resumes.
+        settled_billing = state.billing
         # Shielded: a client disconnect must not cancel settlement halfway.
         settling = asyncio.ensure_future(_settle(msg, websocket, state))
         # The connection's end waits for it: a settlement that outlives the
@@ -1438,7 +1443,11 @@ async def _on_sidecar_text(
         # deposit and send its receipt before the end judges the deposit.
         state.h2_settling = settling
         await asyncio.shield(settling)
-        if state.billing is not None and state.h2_node_error is None:
+        if (
+            settled_billing is not None
+            and state.billing is settled_billing
+            and state.h2_node_error is None
+        ):
             # No receipt was signed and nothing was said: the connection
             # ends, and ``_finalize`` sees what is left.
             _node_error(state, 500, "settlement failed")
@@ -2068,15 +2077,25 @@ async def _reservation_status(billing: Any) -> str | None:
 
 
 async def _h2_finish_deposit(
-    state: SessionState, charge: bool, reason: str
+    state: SessionState,
+    charge: bool,
+    reason: str,
+    decide: Callable[[], tuple[bool, str]] | None = None,
 ) -> dict[str, Any] | None:
     """Charge or release the connection deposit, once. Returns the outcome
     for the client (``{"msat", "outcome", "reason", …}``), or ``None`` when
-    no deposit was held or it could not be finalized."""
+    no deposit was held or it could not be finalized.
+
+    ``decide``, when given, replaces ``charge`` and ``reason`` and runs under
+    ``state.lock``: a settlement holds that lock while it writes, so a
+    verdict read before it could see a request as abandoned that the
+    settlement is finishing, and charge the deposit beside the request."""
     async with state.lock:
         deposit = state.h2_deposit
         if deposit is None:
             return None
+        if decide is not None:
+            charge, reason = decide()
         balance: int | None = None
         for attempt, delay in enumerate((*SETTLE_RETRY_DELAYS, None)):
             try:
@@ -2684,8 +2703,13 @@ async def _h2_end_deposit(state: SessionState, ended: str) -> dict[str, Any] | N
     fee would be the same price a second time."""
     if state.h2_deposit is None:
         return None
-    charge, reason = _h2_deposit_verdict(state, ended)
-    out = await _h2_finish_deposit(state, charge, reason)
+    # The verdict is read under the lock (``decide``), after any settlement
+    # that was writing has finished.
+    out = await _h2_finish_deposit(
+        state, False, "", decide=lambda: _h2_deposit_verdict(state, ended)
+    )
+    charge = out is not None and out["outcome"] == "charged"
+    reason = out["reason"] if out is not None else ""
     if charge and out is not None and state.billing is not None:
         # Only a deposit the database charged pays for the request: one that
         # could not be charged leaves the request to its own outcome (the
