@@ -2124,7 +2124,9 @@ async def test_reservation_covers_the_full_context(billing_db: Any) -> None:
         {"model": "ctx-model", "max_tokens": 8, "max_completion_tokens": 8},
         billing_db.model,
     )
-    assert metadata_only < 10_000 < billing.reserved_msats
+    # (Upstream's helper now holds more for a body without a prompt, but
+    # still far below the full context.)
+    assert metadata_only * 5 < billing.reserved_msats
 
 
 async def test_a_refused_request_credential_is_marked_as_the_credentials(
