@@ -587,8 +587,11 @@ If you started with `--port`, proxy to that port instead of `8000`.
 Each worker runs at most two login checks at once. A busy worker returns HTTP
 429 with `Retry-After: 1` rather than queueing another check. This always applies.
 
-For per-address cooldowns, set Uvicorn's `FORWARDED_ALLOW_IPS` in the process
-environment (`.env` with Compose) and recreate the container:
+For per-address cooldowns, set `FORWARDED_ALLOW_IPS` before Uvicorn starts.
+With Compose, set it in `.env` and recreate the container. When running Uvicorn
+directly, export the variable or start it from the project root with
+`uvicorn routstr.core.main:app --env-file .env`. Uvicorn reads proxy settings
+before importing the app, so the app loading `.env` is too late.
 
 - **Unset** (default): the node warns at startup and skips address cooldowns.
   Leave it unset for shared ingress such as Tor without a client address.
