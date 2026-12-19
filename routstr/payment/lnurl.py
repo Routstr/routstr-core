@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import math
 import socket
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any, TypedDict
 
@@ -60,9 +62,28 @@ class MeltUnpaidError(LNURLError):
     """
 
 
+class InvoiceRateLimitedError(httpx.HTTPStatusError):
+    """The LNURL server answered an invoice request with HTTP 429.
+
+    Raised before any melt quote or melt for that invoice, so the send is
+    safe to rerun. It stays an ``HTTPStatusError`` so callers that do not
+    retry handle it like any other failed LNURL request.
+    """
+
+
 _MAX_LNURL_REDIRECTS = 3
 _MAX_LNURL_RESPONSE_BYTES = 64 * 1024
 _NON_PUBLIC_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+# LNURL servers may rate-limit invoices without Retry-After (Minibits: 1/10s).
+_INVOICE_REQUEST_SPACING = 11.0
+# time.monotonic() of the last invoice request per LNURL host.
+_LAST_INVOICE_REQUEST: dict[str, float] = {}
+
+# Last melt quote per mint as (amount, fee_reserve), to size the next invoice
+# so a payout normally needs a single invoice request.
+_LAST_MELT_FEE_RESERVE: dict[str, tuple[int, int]] = {}
 
 
 async def _require_public_https_destination(url: httpx.URL) -> None:
@@ -256,6 +277,32 @@ async def get_lnurl_data(lnurl: str) -> LNURLData:
     )
 
 
+async def _lnurl_host(lnurl: str) -> str | None:
+    """Host serving an LNURL or Lightning address, None if undecodable.
+
+    Never raises: an unusable address is reported by the send itself.
+    """
+    try:
+        return httpx.URL(await decode_lnurl(lnurl)).host
+    except (LNURLError, ImportError, httpx.InvalidURL):
+        return None
+
+
+async def wait_for_invoice_request_spacing(lnurl: str) -> None:
+    """Sleep until the LNURL host's invoice rate limit allows another request.
+
+    Call this before taking ``wallet_operation_guard``, never inside it: paid
+    requests need that lock and must not stall behind an LNURL rate limit.
+    """
+    host = await _lnurl_host(lnurl)
+    last_request = _LAST_INVOICE_REQUEST.get(host) if host else None
+    if last_request is None:
+        return
+    delay = last_request + _INVOICE_REQUEST_SPACING - time.monotonic()
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+
 async def get_lnurl_invoice(
     callback_url: str, amount_msat: int
 ) -> tuple[str, dict[str, object]]:
@@ -270,9 +317,19 @@ async def get_lnurl_invoice(
 
     Raises:
         LNURLError: If the response is invalid
+        InvoiceRateLimitedError: If the LNURL server answers 429
         httpx.HTTPError: If the HTTP request fails
     """
-    invoice_data = await _fetch_lnurl_json(callback_url, params={"amount": amount_msat})
+    try:
+        invoice_data = await _fetch_lnurl_json(
+            callback_url, params={"amount": amount_msat}
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 429:
+            raise
+        raise InvoiceRateLimitedError(
+            str(exc), request=exc.request, response=exc.response
+        ) from exc
 
     if not isinstance(invoice_data.get("pr"), str):
         raise LNURLError("LNURL callback returned no invoice")
@@ -319,6 +376,32 @@ def _select_melt_proofs(
     return None, max(1, required - min(selected_amount, gross_budget))
 
 
+def _estimate_payable_amount(
+    wallet: Wallet, proofs: list[Proof], budget: int, *, scale_fee_reserve: bool
+) -> int:
+    """Estimate the largest payable amount before the first invoice request.
+
+    Input fees are exact for the largest-first selection; the fee reserve is
+    optionally scaled from this mint's last quote. The quote loop only
+    shrinks the amount, so an overestimated reserve is never paid out.
+    """
+    selected: list[Proof] = []
+    selected_amount = 0
+    for proof in sorted(proofs, key=lambda item: item.amount, reverse=True):
+        if getattr(proof, "reserved", False) is True:
+            continue
+        selected.append(proof)
+        selected_amount += proof.amount
+        if selected_amount >= budget:
+            break
+    input_fees = int(wallet.get_fees_for_proofs(selected)) if selected else 0
+    reserve = 0
+    if scale_fee_reserve and (last := _LAST_MELT_FEE_RESERVE.get(str(wallet.url))):
+        quoted_amount, fee_reserve = last
+        reserve = math.ceil(fee_reserve * budget / quoted_amount)
+    return budget - input_fees - reserve
+
+
 async def raw_send_to_lnurl(
     wallet: Wallet,
     proofs: list[Proof],
@@ -327,6 +410,7 @@ async def raw_send_to_lnurl(
     amount: int | None = None,
     *,
     on_melt_quote: Callable[[str, str], Awaitable[None]] | None = None,
+    scale_fee_reserve: bool = False,
 ) -> int:
     """Send funds to an LNURL address.
 
@@ -334,6 +418,10 @@ async def raw_send_to_lnurl(
         wallet: Wallet instance
         lnurl: LNURL string (can be lightning:, user@host, bech32, or direct URL)
         amount: Amount to send in the specified currency unit
+        scale_fee_reserve: Size the first invoice from this mint's last quote.
+            Fee reserves have a fixed floor, so scaling can overestimate and
+            pay less than the budget allows. Only callers that carry the
+            remainder forward (payouts) should enable it.
 
     Returns:
         Amount actually paid in the specified currency unit
@@ -374,16 +462,33 @@ async def raw_send_to_lnurl(
             f"({min_sendable_sat} - {max_sendable_sat} {unit})"
         )
 
-    final_amount = amount_msat
+    estimate = _estimate_payable_amount(
+        wallet, proofs, amount, scale_fee_reserve=scale_fee_reserve
+    )
+    estimate_msat = estimate * 1000 if unit == "sat" else (estimate // 1000) * 1000
+    # A reserve learned from a quote below its fee floor can leave nothing
+    # payable; start from the full amount then, or every payout stays minimal.
+    final_amount = (
+        min(amount_msat, estimate_msat)
+        if estimate_msat >= lnurl_data["min_sendable"]
+        else amount_msat
+    )
+    lnurl_host = await _lnurl_host(lnurl)
 
     selected_proofs: list[Proof] | None = None
     # Find the largest amount covered by the budget after reserve and input fees.
     for _ in range(8):
         if final_amount < lnurl_data["min_sendable"]:
             raise LNURLError("Cashu melt fees leave no payable LNURL amount")
-        bolt11_invoice, _ = await get_lnurl_invoice(
-            lnurl_data["callback_url"], final_amount
-        )
+        try:
+            bolt11_invoice, _ = await get_lnurl_invoice(
+                lnurl_data["callback_url"], final_amount
+            )
+        finally:
+            # Recorded after the response so the spacing counts from when the
+            # server has seen the request, including a rejected one.
+            if lnurl_host:
+                _LAST_INVOICE_REQUEST[lnurl_host] = time.monotonic()
         melt_quote_resp = await run_mint_operation(
             lambda: wallet.melt_quote(invoice=bolt11_invoice),
             op_name="lnurl_melt_quote",
@@ -398,6 +503,11 @@ async def raw_send_to_lnurl(
             raise LNURLError(
                 f"LNURL invoice amount does not match the requested amount "
                 f"(quoted {quoted_amount} {unit}, expected {expected_amount} {unit})"
+            )
+        if scale_fee_reserve and quoted_amount > 0:
+            _LAST_MELT_FEE_RESERVE[str(wallet.url)] = (
+                quoted_amount,
+                int(melt_quote_resp.fee_reserve),
             )
 
         selected_proofs, shortfall = _select_melt_proofs(
