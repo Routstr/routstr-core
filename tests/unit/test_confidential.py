@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import re
 import threading
@@ -4361,3 +4362,23 @@ def test_the_price_basis_falls_back_to_the_served_price_without_a_list_row(
     cand = conf.Candidate(model=_priced_model("m", 0.01, 0.1), upstream=upstream)
     entry = conf.price_entry("m", cand)
     assert entry is not None and (entry["in"], entry["out"]) == (10_000.0, 100_000.0)
+
+
+def test_a_price_listing_does_not_log_the_settlement_line_per_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from routstr.payment import cost_calculation
+
+    levels: list[int] = []
+    monkeypatch.setattr(
+        cost_calculation.logger, "log", lambda level, *a, **k: levels.append(level)
+    )
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    monkeypatch.setattr(settings, "confidential_price_basis", "list")
+    model = _priced_model("m", 0.01, 0.1)
+    upstream = SimpleNamespace(provider_fee=1.0, get_cached_model_by_id=lambda k: model)
+    assert conf.price_entry("m", conf.Candidate(model=model, upstream=upstream))
+    assert levels == [logging.DEBUG, logging.DEBUG]
+    # A settlement still logs its rates.
+    cost_calculation._get_pricing_rates({"model": "m"}, model, 1.0)  # type: ignore[arg-type]
+    assert levels[2:] == [logging.INFO]

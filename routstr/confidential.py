@@ -1011,7 +1011,10 @@ def price_entry(model_id: str, cand: Candidate) -> dict[str, float] | None:
     from .payment.cost_calculation import _get_pricing_rates
 
     rates = _get_pricing_rates(
-        {"model": model_id}, cand.model, getattr(cand.upstream, "provider_fee", None)
+        {"model": model_id},
+        cand.model,
+        getattr(cand.upstream, "provider_fee", None),
+        quote=True,
     )
     if rates is None:  # fixed-pricing deployment
         in_rate = float(settings.fixed_per_1k_input_tokens) * 1000.0
@@ -1070,7 +1073,10 @@ def _list_price_entry(model_id: str, cand: Candidate) -> dict[str, float] | None
         return None
     try:
         rates = _get_pricing_rates(
-            {"model": model_id}, listed, getattr(upstream, "provider_fee", None)
+            {"model": model_id},
+            listed,
+            getattr(upstream, "provider_fee", None),
+            quote=True,
         )
     except Exception:
         return None

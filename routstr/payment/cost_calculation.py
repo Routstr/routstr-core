@@ -1,3 +1,4 @@
+import logging
 import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -555,8 +556,14 @@ def _get_pricing_rates(
     model_obj: "Model | None",
     provider_fee: float | None,
     pricing_dimensions: Mapping[str, str] | None = None,
+    *,
+    quote: bool = False,
 ) -> tuple[float, float, float, float, str] | None:
     """Get configured rates, falling back to LiteLLM's model cost map.
+
+    ``quote`` is for callers that list prices rather than settle a request:
+    the rates are the same, the per-settlement log line goes to DEBUG (a price
+    list asks for every model at once).
 
     The served ``model_obj`` (when the caller has it) is billed directly;
     otherwise the response's model string is resolved through the alias map,
@@ -651,7 +658,8 @@ def _get_pricing_rates(
             rate * multiplier for rate in (mspp_1k, mspc_1k, mscr_1k, mscw_1k)
         )
 
-    logger.info(
+    logger.log(
+        logging.DEBUG if quote else logging.INFO,
         "Applied model-specific pricing",
         extra={
             "model": response_model,
