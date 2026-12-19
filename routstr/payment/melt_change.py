@@ -1,0 +1,175 @@
+"""NUT-08 change for melts that settle outside ``Wallet.melt``.
+
+cashu builds the change proofs only when ``Wallet.melt`` itself returns
+``paid``. A melt that times out, drops its connection or is answered with
+``pending`` can still settle, and ``Wallet.get_melt_quote`` then discards the
+change the mint signed. The blank outputs' secrets derive from the wallet seed
+and a keyset counter range, so recording that range before the melt is
+dispatched is enough to restore the change later, in any process.
+
+Every function here must run under ``wallet_operation_guard``.
+"""
+
+from __future__ import annotations
+
+from cashu.core.base import Proof
+from cashu.core.helpers import calculate_number_of_blank_outputs
+from cashu.wallet.crud import bump_secret_derivation, get_proofs
+from cashu.wallet.wallet import Wallet
+from sqlmodel import col, delete
+
+from ..core.db import MeltChangeOutputs, create_session
+from ..core.logging import get_logger
+from ..mint import run_mint_operation
+
+logger = get_logger(__name__)
+
+
+async def record_melt_change_outputs(
+    wallet: Wallet, quote_id: str, fee_reserve_sat: int
+) -> None:
+    """Persist which blank outputs the next ``wallet.melt`` call will send.
+
+    Call directly before ``wallet.melt`` with the same ``fee_reserve_sat``:
+    the melt derives its blank outputs from the keyset counter as its first
+    step, so nothing else may advance the counter in between.
+    """
+    count = calculate_number_of_blank_outputs(fee_reserve_sat)
+    if count == 0:
+        return
+    counter = await bump_secret_derivation(
+        db=wallet.db, keyset_id=wallet.keyset_id, skip=True
+    )
+    async with create_session() as session:
+        await session.merge(
+            MeltChangeOutputs(
+                mint_url=str(wallet.url),
+                quote_id=quote_id,
+                keyset_id=wallet.keyset_id,
+                counter=counter,
+                count=count,
+            )
+        )
+        await session.commit()
+
+
+async def forget_melt_change_outputs(wallet: Wallet, quote_id: str) -> None:
+    """Drop the record of a melt that has no change left to recover.
+
+    Never raises: a leftover record is harmless, and callers are on paths
+    whose own outcome must not be replaced by a bookkeeping error.
+    """
+    try:
+        await _delete_record(str(wallet.url), quote_id)
+    except Exception as error:
+        logger.warning(
+            "Could not drop a melt change record",
+            extra={
+                "mint_url": str(wallet.url),
+                "quote_id": quote_id,
+                "error": str(error),
+            },
+        )
+
+
+async def recover_melt_change(wallet: Wallet, quote_id: str) -> int:
+    """Store the change of a melt that was learned as paid after the fact.
+
+    Returns the value added to the wallet. Repeating it adds nothing: outputs
+    the wallet already holds are skipped and the record is dropped once done.
+    The keyset counter is never touched. Never raises, because the payment is
+    settled whatever happens here; on failure the record stays for the next
+    attempt.
+    """
+    try:
+        return await _recover_melt_change(wallet, quote_id)
+    except Exception as error:
+        logger.error(
+            "Could not recover the change of a paid melt; its record is kept",
+            extra={
+                "mint_url": str(wallet.url),
+                "quote_id": quote_id,
+                "error": str(error),
+            },
+        )
+        return 0
+
+
+async def _recover_melt_change(wallet: Wallet, quote_id: str) -> int:
+    mint_url = str(wallet.url)
+    async with create_session() as session:
+        record = await session.get(MeltChangeOutputs, (mint_url, quote_id))
+    if record is None:
+        return 0
+
+    secrets, rs, paths = await wallet.generate_secrets_from_to(
+        record.counter, record.counter + record.count - 1, keyset_id=record.keyset_id
+    )
+    stored = {
+        proof.secret for proof in await get_proofs(db=wallet.db, id=record.keyset_id)
+    }
+    missing = [
+        (secret, r, path)
+        for secret, r, path in zip(secrets, rs, paths)
+        if secret not in stored
+    ]
+    restored: list[Proof] = []
+    if missing:
+        missing_secrets = [secret for secret, _, _ in missing]
+        missing_rs = [r for _, r, _ in missing]
+        missing_paths = [path for _, _, path in missing]
+        # The mint matches on the blinded message alone, so the amount is a dummy.
+        outputs, _ = wallet._construct_outputs(
+            [1] * len(missing), missing_secrets, missing_rs, keyset_id=record.keyset_id
+        )
+        # Wallet.restore_promises stores what it restores and leaves the counter
+        # alone, unlike restore_promises_from_to, which would rewind it.
+        _, restored = await run_mint_operation(
+            lambda: wallet.restore_promises(
+                outputs, missing_secrets, missing_rs, missing_paths
+            ),
+            op_name="melt_change_restore",
+            mint_url=mint_url,
+            retry_timeouts=False,
+            # A melt that timed out has just opened the transport cooldown.
+            allow_during_cooldown=True,
+        )
+
+    # cashu leaves the melt's inputs reserved unless they equal amount plus fee
+    # reserve exactly. Only what the mint reports as spent is removed.
+    inputs: list[Proof] = await get_proofs(db=wallet.db, melt_id=quote_id)
+    spendable: list[Proof] = []
+    if restored or inputs:
+        spendable = await run_mint_operation(
+            lambda: wallet.invalidate(restored + inputs, check_spendable=True),
+            op_name="melt_change_check_state",
+            mint_url=mint_url,
+            retry_timeouts=False,
+            allow_during_cooldown=True,
+        )
+    spendable_secrets = {proof.secret for proof in spendable}
+    recovered = sum(
+        proof.amount for proof in restored if proof.secret in spendable_secrets
+    )
+
+    await _delete_record(mint_url, quote_id)
+    logger.info(
+        "Recovered the change of a melt that settled outside the melt call",
+        extra={
+            "mint_url": mint_url,
+            "quote_id": quote_id,
+            "recovered": recovered,
+            "unit": wallet.unit.name,
+        },
+    )
+    return recovered
+
+
+async def _delete_record(mint_url: str, quote_id: str) -> None:
+    async with create_session() as session:
+        await session.exec(  # type: ignore[call-overload]
+            delete(MeltChangeOutputs)
+            .where(col(MeltChangeOutputs.mint_url) == mint_url)
+            .where(col(MeltChangeOutputs.quote_id) == quote_id)
+        )
+        await session.commit()

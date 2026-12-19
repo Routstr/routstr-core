@@ -25,6 +25,11 @@ from ..mint import (
     is_mint_rate_limited,
     run_mint_operation,
 )
+from .melt_change import (
+    forget_melt_change_outputs,
+    record_melt_change_outputs,
+    recover_melt_change,
+)
 
 # cashu 0.21 compat for httpx>=0.28 and older mints; see routstr.cashu_compat.
 # Installed at import so no mint call can run before the patches.
@@ -646,6 +651,8 @@ async def _pay_invoice(
     quoted_amount = int(melt_quote_resp.amount)
     # Cashu uses this argument only to size blank outputs, not set mint fees.
     change_budget = sum(proof.amount for proof in proofs) - quoted_amount
+    # cashu builds the change only when wallet.melt itself returns paid.
+    await record_melt_change_outputs(wallet, melt_quote_resp.quote, change_budget)
     await wallet.set_reserved_for_send(proofs, reserved=True)
 
     try:
@@ -669,6 +676,7 @@ async def _pay_invoice(
             # reserved as though a Lightning payment could still settle.
             await wallet.set_reserved_for_melt(proofs, reserved=False, quote_id=None)
             await wallet.set_reserved_for_send(proofs, reserved=False)
+            await forget_melt_change_outputs(wallet, melt_quote_resp.quote)
             raise
         if str(error) == "could not pay invoice." and error.__context__ is None:
             # Cashu raises this exact error for a direct UNPAID response.
@@ -693,9 +701,11 @@ async def _pay_invoice(
 
     melt_state = getattr(melt_response, "state", None)
     if melt_state == MeltQuoteState.paid:
+        await forget_melt_change_outputs(wallet, melt_quote_resp.quote)
         return final_amount
     if melt_state == MeltQuoteState.unpaid:
         await wallet.set_reserved_for_send(proofs, reserved=False)
+        await forget_melt_change_outputs(wallet, melt_quote_resp.quote)
         raise MeltUnpaidError("Cashu mint confirmed that the melt was unpaid")
 
     try:
@@ -716,6 +726,7 @@ async def _pay_invoice(
         ) from reconciliation_error
 
     if quote is not None and quote.state == MeltQuoteState.paid:
+        await recover_melt_change(wallet, melt_quote_resp.quote)
         return final_amount
     if quote is not None and quote.state == MeltQuoteState.unpaid:
         # A just-dispatched quote can briefly report unpaid before transitioning.

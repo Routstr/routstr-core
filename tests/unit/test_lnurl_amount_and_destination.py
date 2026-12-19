@@ -9,7 +9,7 @@ import asyncio
 import math
 import socket
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -40,6 +40,18 @@ LNURL_DATA = {
     "min_sendable": 1_000,
     "max_sendable": 100_000_000,
 }
+
+
+@pytest.fixture(autouse=True)
+def no_melt_change_records() -> Iterator[None]:
+    """The wallets here are mocks, with no database to record blank outputs in."""
+    with (
+        patch("routstr.payment.lnurl.record_melt_change_outputs", AsyncMock()),
+        patch("routstr.payment.lnurl.forget_melt_change_outputs", AsyncMock()),
+        patch("routstr.payment.lnurl.recover_melt_change", AsyncMock(return_value=0)),
+    ):
+        yield
+
 
 EXPECTED_QUOTE_SAT = 999
 

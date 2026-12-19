@@ -16,6 +16,17 @@ from routstr.wallet import _payout_mint_and_unit
 
 
 @pytest.fixture(autouse=True)
+def no_melt_change_records() -> Iterator[None]:
+    """The wallets here are mocks, with no database to record blank outputs in."""
+    with (
+        patch("routstr.payment.lnurl.record_melt_change_outputs", AsyncMock()),
+        patch("routstr.payment.lnurl.forget_melt_change_outputs", AsyncMock()),
+        patch("routstr.payment.lnurl.recover_melt_change", AsyncMock(return_value=0)),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def empty_cross_wallet_proofs() -> Iterator[None]:
     """No other wallet holds proofs and no platform fee is owed, so only this
     wallet's own bound applies."""

@@ -37,6 +37,17 @@ from routstr.wallet import (
 
 
 @pytest.fixture(autouse=True)
+def no_melt_change_records() -> Generator[None, None, None]:
+    """The wallets here are mocks, with no database to record blank outputs in."""
+    with (
+        patch("routstr.wallet.record_melt_change_outputs", AsyncMock()),
+        patch("routstr.wallet.forget_melt_change_outputs", AsyncMock()),
+        patch("routstr.wallet.recover_melt_change", AsyncMock(return_value=0)),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def isolate_wallet_runtime_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Generator[None, None, None]:

@@ -1287,6 +1287,26 @@ class RoutstrFee(SQLModel, table=True):  # type: ignore
     payout_unit: str | None = Field(default=None)
 
 
+class MeltChangeOutputs(SQLModel, table=True):  # type: ignore
+    """Blank outputs sent with a melt whose change is not in the wallet yet.
+
+    cashu builds NUT-08 change only when the melt call itself returns ``paid``.
+    The outputs' secrets derive from the wallet seed and this counter range, so
+    the row is what lets a later reconcile, in any process, restore the change
+    the mint signed.
+    """
+
+    __tablename__ = "melt_change_outputs"
+    mint_url: str = Field(primary_key=True)
+    quote_id: str = Field(primary_key=True)
+    keyset_id: str = Field()
+    counter: int = Field(sa_type=BigInteger)
+    count: int = Field()
+    created_at: int = Field(
+        default_factory=lambda: int(time.time()), sa_type=UnixTimestamp
+    )
+
+
 class NsecState(str, Enum):
     """Ownership state of the node's nsec — an explicit 3-state machine.
 
