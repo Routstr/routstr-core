@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from routstr.core.db import ApiKey
+from routstr.core.db import ApiKey, LightningInvoice
+from routstr.core.settings import settings
+from routstr.lightning import _trusted_mint_candidates
 from routstr.mint import MintCooldownError
 from routstr.wallet import MintConnectionError
 
@@ -102,7 +104,52 @@ async def test_topup_with_authorization_header(
     assert body["amount_sats"] == 500
     assert body["bolt11"].startswith("lnbc")
     allowed_mints = patch_invoice_generation.call_args.kwargs["allowed_mints"]
-    assert allowed_mints == ["http://localhost:3338"]
+    assert allowed_mints == ["http://localhost:3338", *_trusted_mint_candidates()]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_topup_invoice_falls_back_from_unreachable_key_mint(
+    integration_client: AsyncClient,
+    integration_session: AsyncSession,
+    seeded_topup_key: str,
+) -> None:
+    """The quote lands on another trusted mint; the key keeps its refund mint."""
+    key_mint = "http://localhost:3338"
+    other_mint = "http://other-mint:3338"
+    attempted: list[str] = []
+
+    async def fake_get_wallet(mint_url: str, unit: str, **kwargs: object) -> Any:
+        attempted.append(mint_url)
+        if mint_url == key_mint:
+            raise ConnectionError("key mint down")
+        wallet = MagicMock()
+        wallet.request_mint = AsyncMock(
+            return_value=MagicMock(request="lnbc500n1pother", quote="other-quote")
+        )
+        return wallet
+
+    with (
+        patch.object(settings, "primary_mint", other_mint),
+        patch.object(settings, "cashu_mints", [other_mint, key_mint]),
+        patch("routstr.lightning.get_wallet", side_effect=fake_get_wallet),
+        patch("routstr.lightning.mint_cooldown_remaining", return_value=0.0),
+    ):
+        resp = await integration_client.post(
+            V2_PATH,
+            json={"amount_sats": 500, "purpose": "topup"},
+            headers={"Authorization": f"Bearer {seeded_topup_key}"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert attempted == [key_mint, other_mint]
+    invoice = await integration_session.get(LightningInvoice, resp.json()["invoice_id"])
+    assert invoice is not None
+    assert invoice.mint_url == other_mint
+    key = await integration_session.get(ApiKey, seeded_topup_key[3:])
+    assert key is not None
+    await integration_session.refresh(key)
+    assert key.refund_mint_url == key_mint
 
 
 @pytest.mark.integration

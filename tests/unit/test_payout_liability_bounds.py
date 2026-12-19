@@ -103,6 +103,18 @@ async def test_owner_balance_never_exceeds_global_surplus() -> None:
 
 
 @pytest.mark.asyncio
+async def test_topup_collateral_on_another_mint_is_not_owner_surplus() -> None:
+    """A key refunding from A, topped up by 50 sats minted on B (Lightning
+    fallback), leaves B's owner surplus at B's own 20 sats, not 70."""
+    with (
+        _liabilities({MINT_A: 150}, total_sats=150),
+        _wallet_db({MINT_A: 100, MINT_B: 70}),
+    ):
+        assert await _owner_balance_for_mint_and_unit(MINT_B, "sat", 70) == 20
+        assert await _owner_balance_for_mint_and_unit(MINT_A, "sat", 100) == 0
+
+
+@pytest.mark.asyncio
 async def test_proofs_of_an_untrusted_mint_do_not_raise_the_bound() -> None:
     """Only configured mints back the global surplus."""
     with (

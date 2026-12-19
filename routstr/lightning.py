@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator
 
+import httpx
 from cashu.core.base import MintQuoteState
+from cashu.core.errors import CashuError
 from cashu.core.nuts import nut20
 from cashu.core.split import amount_split
 from cashu.wallet.crud import (
@@ -34,12 +36,14 @@ from .core.logging import get_logger
 from .core.settings import settings
 from .mint import (
     MintCooldownError,
+    MintError,
     is_mint_rate_limited,
     mint_cooldown_remaining,
     run_mint_operation,
 )
 from .wallet import (
     MintConnectionError,
+    _wallet_mint_load_errors,
     get_wallet,
     is_mint_connection_error,
     wallet_operation_guard,
@@ -214,9 +218,13 @@ async def _request_mint_with_fallback(
     else:
         candidates = trusted
     all_rate_limited = bool(candidates)
+    # Any mint that may recover makes the outcome retryable, whatever the order.
+    saw_retryable = False
+    last_mint_error: Exception | None = None
     for mint_url in candidates:
         cooldown = mint_cooldown_remaining(mint_url)
         if cooldown > 0:
+            saw_retryable = True
             tried.append(f"{mint_url}: cooling down")
             logger.info(
                 "Skipping mint during cooldown",
@@ -246,15 +254,29 @@ async def _request_mint_with_fallback(
         except Exception as e:
             tried.append(f"{mint_url}: {type(e).__name__}")
             rate_limited = is_mint_rate_limited(e)
-            if not is_mint_connection_error(e) and not rate_limited:
+            transport = is_mint_connection_error(e)
+            # get_wallet caches a load failure the mint answered; anything else
+            # it raises (e.g. a locked wallet DB) is local and must not fall back.
+            load_error = _wallet_mint_load_errors.get(f"{mint_url}_sat")
+            if not (
+                rate_limited
+                or transport
+                or (load_error is not None and load_error[1] is e)
+                or isinstance(e, (MintError, CashuError, httpx.HTTPStatusError))
+            ):
                 raise
             if not rate_limited:
                 all_rate_limited = False
+            if rate_limited or transport:
+                saw_retryable = True
+            else:
+                last_mint_error = e
             logger.warning(
                 "request_mint failed, trying fallback mint",
                 extra={
                     "failed_mint": mint_url,
                     "error": str(e),
+                    "error_type": type(e).__name__,
                     "tried": tried,
                 },
             )
@@ -262,6 +284,8 @@ async def _request_mint_with_fallback(
     if all_rate_limited:
         slowest = max(candidates, key=mint_cooldown_remaining)
         raise MintCooldownError(slowest, mint_cooldown_remaining(slowest))
+    if last_mint_error is not None and not saw_retryable:
+        raise last_mint_error
     raise MintConnectionError(f"All mints failed for request_mint: {tried}")
 
 
@@ -394,10 +418,13 @@ async def create_invoice(
         allowed_mints = None
         if request.purpose == "topup":
             assert topup_api_key is not None
-            # A key's liabilities are attributed to a single refund mint. Keep
-            # top-up collateral on that same mint so balances and payouts cannot
-            # misclassify funds held by another mint as owner profit.
-            allowed_mints = [topup_api_key.refund_mint_url or settings.primary_mint]
+            # Prefer the key's mint, fall back to any trusted one. The key keeps
+            # its refund mint either way, as with a cashu top-up from another
+            # trusted mint; payouts bound owner surplus by total liability too.
+            allowed_mints = [
+                topup_api_key.refund_mint_url or settings.primary_mint,
+                *_trusted_mint_candidates(),
+            ]
         bolt11, payment_hash, mint_url = await generate_lightning_invoice(
             request.amount_sats, description, allowed_mints=allowed_mints
         )
