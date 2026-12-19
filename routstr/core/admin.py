@@ -56,7 +56,7 @@ from .exceptions import json_compliant
 from .ledger_analytics import get_ledger_usage_dashboard
 from .log_manager import log_manager
 from .logging import get_logger
-from .login_limiter import client_key, login_limiter
+from .login_limiter import LoginLimiter, client_key
 from .provider_slugs import allocate_unique_provider_slug
 from .redaction import SECRET_PLACEHOLDER
 from .settings import (
@@ -386,19 +386,12 @@ class AdminLoginRequest(BaseModel):
     password: str
 
 
-@admin_router.post("/api/login")
-async def admin_login(
-    request: Request, payload: AdminLoginRequest
-) -> dict[str, object]:
-    address = client_key(request.client.host if request.client else None)
-    retry_after = login_limiter.retry_after(address)
-    if retry_after is not None:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many failed login attempts",
-            headers={"Retry-After": str(retry_after)},
-        )
+MAX_CONCURRENT_LOGINS = 2
+login_limiter = LoginLimiter()
+_login_checks: set[asyncio.Task[bool]] = set()
 
+
+async def _verify_login(password: str, address: str | None) -> bool:
     async with create_session() as session:
         secret = await get_secret(session)
         # Read the hash while the session is open; the ORM object is detached
@@ -408,24 +401,44 @@ async def admin_login(
     if not password_hash:
         raise HTTPException(status_code=500, detail="Admin password not configured")
 
-    if not login_limiter.try_start_check():
+    valid = await asyncio.to_thread(vault.verify_password, password, password_hash)
+    login_limiter.record_result(address, valid)
+    return valid
+
+
+def _login_check_done(check: asyncio.Task[bool]) -> None:
+    _login_checks.discard(check)
+    if not check.cancelled():
+        check.exception()  # The requesting task may already have disconnected.
+
+
+@admin_router.post("/api/login")
+async def admin_login(
+    request: Request, payload: AdminLoginRequest
+) -> dict[str, object]:
+    address = client_key(request.client)
+    retry_after = login_limiter.retry_after(address)
+    if retry_after is not None:
+        unit = "second" if retry_after == 1 else "seconds"
         raise HTTPException(
             status_code=429,
-            detail="Too many concurrent login attempts",
+            detail=f"Too many failed attempts. Try again in {retry_after} {unit}.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if len(_login_checks) >= MAX_CONCURRENT_LOGINS:
+        raise HTTPException(
+            status_code=429,
+            detail="Login is busy. Try again in 1 second.",
             headers={"Retry-After": "1"},
         )
-    # scrypt runs in a worker thread so it never blocks the event loop. The
-    # slot is freed when the thread finishes, not when this request ends: a
-    # client that disconnects mid-check must not free a slot whose thread is
-    # still burning CPU.
-    check = asyncio.ensure_future(
-        asyncio.to_thread(vault.verify_password, payload.password, password_hash)
-    )
-    check.add_done_callback(lambda _: login_limiter.finish_check())
+
+    # Claim a slot before any await. The check owns it until the thread exits,
+    # even if the request is cancelled. Only a live request issues a session.
+    check = asyncio.create_task(_verify_login(payload.password, address))
+    _login_checks.add(check)
+    check.add_done_callback(_login_check_done)
     if not await asyncio.shield(check):
-        login_limiter.record_failure(address)
         raise HTTPException(status_code=401, detail="Invalid password")
-    login_limiter.record_success(address)
 
     token = secrets.token_urlsafe(32)
     expiry_timestamp = (

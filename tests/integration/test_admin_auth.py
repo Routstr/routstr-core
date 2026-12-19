@@ -12,23 +12,21 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Iterator
 
 import pytest
-from httpx import AsyncClient, Response
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient, Response
+from uvicorn import Config
 
 from routstr.core import admin, vault
 from routstr.core.db import create_session, set_admin_password
-from routstr.core.login_limiter import LoginLimiter, login_limiter
+from routstr.core.login_limiter import LoginLimiter
 
 
 @pytest.fixture(autouse=True)
-def _reset_login_limiter() -> Iterator[None]:
-    # The limiter is process-wide; failures from one test must not lock the
-    # next test's client out.
-    login_limiter.reset()
-    yield
-    login_limiter.reset()
+def _isolate_login_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    monkeypatch.setattr(admin, "login_limiter", LoginLimiter())
 
 
 async def _seed_password(password: str) -> None:
@@ -81,18 +79,39 @@ async def test_login_rejects_wrong_password(
 
 
 @pytest.mark.integration
-@pytest.mark.asyncio
-async def test_login_locks_out_after_repeated_failures(
-    integration_client: AsyncClient,
+@pytest.mark.parametrize(
+    ("allow_ips", "forwarded", "expected"),
+    [
+        (None, None, 200),
+        (None, "192.0.2.7", 200),
+        ("", None, 429),
+        ("127.0.0.1", None, 200),
+        ("127.0.0.1", "192.0.2.7", 429),
+    ],
+)
+async def test_login_cooldown_needs_an_explicit_source(
+    integration_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_ips: str | None,
+    forwarded: str | None,
+    expected: int,
 ) -> None:
+    if allow_ips is not None:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", allow_ips)
     await _seed_password("correct horse")
-    for _ in range(login_limiter.free_attempts):
-        assert (await _login(integration_client, "wrong horse")).status_code == 401
-
-    # Locked out: even the right password is refused without being checked.
-    resp = await _login(integration_client, "correct horse")
-    assert resp.status_code == 429
-    assert int(resp.headers["Retry-After"]) >= 1
+    config = Config(integration_app, log_config=None)
+    config.load()
+    transport = ASGITransport(app=config.loaded_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        if forwarded:
+            client.headers["X-Forwarded-For"] = forwarded
+        for _ in range(5):
+            assert (await _login(client, "wrong horse")).status_code == 401
+        resp = await _login(client, "correct horse")
+        assert resp.status_code == expected
+        if forwarded and expected == 429:
+            client.headers["X-Forwarded-For"] = "192.0.2.8"
+            assert (await _login(client, "correct horse")).status_code == 200
 
 
 @pytest.mark.integration
@@ -100,16 +119,17 @@ async def test_login_locks_out_after_repeated_failures(
 async def test_login_works_again_after_lockout_expires(
     integration_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    now = [1000.0]
-    limiter = LoginLimiter(clock=lambda: now[0])
-    monkeypatch.setattr(admin, "login_limiter", limiter)
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "")
+    now = 1000.0
+    monkeypatch.setattr(admin, "login_limiter", LoginLimiter(clock=lambda: now))
     await _seed_password("correct horse")
-    for _ in range(limiter.free_attempts):
+    for _ in range(5):
         await _login(integration_client, "wrong horse")
     resp = await _login(integration_client, "correct horse")
     assert resp.status_code == 429
-
-    now[0] += int(resp.headers["Retry-After"])
+    assert resp.headers["Retry-After"] == "2"
+    assert "2 seconds" in resp.json()["detail"]
+    now += 2
     assert (await _login(integration_client, "correct horse")).status_code == 200
     # Success clears the address's failures.
     assert (await _login(integration_client, "wrong horse")).status_code == 401
@@ -118,21 +138,32 @@ async def test_login_works_again_after_lockout_expires(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_login_checks_password_off_the_event_loop(
+async def test_login_and_password_change_run_off_loop(
     integration_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _seed_password("correct horse")
     loop_thread = threading.get_ident()
-    check_threads: list[int] = []
     real_verify = vault.verify_password
+    real_hash = vault.hash_password
 
-    def recording_verify(password: str, stored: str) -> bool:
-        check_threads.append(threading.get_ident())
+    def verify(password: str, stored: str) -> bool:
+        assert threading.get_ident() != loop_thread
         return real_verify(password, stored)
 
-    monkeypatch.setattr(vault, "verify_password", recording_verify)
-    assert (await _login(integration_client, "correct horse")).status_code == 200
-    assert check_threads and loop_thread not in check_threads
+    def hash_password(password: str) -> str:
+        assert threading.get_ident() != loop_thread
+        return real_hash(password)
+
+    monkeypatch.setattr(vault, "verify_password", verify)
+    monkeypatch.setattr(vault, "hash_password", hash_password)
+    login = await _login(integration_client, "correct horse")
+    assert login.status_code == 200
+    changed = await integration_client.patch(
+        "/admin/api/password",
+        headers={"Authorization": f"Bearer {login.json()['token']}"},
+        json={"current_password": "correct horse", "new_password": "new password"},
+    )
+    assert changed.status_code == 200
 
 
 @pytest.mark.integration
@@ -151,20 +182,23 @@ async def test_login_refuses_when_all_check_slots_are_busy(
 
     monkeypatch.setattr(vault, "verify_password", blocking_verify)
     busy = [
-        asyncio.create_task(_login(integration_client, "wrong horse"))
-        for _ in range(login_limiter.max_concurrent_checks)
+        asyncio.create_task(_login(integration_client, "wrong horse")) for _ in range(2)
     ]
-    for _ in busy:
-        await asyncio.to_thread(started.acquire, timeout=10)
-
-    # The event loop still serves requests while every check slot is blocked,
-    # and a further login is turned away instead of queueing more scrypt work.
-    resp = await _login(integration_client, "wrong horse")
-    assert resp.status_code == 429
-    assert resp.headers["Retry-After"] == "1"
-
-    release.set()
-    assert [r.status_code for r in await asyncio.gather(*busy)] == [401] * len(busy)
+    try:
+        for _ in busy:
+            assert await asyncio.to_thread(started.acquire, timeout=5)
+        busy[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await busy[0]
+        resp = await _login(integration_client, "correct horse")
+        assert resp.status_code == 429
+        assert resp.headers["Retry-After"] == "1"
+    finally:
+        release.set()
+        await asyncio.gather(*busy, return_exceptions=True)
+        await asyncio.gather(*admin._login_checks)
+    assert busy[1].result().status_code == 401
+    assert (await _login(integration_client, "wrong horse")).status_code == 401
 
 
 # --- password change -------------------------------------------------------
