@@ -5178,10 +5178,7 @@ class BaseUpstreamProvider:
             if isinstance(msg, dict):
                 if not model and msg.get("model"):
                     model = msg["model"]
-                if (
-                    isinstance(message_usage := msg.get("usage"), dict)
-                    and message_usage
-                ):
+                if isinstance(message_usage := msg.get("usage"), dict) and message_usage:
                     if not usage_data:
                         usage_data = message_usage
                     else:
@@ -5328,13 +5325,11 @@ class BaseUpstreamProvider:
             if data_json is None:
                 continue
             provider_before = data_json.get("provider")
-            provider_seen = self._stamp_streamed_provider(data_json, provider_seen)
+            provider_seen = self._stamp_streamed_provider(
+                data_json, provider_seen
+            )
             changed = data_json.get("provider") != provider_before
-            if (
-                cost_data
-                and isinstance(usage := data_json.get("usage"), dict)
-                and usage
-            ):
+            if cost_data and isinstance(usage := data_json.get("usage"), dict) and usage:
                 _inject_cost_into_usage(data_json, cost_data)
                 changed = True
             if changed:
