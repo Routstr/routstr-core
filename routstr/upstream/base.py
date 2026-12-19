@@ -5534,6 +5534,31 @@ class BaseUpstreamProvider:
                 )
             raise
 
+    async def _read_x_cashu_body(
+        self, response: httpx.Response, model_obj: Model | None
+    ) -> bytes:
+        from ..core.settings import settings
+
+        # X-Cashu change goes in the headers, so nothing reaches the client
+        # until the whole reply is buffered. A timeout must leave content
+        # unset for the existing pre-delivery refund path.
+        if (
+            settings.upstream_first_token_timeout_seconds <= 0
+            and settings.upstream_stream_idle_timeout_seconds <= 0
+        ) or not _is_sse_body(response.headers.get("content-type"), ""):
+            return await response.aread()
+        stream = await self._guard_stream(response, model_obj, sse=True)
+        body = bytearray()
+        async for chunk in stream:
+            body.extend(chunk)
+        if stream.timed_out:
+            raise UpstreamError(
+                "Upstream stream stalled",
+                status_code=UPSTREAM_ERROR_STATUS,
+                code="UPSTREAM_TIMEOUT",
+            )
+        return bytes(body)
+
     async def handle_x_cashu_chat_completion(
         self,
         response: httpx.Response,
@@ -5566,7 +5591,7 @@ class BaseUpstreamProvider:
 
         content: bytes | None = None
         try:
-            content = await response.aread()
+            content = await self._read_x_cashu_body(response, model_obj)
             content_str = (
                 content.decode("utf-8") if isinstance(content, bytes) else content
             )
@@ -6209,7 +6234,7 @@ class BaseUpstreamProvider:
 
         content: bytes | None = None
         try:
-            content = await response.aread()
+            content = await self._read_x_cashu_body(response, model_obj)
             content_str = (
                 content.decode("utf-8") if isinstance(content, bytes) else content
             )
