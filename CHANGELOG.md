@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Let a Lightning top-up use any trusted mint. The invoice is requested from
+  the key's own mint first, then from the other configured mints, so a key
+  whose mint is down, rate-limited or has bolt11 minting disabled can still be
+  topped up. The key keeps its refund mint, as it already did for a Cashu
+  top-up from another trusted mint; payouts stay bounded by both the per-mint
+  and the total user liability. Invoice creation (top-up and new key) now also
+  falls back past a mint that rejects the quote (a mint error response, an
+  HTTP error status, or no sat keyset); a local wallet error (e.g. a locked
+  wallet DB) is raised without fallback. When every mint fails, the error is
+  503 `lightning_mint_unreachable` if any mint was unreachable, rate-limited or
+  cooling down, whatever the mint order; otherwise the last mint's error.
+  Known behaviour: a key funded across mints (refund mint A, fallback top-up
+  on B) refunds only once one trusted mint holds its full balance. Until then
+  refund returns 503 `refund_liquidity_unavailable` with `Retry-After` and the
+  balance is restored. The admin per-mint owner balance also shows A negative
+  and B positive by the moved amount; withdrawable balance and payouts are
+  unaffected because they are bounded by total liability.
 - Credit `max_completion_tokens` when a chat request is routed to Gemini. The
   compat surface applies it exactly like `max_tokens`, but
   `reads_max_completion_tokens` was never declared, so a client sending only the

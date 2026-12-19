@@ -14,7 +14,7 @@ from httpx import AsyncClient
 from sqlmodel import select
 
 from routstr.core.db import ApiKey, CashuTransaction
-from routstr.wallet import MintConnectionError
+from routstr.wallet import MintConnectionError, NoSpendableMint
 
 
 @pytest.mark.integration
@@ -523,6 +523,28 @@ async def test_mint_unavailability_handling(
         wallet_response = await authenticated_client.get("/v1/wallet/")
         assert wallet_response.status_code == 200
         assert wallet_response.json()["balance"] == 10_000_000
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_refund_split_across_mints_is_retryable_503(
+    integration_client: AsyncClient, authenticated_client: AsyncClient
+) -> None:
+    """No single mint covering the balance is a liquidity wait, not a 500."""
+    split = NoSpendableMint(
+        "No trusted mint has 10000 sat available; balances={'A': 7000, 'B': 3000}"
+    )
+    with patch("routstr.refund.send_token", side_effect=split):
+        for _ in range(2):  # a failed claim must not block the retry
+            response = await authenticated_client.post("/v1/wallet/refund")
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == "300"
+            error = response.json()["detail"]["error"]
+            assert error["code"] == "refund_liquidity_unavailable"
+            assert "balances" not in response.text
+
+            wallet_response = await authenticated_client.get("/v1/wallet/")
+            assert wallet_response.json()["balance"] == 10_000_000
 
 
 @pytest.mark.integration

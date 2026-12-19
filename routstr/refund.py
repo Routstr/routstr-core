@@ -31,6 +31,7 @@ from .payment.lnurl import (
 )
 from .wallet import (
     SWAP_BUSY_RETRY_AFTER_SECONDS,
+    NoSpendableMint,
     check_bolt11_payment_status,
     is_mint_connection_error,
     is_swap_busy,
@@ -286,10 +287,16 @@ async def hold(
 REFUND_NO_BALANCE = "no_balance_to_refund"
 REFUND_BALANCE_TOO_SMALL = "balance_too_small_to_refund"
 REFUND_ONGOING_REQUESTS = "refund_ongoing_requests"
+# No single mint holds the key's balance; it clears once liquidity moves back.
+REFUND_LIQUIDITY_UNAVAILABLE = "refund_liquidity_unavailable"
+REFUND_LIQUIDITY_RETRY_AFTER_SECONDS = 300
 
 
 def refund_failure_error(
-    message: str, code: str, status_code: int = 400
+    message: str,
+    code: str,
+    status_code: int = 400,
+    headers: dict[str, str] | None = None,
 ) -> HTTPException:
     """A refund refusal carrying a structured `code`, not a bare `detail` string.
 
@@ -308,6 +315,7 @@ def refund_failure_error(
                 "code": code,
             }
         },
+        headers=headers,
     )
 
 
@@ -545,6 +553,14 @@ async def execute(session: AsyncSession, refund: Refund) -> dict[str, str]:
                 detail="Another swap against the refund mint is in progress; "
                 "balance unchanged, retry in a few seconds.",
                 headers={"Retry-After": str(SWAP_BUSY_RETRY_AFTER_SECONDS)},
+            )
+        if isinstance(e, NoSpendableMint):
+            # The error text carries the per-mint balances logged above.
+            raise refund_failure_error(
+                "Refund liquidity is split across mints; retry later",
+                REFUND_LIQUIDITY_UNAVAILABLE,
+                503,
+                headers={"Retry-After": str(REFUND_LIQUIDITY_RETRY_AFTER_SECONDS)},
             )
         if is_mint_connection_error(e):
             raise HTTPException(status_code=503, detail="Mint service unavailable")

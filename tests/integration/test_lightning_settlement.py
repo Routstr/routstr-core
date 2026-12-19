@@ -352,6 +352,53 @@ async def test_expiry_cas_cannot_overwrite_concurrent_paid_invoice(
 
 
 @pytest.mark.asyncio
+async def test_topup_paid_on_another_trusted_mint_credits_once_on_that_mint(
+    integration_engine: AsyncEngine,
+    patched_db_engine: None,
+) -> None:
+    key_hash = uuid.uuid4().hex
+    invoice = _lightning_invoice(
+        purpose="topup",
+        api_key_hash=key_hash,
+        amount_sats=100,
+        mint_url="http://fallback-mint:3338",
+    )
+    key = ApiKey(
+        hashed_key=key_hash,
+        balance=100_000,
+        refund_currency="sat",
+        refund_mint_url="http://mint:3338",
+    )
+    async with AsyncSession(integration_engine, expire_on_commit=False) as seed:
+        seed.add_all([key, invoice])
+        await seed.commit()
+
+    wallet = Mock(get_mint_quote=AsyncMock(return_value=Mock(paid=True)))
+    get_wallet = AsyncMock(return_value=wallet)
+    mint_quote = AsyncMock()
+    with (
+        patch("routstr.lightning.get_wallet", get_wallet),
+        patch("routstr.lightning._mint_invoice_quote", mint_quote),
+    ):
+        for _ in range(2):
+            async with AsyncSession(integration_engine, expire_on_commit=False) as s:
+                stored = await s.get(LightningInvoice, invoice.id)
+                assert stored is not None
+                await check_invoice_payment(stored, s)
+
+    assert get_wallet.await_args is not None
+    assert get_wallet.await_args.args[0] == "http://fallback-mint:3338"
+    mint_quote.assert_awaited_once()
+    async with AsyncSession(integration_engine, expire_on_commit=False) as verify:
+        paid = await verify.get(LightningInvoice, invoice.id)
+        credited = await verify.get(ApiKey, key_hash)
+        assert paid is not None and paid.status == "paid"
+        assert credited is not None
+        assert credited.balance == 200_000
+        assert credited.refund_mint_url == "http://mint:3338"
+
+
+@pytest.mark.asyncio
 async def test_paid_quote_still_credits_after_expiry_claim_wins(
     integration_engine: AsyncEngine,
     patched_db_engine: None,
