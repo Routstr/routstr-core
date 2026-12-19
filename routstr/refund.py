@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from contextlib import AsyncExitStack
 from typing import Any
 
 import httpx
@@ -40,6 +41,7 @@ from .wallet import (
     send_to_lnurl,
     send_token,
     token_mint_url,
+    wallet_operation_guard,
 )
 
 logger = get_logger(__name__)
@@ -98,21 +100,26 @@ async def open_claim(
     *,
     method: str,
     destination: str | None,
+    payout: AsyncExitStack | None = None,
 ) -> Refund:
     """Zero the balance and insert the claim in one transaction."""
     unit = refund_unit(key)
-    # created_at has second resolution; step past the previous claim so the
-    # newest claim for a key always sorts first.
-    latest = await session.exec(
-        select(func.max(col(Refund.created_at))).where(
-            Refund.api_key_hashed_key == key.hashed_key
-        )
+    latest = select(func.max(col(Refund.created_at))).where(
+        Refund.api_key_hashed_key == key.hashed_key
     )
-    created_at = max(int(time.time()), (latest.one() or 0) + 1)
+    previous = (await session.exec(latest)).one()
     if destination is None:
         # A cashu refund to the user's own foreign mint records that mint as
         # the destination; the payout is still drawn from a trusted mint.
         destination = await swap_destination(key, method, session)
+    if payout is not None and method == "cashu" and not destination:
+        # Only direct sends queue here. Hold the lock through execute(), but
+        # release the database connection before waiting for the wallet.
+        await session.commit()
+        await payout.enter_async_context(wallet_operation_guard())
+
+    # Each claim advances even when two refunds start in the same second.
+    created_at = max(int(time.time()), (previous or 0) + 1)
     refund = Refund(
         api_key_hashed_key=key.hashed_key,
         method=method,
@@ -129,6 +136,8 @@ async def open_claim(
         .where(col(ApiKey.hashed_key) == key.hashed_key)
         .where(col(ApiKey.balance) == key.balance)
         .where(col(ApiKey.reserved_balance) == key.reserved_balance)
+        # An intervening payout and equal top-up can restore the same balance.
+        .where(latest.scalar_subquery().is_not_distinct_from(previous))
         .values(balance=0, reserved_balance=0, reserved_at=None)
     )
     try:

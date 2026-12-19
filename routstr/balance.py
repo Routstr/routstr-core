@@ -1,5 +1,6 @@
 import hashlib
 import time
+from contextlib import AsyncExitStack
 from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -581,13 +582,15 @@ async def refund_wallet_endpoint(
         # Stored addresses can rot too; reject before any balance is debited.
         await refund.validate_lightning_destination(destination)
 
-    claim = await refund.open_claim(
-        session,
-        key,
-        method="lightning" if destination else "cashu",
-        destination=destination,
-    )
-    return await refund.execute(session, claim)
+    async with AsyncExitStack() as payout:
+        claim = await refund.open_claim(
+            session,
+            key,
+            method="lightning" if destination else "cashu",
+            destination=destination,
+            payout=payout,
+        )
+        return await refund.execute(session, claim)
 
 
 @router.get("/history")

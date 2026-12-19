@@ -5,13 +5,17 @@ per key, a persisted melt quote before the melt is dispatched, and a
 reconciler that never restores a balance whose payout may have settled.
 """
 
+import asyncio
+import fcntl
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import event
 from sqlmodel import select
 
 from routstr import refund
@@ -26,7 +30,7 @@ from routstr.core.db import (
     total_user_liability,
 )
 from routstr.payment.lnurl import LNURLError, MeltOutcomeAmbiguousError
-from routstr.wallet import with_withdrawable_balances
+from routstr.wallet import _WALLET_OPERATION_LOCK, with_withdrawable_balances
 
 KEY_HASH = "refundclaimkey"
 ADDRESS = "user@ln.example.com"
@@ -645,6 +649,73 @@ async def test_endpoint_refund_while_ambiguous_returns_409(
     assert exc_info.value.status_code == 409
     send.assert_not_awaited()
     assert (await _load_key(integration_session)).balance == 2_000_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mint", [None, "https://removed.example"])
+async def test_cancel_queued_cashu_refund_leaves_balance_available(
+    integration_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mint: str | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    session = integration_session
+    key = await _seed_key(session)
+    key.refund_mint_url = mint
+    await session.commit()
+    _WALLET_OPERATION_LOCK.parent.mkdir(exist_ok=True)
+    with _WALLET_OPERATION_LOCK.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(1):
+                await refund_wallet_endpoint(
+                    authorization=f"Bearer sk-{KEY_HASH}", session=session
+                )
+
+    await session.rollback()
+    key = await _load_key(session)
+    assert key.balance == BALANCE_MSATS
+    assert await refund.latest_open(session, key) is None
+
+
+@pytest.mark.asyncio
+async def test_queued_refund_cannot_spend_an_equal_topup(
+    integration_session: AsyncSession,
+    integration_engine: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    session = integration_session
+    key = await _seed_key(session)
+    queued = asyncio.Event()
+    _WALLET_OPERATION_LOCK.parent.mkdir(exist_ok=True)
+    async with AsyncSession(integration_engine, expire_on_commit=False) as other:
+        # The waiter returns its connection before acquiring the wallet lock.
+        event.listen(
+            other.sync_session, "after_commit", lambda _: queued.set(), once=True
+        )
+        with _WALLET_OPERATION_LOCK.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waiter = asyncio.create_task(
+                refund_wallet_endpoint(
+                    authorization=f"Bearer sk-{KEY_HASH}", session=other
+                )
+            )
+            await asyncio.wait_for(queued.wait(), timeout=5)
+            winner = await refund.open_claim(
+                session, key, method="lightning", destination=ADDRESS
+            )
+            await refund.settle(session, winner)
+            await _topup(session)
+
+        with pytest.raises(HTTPException) as exc:
+            await waiter
+        assert exc.value.status_code == 409
+
+    assert (await _load_key(session)).balance == BALANCE_MSATS
+    assert (await session.exec(select(Refund.id))).all() == [winner.id]
 
 
 @pytest.mark.asyncio
