@@ -73,6 +73,11 @@ from ..payment.models import (
     list_models,
 )
 from ..payment.price import sats_usd_price
+from ..payment.pricing_tiers import (
+    allows_pricing_tiers_backfill,
+    backfill_pricing_tiers,
+    scale_pricing_tiers,
+)
 from ..payment.usage import UsageFieldPresence
 from ..payment.usage_multipliers import pricing_dimensions
 from ..wallet import (
@@ -6838,12 +6843,32 @@ class BaseUpstreamProvider:
             if allows_cache_pricing_backfill(self.provider_type)
             else model.pricing
         )
+        pricing_model_id = model.forwarded_model_id or model.id
+        base_tiers = (
+            model.pricing_tiers
+            if model.pricing_tiers
+            else (
+                backfill_pricing_tiers(
+                    pricing_model_id,
+                    base_pricing,
+                    provider_type=self.provider_type,
+                )
+                if allows_pricing_tiers_backfill(self.provider_type)
+                else None
+            )
+        )
         adjusted_pricing = Pricing.parse_obj(
             {k: v * self.provider_fee for k, v in base_pricing.dict().items()}
         )
+        adjusted_tiers = scale_pricing_tiers(base_tiers, multiplier=self.provider_fee)
 
         temp_model = model.copy(
-            update={"pricing": adjusted_pricing, "sats_pricing": None}
+            update={
+                "pricing": adjusted_pricing,
+                "pricing_tiers": adjusted_tiers,
+                "sats_pricing": None,
+                "sats_pricing_tiers": None,
+            }
         )
 
         (
@@ -6852,7 +6877,13 @@ class BaseUpstreamProvider:
             adjusted_pricing.max_cost,
         ) = _calculate_usd_max_costs(temp_model)
 
-        return model.copy(update={"pricing": adjusted_pricing})
+        return model.copy(
+            update={
+                "pricing": adjusted_pricing,
+                "pricing_tiers": adjusted_tiers,
+                "sats_pricing_tiers": None,
+            }
+        )
 
     def _apply_provider_fee_to_image_model(self, model: Model) -> Model:
         """Reserve a small batch of images instead of a token window.
