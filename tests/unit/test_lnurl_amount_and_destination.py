@@ -385,6 +385,43 @@ async def test_raw_send_to_lnurl_ignores_learned_reserve_by_default() -> None:
 
 
 @pytest.mark.asyncio
+async def test_raw_send_to_lnurl_recovers_from_reserve_learned_on_a_tiny_payout() -> (
+    None
+):
+    """A quote whose fixed reserve floor exceeds its amount must not shrink
+    every later payout to the LNURL minimum."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"pr": request.url.params["amount"]})
+
+    async def melt_quote(invoice: str) -> MagicMock:
+        amount = int(invoice) // 1000
+        return MagicMock(quote="q", amount=amount, fee_reserve=max(2, amount // 100))
+
+    wallet, proofs = _wallet()
+    wallet.melt_quote = AsyncMock(side_effect=melt_quote)
+
+    with (
+        patch.object(lnurl_module, "get_lnurl_data", return_value=LNURL_DATA),
+        patch.object(lnurl_module, "_require_public_https_destination"),
+        _mock_client(handler),
+    ):
+        paid = [
+            await raw_send_to_lnurl(
+                wallet,
+                proofs,
+                "owner@ln.tld",
+                "sat",
+                amount=budget,
+                scale_fee_reserve=True,
+            )
+            for budget in (3, 1000)
+        ]
+
+    assert paid == [1_000, 990_000]
+
+
+@pytest.mark.asyncio
 async def test_raw_send_to_lnurl_requires_an_explicit_amount() -> None:
     wallet, proofs = _wallet()
     data_patch, invoice_patch = _lnurl_patches()

@@ -466,7 +466,13 @@ async def raw_send_to_lnurl(
         wallet, proofs, amount, scale_fee_reserve=scale_fee_reserve
     )
     estimate_msat = estimate * 1000 if unit == "sat" else (estimate // 1000) * 1000
-    final_amount = max(lnurl_data["min_sendable"], min(amount_msat, estimate_msat))
+    # A reserve learned from a quote below its fee floor can leave nothing
+    # payable; start from the full amount then, or every payout stays minimal.
+    final_amount = (
+        min(amount_msat, estimate_msat)
+        if estimate_msat >= lnurl_data["min_sendable"]
+        else amount_msat
+    )
     lnurl_host = await _lnurl_host(lnurl)
 
     selected_proofs: list[Proof] | None = None
