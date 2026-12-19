@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
+from sqlalchemy.ext.asyncio import create_async_engine
 from uvicorn import Config
 
-from routstr.core import admin, vault
+from routstr.core import admin, db, vault
 from routstr.core.db import create_session, set_admin_password
 from routstr.core.login_limiter import LoginLimiter
 
@@ -202,6 +204,45 @@ async def test_login_refuses_when_all_check_slots_are_busy(
 
 
 # --- password change -------------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["verify_password", "hash_password"])
+async def test_password_change_leaves_the_only_connection_free(
+    integration_client: AsyncClient, test_database_url: str, operation: str
+) -> None:
+    await _seed_password("old password")
+    login = await _login(integration_client, "old password")
+    integration_client.headers["Authorization"] = f"Bearer {login.json()['token']}"
+    loop = asyncio.get_running_loop()
+    original = getattr(vault, operation)
+
+    def check_during_work(*args: str) -> object:
+        # The authenticated read must finish before this worker can continue.
+        read = asyncio.run_coroutine_threadsafe(
+            integration_client.get("/admin/api/settings"), loop
+        )
+        assert read.result(timeout=5).status_code == 200
+        return original(*args)
+
+    engine = create_async_engine(
+        test_database_url, pool_size=1, max_overflow=0, pool_timeout=1
+    )
+    try:
+        with (
+            patch.object(db, "engine", engine),
+            patch.object(vault, operation, check_during_work),
+        ):
+            changed = await integration_client.patch(
+                "/admin/api/password",
+                json={
+                    "current_password": "old password",
+                    "new_password": "new password",
+                },
+            )
+        assert changed.status_code == 200
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.integration

@@ -307,32 +307,29 @@ async def update_settings(request: Request, update: SettingsUpdate) -> dict:
     return data
 
 
+async def _verify_admin_password(password: str) -> bool:
+    # Release the connection before waiting for a worker or running scrypt.
+    async with create_session() as session:
+        password_hash = (await get_secret(session)).admin_password_hash
+
+    if not password_hash:
+        raise HTTPException(status_code=500, detail="Admin password not configured")
+    return await asyncio.to_thread(vault.verify_password, password, password_hash)
+
+
 @admin_router.patch("/api/password", dependencies=[Depends(require_admin_api)])
 async def update_password(request: Request, password_update: PasswordUpdate) -> dict:
+    if not await _verify_admin_password(password_update.current_password):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+
+    new_password = password_update.new_password.strip()
+    if len(new_password) < vault.MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"New password must be at least {vault.MIN_PASSWORD_LENGTH} characters",
+        )
+
     async with create_session() as session:
-        secret = await get_secret(session)
-
-        if not secret.admin_password_hash:
-            raise HTTPException(status_code=500, detail="Admin password not configured")
-
-        if not await asyncio.to_thread(
-            vault.verify_password,
-            password_update.current_password,
-            secret.admin_password_hash,
-        ):
-            raise HTTPException(status_code=401, detail="Current password is incorrect")
-
-        # Validate new password
-        new_password = password_update.new_password.strip()
-        if len(new_password) < vault.MIN_PASSWORD_LENGTH:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "New password must be at least "
-                    f"{vault.MIN_PASSWORD_LENGTH} characters"
-                ),
-            )
-
         await set_admin_password(session, new_password)
 
     return {"ok": True, "message": "Password updated successfully"}
@@ -392,16 +389,7 @@ _login_checks: set[asyncio.Task[bool]] = set()
 
 
 async def _verify_login(password: str, address: str | None) -> bool:
-    async with create_session() as session:
-        secret = await get_secret(session)
-        # Read the hash while the session is open; the ORM object is detached
-        # once the context exits and its attributes can no longer be loaded.
-        password_hash = secret.admin_password_hash
-
-    if not password_hash:
-        raise HTTPException(status_code=500, detail="Admin password not configured")
-
-    valid = await asyncio.to_thread(vault.verify_password, password, password_hash)
+    valid = await _verify_admin_password(password)
     login_limiter.record_result(address, valid)
     return valid
 
