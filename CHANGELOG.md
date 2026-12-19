@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let Lightning top-up invoice creation fall back to another trusted mint when
+  the key's refund mint is rate-limited or unreachable, instead of pinning the
+  invoice to that one mint and failing until it recovers.
 - Credit `max_completion_tokens` when a chat request is routed to Gemini. The
   compat surface applies it exactly like `max_tokens`, but
   `reads_max_completion_tokens` was never declared, so a client sending only the

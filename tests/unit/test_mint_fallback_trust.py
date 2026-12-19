@@ -1,6 +1,6 @@
 """Persisted mint preferences must not bypass the configured trusted set."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import pytest
@@ -67,6 +67,65 @@ async def test_trusted_allowed_mints_are_used_verbatim() -> None:
             await _request_mint_with_fallback(10, allowed_mints=[TRUSTED])
 
     assert attempted == [TRUSTED]
+
+
+@pytest.mark.asyncio
+async def test_allowed_mints_fall_back_when_first_is_cooling_down() -> None:
+    secondary = "https://fallback-mint.example.com"
+    quote = Mock(request="lnbc1fallback", quote="quote_fallback")
+    secondary_wallet = Mock()
+    secondary_wallet.request_mint = AsyncMock(return_value=quote)
+
+    with (
+        patch.object(settings, "primary_mint", TRUSTED),
+        patch.object(settings, "cashu_mints", [TRUSTED, secondary]),
+        patch.object(settings, "mint_max_concurrency", 0),
+        patch.object(settings, "mint_operation_timeout_seconds", 0),
+        patch(
+            "routstr.lightning.mint_cooldown_remaining",
+            side_effect=lambda mint_url: 30.0 if mint_url == TRUSTED else 0.0,
+        ),
+        patch("routstr.lightning.get_wallet", AsyncMock(return_value=secondary_wallet)),
+    ):
+        bolt11, quote_id, mint_url = await _request_mint_with_fallback(
+            10, allowed_mints=[TRUSTED, secondary]
+        )
+
+    assert mint_url == secondary
+    assert bolt11 == "lnbc1fallback"
+    assert quote_id == "quote_fallback"
+    secondary_wallet.request_mint.assert_awaited_once_with(10)
+
+
+@pytest.mark.asyncio
+async def test_allowed_mints_fall_back_when_first_is_unreachable() -> None:
+    secondary = "https://fallback-mint.example.com"
+    quote = Mock(request="lnbc1fallback", quote="quote_fallback")
+    primary_wallet = Mock()
+    primary_wallet.request_mint = AsyncMock(side_effect=httpx.ConnectError("down"))
+    secondary_wallet = Mock()
+    secondary_wallet.request_mint = AsyncMock(return_value=quote)
+    wallets = {TRUSTED: primary_wallet, secondary: secondary_wallet}
+
+    with (
+        patch.object(settings, "primary_mint", TRUSTED),
+        patch.object(settings, "cashu_mints", [TRUSTED, secondary]),
+        patch.object(settings, "mint_retry_max_attempts", 0),
+        patch.object(settings, "mint_max_concurrency", 0),
+        patch.object(settings, "mint_operation_timeout_seconds", 0),
+        patch("routstr.lightning.mint_cooldown_remaining", return_value=0.0),
+        patch(
+            "routstr.lightning.get_wallet",
+            AsyncMock(side_effect=lambda mint_url, *a, **kw: wallets[mint_url]),
+        ),
+    ):
+        bolt11, quote_id, mint_url = await _request_mint_with_fallback(
+            10, allowed_mints=[TRUSTED, secondary]
+        )
+
+    assert mint_url == secondary
+    assert bolt11 == "lnbc1fallback"
+    assert quote_id == "quote_fallback"
 
 
 async def test_all_cooling_down_mints_preserve_rate_limit_error() -> None:

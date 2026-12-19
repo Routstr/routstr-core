@@ -11,6 +11,7 @@ from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from routstr.core.db import ApiKey
+from routstr.core.settings import settings
 from routstr.mint import MintCooldownError
 from routstr.wallet import MintConnectionError
 
@@ -92,17 +93,43 @@ async def test_topup_with_authorization_header(
     path: str,
 ) -> None:
     """RIP-08: topup using `Authorization: Bearer sk-...` header (no api_key in body)."""
-    resp = await integration_client.post(
-        path,
-        json={"amount_sats": 500, "purpose": "topup"},
-        headers={"Authorization": f"Bearer {seeded_topup_key}"},
-    )
+    with patch.object(settings, "primary_mint", "http://localhost:3338"):
+        resp = await integration_client.post(
+            path,
+            json={"amount_sats": 500, "purpose": "topup"},
+            headers={"Authorization": f"Bearer {seeded_topup_key}"},
+        )
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["amount_sats"] == 500
     assert body["bolt11"].startswith("lnbc")
     allowed_mints = patch_invoice_generation.call_args.kwargs["allowed_mints"]
     assert allowed_mints == ["http://localhost:3338"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_topup_prefers_key_mint_then_trusted_fallbacks(
+    integration_client: AsyncClient,
+    patch_invoice_generation: Any,
+    seeded_topup_key: str,
+) -> None:
+    """A top-up can fall back to other trusted mints when the key's mint is down."""
+    key_mint = "http://localhost:3338"
+    primary_mint = "http://primary-mint:3338"
+    fallback_mint = "http://fallback-mint:3338"
+    with (
+        patch.object(settings, "primary_mint", primary_mint),
+        patch.object(settings, "cashu_mints", [key_mint, fallback_mint]),
+    ):
+        resp = await integration_client.post(
+            V2_PATH,
+            json={"amount_sats": 100, "purpose": "topup"},
+            headers={"Authorization": f"Bearer {seeded_topup_key}"},
+        )
+    assert resp.status_code == 200, resp.text
+    allowed_mints = patch_invoice_generation.call_args.kwargs["allowed_mints"]
+    assert allowed_mints == [key_mint, primary_mint, fallback_mint]
 
 
 @pytest.mark.integration

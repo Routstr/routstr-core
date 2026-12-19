@@ -394,10 +394,15 @@ async def create_invoice(
         allowed_mints = None
         if request.purpose == "topup":
             assert topup_api_key is not None
-            # A key's liabilities are attributed to a single refund mint. Keep
-            # top-up collateral on that same mint so balances and payouts cannot
-            # misclassify funds held by another mint as owner profit.
-            allowed_mints = [topup_api_key.refund_mint_url or settings.primary_mint]
+            # Keep the key's refund mint first so a healthy mint keeps receiving
+            # the collateral, but fall back to any configured trusted mint when
+            # it is rate-limited or unreachable. Owner payouts are bounded by
+            # both per-mint and global liabilities, so collateral minted on
+            # another mint is not paid out as profit.
+            preferred_mint = topup_api_key.refund_mint_url or settings.primary_mint
+            allowed_mints = list(
+                dict.fromkeys([preferred_mint, *_trusted_mint_candidates()])
+            )
         bolt11, payment_hash, mint_url = await generate_lightning_invoice(
             request.amount_sats, description, allowed_mints=allowed_mints
         )
