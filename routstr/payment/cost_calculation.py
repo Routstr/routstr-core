@@ -644,16 +644,8 @@ def _get_pricing_rates(
 
             mspp_1k = mspp * 1_000_000.0
             mspc_1k = mspc * 1_000_000.0
-            mscr_1k = (
-                mscr
-                if not is_usable_rate(mscr)
-                else (mscr * 1_000_000.0 if mscr > 0 else mspp_1k)
-            )
-            mscw_1k = (
-                mscw
-                if not is_usable_rate(mscw)
-                else (mscw * 1_000_000.0 if mscw > 0 else mspp_1k)
-            )
+            mscr_1k = mscr * 1_000_000.0 if mscr > 0 else mspp_1k
+            mscw_1k = mscw * 1_000_000.0 if mscw > 0 else mspp_1k
             source = "configured"
         except Exception as e:
             logger.error("Invalid pricing data", extra={"error": str(e)})

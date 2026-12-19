@@ -379,99 +379,103 @@ async def test_openai_inclusive_cached_tokens_counted_in_total_prompt_for_tier()
 
 
 # ============================================================================
-# 3. Reservation Tests (helpers.py)
+# 3. Reservation Compatibility Tests (helpers.py)
 # ============================================================================
+#
+# Clients mirror the node's reservation gate: the TS SDK's ``nodeGateSats``
+# sizes deposits from the advertised ``sats_pricing`` with the ``chars // 3``
+# prompt estimate and caps them at ``max_cost``, and its 402 handler only tops
+# up when its own estimate exceeds the available balance. A tier-aware gate
+# would refuse requests those clients size correctly today, so tiers are billed
+# at settlement only. A tiered model reserves exactly what its untiered twin
+# reserves; settlement clamps a tier overrun to the caller's unreserved funds.
+
+
+def _untiered_twin() -> Model:
+    """Same base pricing as ``_make_tiered_model`` with no tiers to backfill."""
+    model = _make_tiered_model(model_id="untiered-twin", tiers=[])
+    assert model.sats_pricing_tiers is None
+    return model
+
+
+async def _reserve(model: Model, body: dict) -> int:
+    envelope = await get_max_cost_for_model(model.id, session=None, model_obj=model)  # type: ignore[arg-type]
+    return await calculate_discounted_max_cost(
+        envelope, body, model_obj=model, path="v1/chat/completions"
+    )
 
 
 @pytest.mark.asyncio
-async def test_reservation_selects_tier_for_short_vs_long_prompt() -> None:
-    """Short prompts reserve at base tier; >200k prompts reserve prompt & completion at >200k tier."""
-    model = _make_tiered_model(context_length=1_000_000, max_completion_tokens=64_000)
-    envelope = await get_max_cost_for_model(model.id, session=None, model_obj=model)  # type: ignore[arg-type]
-
-    short_body = {
+@pytest.mark.parametrize(
+    "prompt_tokens", [1_000, 199_999, 200_000, 200_001, 250_000, 800_000]
+)
+@pytest.mark.parametrize(
+    "body_extra",
+    [{"max_tokens": 1_000}, {}, {"max_tokens": 1_000, "n": 3}],
+    ids=["capped", "uncapped", "multi-choice"],
+)
+async def test_reservation_ignores_tiers_and_matches_untiered_twin(
+    prompt_tokens: int, body_extra: dict
+) -> None:
+    model = _make_tiered_model()
+    twin = _untiered_twin()
+    body = {
         "model": model.id,
         "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 1_000,
+        **body_extra,
     }
-    long_body = {
-        "model": model.id,
-        "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 1_000,
-    }
-
     with patch(
         "routstr.payment.helpers._estimate_request_prompt_and_image_tokens",
-        return_value=(200_000, 0),
+        return_value=(prompt_tokens, 0),
     ):
-        at_200k = await calculate_discounted_max_cost(
-            envelope, short_body, model_obj=model, path="v1/chat/completions"
+        tiered = await _reserve(model, body)
+        untiered = await _reserve(twin, body)
+    assert tiered == untiered
+    if "n" not in body_extra:
+        envelope = await get_max_cost_for_model(
+            model.id,
+            session=None,  # type: ignore[arg-type]
+            model_obj=model,
         )
-
-    with patch(
-        "routstr.payment.helpers._estimate_request_prompt_and_image_tokens",
-        return_value=(200_001, 0),
-    ):
-        above_200k = await calculate_discounted_max_cost(
-            envelope, long_body, model_obj=model, path="v1/chat/completions"
-        )
-
-    # 200_000 * $3/M + 1_000 * $15/M = $0.615 -> 6_150_000 msats
-    assert at_200k == 6_150_000
-    # 200_001 * $6/M + 1_000 * $22.50/M = $1.222506 -> 12_225_060 msats
-    assert above_200k == 12_225_060
+        assert tiered <= envelope
 
 
 @pytest.mark.asyncio
-async def test_reservation_steps_up_uncapped_completion_and_near_limit_prompt() -> None:
-    """Uncapped completion and large prompts > base envelope step up above base ceiling."""
-    model = _make_tiered_model(context_length=1_000_000, max_completion_tokens=64_000)
-    envelope = await get_max_cost_for_model(model.id, session=None, model_obj=model)  # type: ignore[arg-type]
-
-    # Case A: 250k prompt, NO max_tokens -> completion must reserve at $22.50/M (not $15/M)
-    uncapped_body = {"model": model.id, "messages": [{"role": "user", "content": "x"}]}
-    with patch(
-        "routstr.payment.helpers._estimate_request_prompt_and_image_tokens",
-        return_value=(250_000, 0),
-    ):
-        uncapped_hold = await calculate_discounted_max_cost(
-            envelope, uncapped_body, model_obj=model, path="v1/chat/completions"
-        )
-    # 250_000 * $6/M ($1.50) + 64_000 * $22.50/M ($1.44) = $2.94 -> 29_400_000 msats
-    assert uncapped_hold == 29_400_000
-
-    # Case B: 800k prompt (exceeds base max_prompt_cost = 936k * $3/M = $2.808 vs 800k * $6/M = $4.80)
-    capped_large_body = {
+async def test_prompt_estimate_is_unchanged_for_non_ascii_text() -> None:
+    """The gate keeps the ``chars // 3`` estimate clients mirror, for every script."""
+    assert estimate_prompt_tokens({"": "漢字テスト" * 3}) == 5
+    assert estimate_prompt_tokens({"": "Привет"}) == 2
+    model = _make_tiered_model()
+    body = {
         "model": model.id,
-        "messages": [{"role": "user", "content": "x"}],
-        "max_tokens": 64_000,
-    }
-    with patch(
-        "routstr.payment.helpers._estimate_request_prompt_and_image_tokens",
-        return_value=(800_000, 0),
-    ):
-        large_hold = await calculate_discounted_max_cost(
-            envelope, capped_large_body, model_obj=model, path="v1/chat/completions"
-        )
-    # 800_000 * $6/M ($4.80) + 64_000 * $22.50/M ($1.44) = $6.24 -> 62_400_000 msats
-    assert large_hold == 62_400_000
-
-    # Case C: multi-choice (n=3) on >200k prompt uses >200k completion rate per choice
-    multi_choice_body = {
-        "model": model.id,
-        "messages": [{"role": "user", "content": "x"}],
+        "messages": [{"role": "user", "content": "長文脈価格設定" * 30_000}],
         "max_tokens": 1_000,
-        "n": 3,
     }
-    with patch(
-        "routstr.payment.helpers._estimate_request_prompt_and_image_tokens",
-        return_value=(250_000, 0),
-    ):
-        multi_hold = await calculate_discounted_max_cost(
-            envelope, multi_choice_body, model_obj=model, path="v1/chat/completions"
-        )
-    # 250_000 * $6/M ($1.50) + 3 * 1_000 * $22.50/M ($0.0675) = $1.5675 -> 15_675_000 msats
-    assert multi_hold == 15_675_000
+    assert await _reserve(model, body) == await _reserve(_untiered_twin(), body)
+
+
+@pytest.mark.asyncio
+async def test_settlement_bills_tier_above_a_base_rate_reservation() -> None:
+    """A request estimated below the threshold still settles on the tier it used."""
+    model = _make_tiered_model()
+    body = {
+        "model": model.id,
+        "messages": [{"role": "user", "content": "長文脈価格設定" * 30_000}],
+        "max_tokens": 1_000,
+    }
+    reserved = await _reserve(model, body)
+    settled = await calculate_cost(
+        {
+            "model": model.id,
+            "usage": {"input_tokens": 210_000, "output_tokens": 1_000},
+        },
+        max_cost=reserved,
+        model_obj=model,
+    )
+    assert isinstance(settled, CostData)
+    # 210_000 * $6/M + 1_000 * $22.50/M = $1.2825 -> 12_825_000 msats
+    assert settled.total_msats == 12_825_000
+    assert settled.total_msats > reserved
 
 
 # ============================================================================
@@ -812,209 +816,6 @@ async def test_litellm_fallback_settlement_honors_above_272k_tier() -> None:
     assert cost.pricing_source == "litellm"
     # 300_000 * $5/M ($1.50) + 1_000 * $22.50/M ($0.0225) = $1.5225 -> 15_225_000 msats
     assert cost.total_msats == 15_225_000
-
-
-# ============================================================================
-# 6. Reservation tier chosen on the reservation's prompt-token estimate
-# ============================================================================
-
-
-def _chat_body(model_id: str, content: str) -> dict:
-    return {
-        "model": model_id,
-        "messages": [{"role": "user", "content": content}],
-        "max_tokens": 1_000,
-    }
-
-
-def _ascii_body_with_estimate(model_id: str, target_estimate: int) -> dict:
-    """ASCII chat body whose prompt estimate is exactly ``target_estimate``."""
-    overhead_chars = sum(
-        len(s)
-        for s in (
-            "model",
-            model_id,
-            "messages",
-            "role",
-            "user",
-            "content",
-            "max_tokens",
-        )
-    )
-    body = _chat_body(model_id, "a" * (target_estimate * 3 - overhead_chars))
-    assert estimate_prompt_tokens(body) == target_estimate
-    return body
-
-
-async def _reserve(model: Model, body: dict) -> int:
-    envelope = await get_max_cost_for_model(model.id, session=None, model_obj=model)  # type: ignore[arg-type]
-    return await calculate_discounted_max_cost(
-        envelope, body, model_obj=model, path="v1/chat/completions"
-    )
-
-
-def _untiered_twin() -> Model:
-    """Same base pricing as ``_make_tiered_model`` with no tiers to backfill."""
-    model = _make_tiered_model(model_id="untiered-twin", tiers=[])
-    assert model.sats_pricing_tiers is None
-    return model
-
-
-_ENGLISH_PARAGRAPH = (
-    "The committee met on Tuesday to review the quarterly budget and agreed "
-    "that the travel allowance should be reduced for the remainder of the "
-    "year. Several members argued that remote meetings had worked well "
-    "during the winter, while others pointed out that some partners still "
-    "expected to see the team in person before signing a new contract. "
-)
-
-_PYTHON_SNIPPET = """
-def settle(rows: list[dict[str, int]], *, limit: int = 10) -> dict[str, int]:
-    totals: dict[str, int] = {}
-    for row in rows[:limit]:
-        key = f"{row['account']}:{row['currency']}"
-        totals[key] = totals.get(key, 0) + int(row["amount_msats"])
-    return {k: v for k, v in sorted(totals.items()) if v > 0}
-"""
-
-
-def _litellm_prompt_tokens(text: str) -> int:
-    from litellm import token_counter
-
-    return int(
-        token_counter(model="gpt-4o", messages=[{"role": "user", "content": text}])
-    )
-
-
-def test_estimate_prompt_tokens_counts_ascii_per_three_and_other_chars_per_token() -> (
-    None
-):
-    assert estimate_prompt_tokens({"a": "b" * 299}) == 100
-    # One token per CJK/Cyrillic/Greek char, two per char outside the BMP.
-    assert estimate_prompt_tokens({"": "漢字テスト"}) == 5
-    assert estimate_prompt_tokens({"": "Привет"}) == 6
-    assert estimate_prompt_tokens({"": "🙂🚀"}) == 4
-    # ASCII chars are pooled across strings and keys before dividing.
-    assert estimate_prompt_tokens({"ab": "c漢", "d": "ef"}) == 2 + 1
-    assert estimate_prompt_tokens({"": "\ud800"}) == 1
-    assert estimate_prompt_tokens({"prompt": [[1, 2], [3, 4, 5]]}) == 2 + 5
-
-
-def test_estimate_prompt_tokens_covers_english_and_code_without_tripling_them() -> None:
-    """ASCII text reserves above a cl100k count but well under its byte length."""
-    for text in (_ENGLISH_PARAGRAPH * 200, _PYTHON_SNIPPET * 200):
-        counted = _litellm_prompt_tokens(text)
-        estimate = estimate_prompt_tokens({"": text})
-        assert counted <= estimate <= 2 * counted < len(text) / 1.5
-
-
-def test_estimate_prompt_tokens_counts_cjk_at_least_one_token_per_char() -> None:
-    cjk = "長文脈価格設定" * 1_000
-    assert estimate_prompt_tokens({"": cjk}) == len(cjk)
-
-
-@pytest.mark.asyncio
-async def test_reservation_estimate_at_threshold_reserves_at_base_rate() -> None:
-    model = _make_tiered_model()
-    for target_estimate in (199_999, 200_000):
-        body = _ascii_body_with_estimate(model.id, target_estimate)
-        reserved = await _reserve(model, body)
-        # estimate * $3/M + 1_000 * $15/M
-        assert reserved == target_estimate * 30 + 150_000
-        assert reserved == await _reserve(_untiered_twin(), body)
-
-
-@pytest.mark.asyncio
-async def test_reservation_estimate_above_threshold_reserves_at_tier_rate() -> None:
-    model = _make_tiered_model()
-    body = _ascii_body_with_estimate(model.id, 200_001)
-
-    reserved = await _reserve(model, body)
-    settled = await calculate_cost(
-        {
-            "model": model.id,
-            "usage": {"input_tokens": 200_001, "output_tokens": 1_000},
-        },
-        max_cost=reserved,
-        model_obj=model,
-    )
-    assert isinstance(settled, CostData)
-
-    # 200_001 * $6/M + 1_000 * $22.50/M = $1.2225060 -> 12_225_060 msats
-    assert reserved == 12_225_060
-    assert settled.total_msats == reserved
-    assert reserved > await _reserve(_untiered_twin(), body)
-
-
-@pytest.mark.asyncio
-async def test_reservation_english_far_below_threshold_keeps_base_rate() -> None:
-    """~250 KB of English is ~55k tokens: its estimate stays far from 200k."""
-    model = _make_tiered_model()
-    text = _ENGLISH_PARAGRAPH * 750
-    assert len(text.encode()) > 250_000
-    assert _litellm_prompt_tokens(text) < 65_000
-    body = _chat_body(model.id, text)
-    assert estimate_prompt_tokens(body) < 100_000
-
-    assert await _reserve(model, body) == await _reserve(_untiered_twin(), body)
-
-
-@pytest.mark.asyncio
-async def test_reservation_cjk_prompt_below_threshold_covers_one_token_per_char() -> (
-    None
-):
-    model = _make_tiered_model()
-    body = _chat_body(model.id, "長文脈価格設定" * 10_000)
-    estimate = estimate_prompt_tokens(body)
-    assert 70_000 <= estimate < 200_000
-
-    reserved = await _reserve(model, body)
-    settled = await calculate_cost(
-        {
-            "model": model.id,
-            "usage": {"input_tokens": 70_000, "output_tokens": 1_000},
-        },
-        max_cost=reserved,
-        model_obj=model,
-    )
-    assert isinstance(settled, CostData)
-    assert reserved == estimate * 30 + 150_000
-    assert reserved >= settled.total_msats
-
-
-@pytest.mark.asyncio
-async def test_reservation_cjk_prompt_over_threshold_reserves_at_tier_rate() -> None:
-    model = _make_tiered_model()
-    body = _chat_body(model.id, "長文脈価格設定" * 30_000)
-    estimate = estimate_prompt_tokens(body)
-    assert estimate > 210_000
-
-    reserved = await _reserve(model, body)
-    # estimate * $6/M + 1_000 * $22.50/M, i.e. tier rates on both sides.
-    assert reserved == estimate * 60 + 225_000
-    assert reserved > await _reserve(_untiered_twin(), body)
-
-
-@pytest.mark.asyncio
-async def test_reservation_code_prompt_covers_its_cl100k_count() -> None:
-    model = _make_tiered_model()
-    text = _PYTHON_SNIPPET * 2_000
-    body = _chat_body(model.id, text)
-
-    reserved = await _reserve(model, body)
-    settled = await calculate_cost(
-        {
-            "model": model.id,
-            "usage": {
-                "input_tokens": _litellm_prompt_tokens(text),
-                "output_tokens": 1_000,
-            },
-        },
-        max_cost=reserved,
-        model_obj=model,
-    )
-    assert isinstance(settled, CostData)
-    assert reserved >= settled.total_msats
 
 
 def test_resolve_sats_pricing_tiers_ignores_non_sequence_attributes() -> None:

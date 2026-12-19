@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Bill long-context requests at the provider's long-context rate on direct
+  Anthropic, Gemini, OpenAI, Azure and xAI upstreams. Once total prompt tokens
+  (`input + cache_read + cache_write`) cross a model's threshold (100k, 128k,
+  200k or 272k), those providers move prompt, completion and cache tokens onto
+  a higher rate table, and the node used to keep billing the base rate, an
+  undercharge of 33–50%. Tiers come from the published schedules or from
+  LiteLLM's `*_above_<N>k_tokens` entries, are scaled by the provider fee, and
+  appear in `/v1/models` as `pricing_tiers` / `sats_pricing_tiers` only on
+  tiered models. The reservation gate is deliberately unchanged: clients such
+  as the TS SDK mirror it and cap deposits at `max_cost`, so the tier applies at
+  settlement, where an overrun is already clamped to the caller's unreserved
+  balance.
 - Credit `max_completion_tokens` when a chat request is routed to Gemini. The
   compat surface applies it exactly like `max_tokens`, but
   `reads_max_completion_tokens` was never declared, so a client sending only the
