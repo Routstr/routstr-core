@@ -2676,11 +2676,12 @@ async def test_the_first_idle_time_counts_from_the_providers_first_byte() -> Non
     ``release_head`` back cannot make the provider's idle close come first
     (§8.2, §12.10 row 5). Without the figure, from the slot."""
     loop = asyncio.get_running_loop()
-    for since, expect_from in [(40_000, -40.0), (0, 0.0), (None, "slot"), ("9", "slot"), (True, "slot"), (600_001, "slot")]:
+    cases: list[tuple[Any, Any]] = [(40_000, -40.0), (0, 0.0), (None, "slot"), ("9", "slot"), (True, "slot"), (600_001, "slot")]
+    for since, expect_from in cases:
         st = cws.SessionState()
         st.h2_slot_at = loop.time() - 100
         st.h2_idle_timeout, st.h2_idle_secs = 120.0, 300.0
-        frame = {"type": "head_written"}
+        frame: dict[str, Any] = {"type": "head_written"}
         if since is not None:
             frame["since_answer_ms"] = since
         out = await cws._on_sidecar_text(json.dumps(frame), None, st)  # type: ignore[arg-type]
@@ -2709,7 +2710,8 @@ async def test_a_provider_close_while_a_request_waits_is_not_row_5(
     if pending == "reserving":
         st.h2_reserving = True
     else:
-        st.h2_requests.put_nowait({"type": "request", "n": 1})
+        answered: asyncio.Future[str | None] = asyncio.Future()
+        st.h2_requests.put_nowait(({"type": "request", "n": 1}, answered))
     closed = {"type": "closed", "reason": "upstream_closed"}
     await cws._on_sidecar_text(json.dumps(closed), None, st)  # type: ignore[arg-type]
     assert st.h2_fault is None
@@ -3583,7 +3585,8 @@ async def test_the_pump_does_not_read_the_next_request_as_a_failed_settlement(
     request is not a settlement that failed."""
     state = cws.SessionState()
     state.sid, state.h2_n = SID, 1
-    first, nxt = object(), object()
+    first: Any = object()
+    nxt: Any = object()
     state.billing = first
 
     async def settle(_msg: Any, _ws: Any, st: Any) -> None:
