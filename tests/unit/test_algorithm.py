@@ -752,6 +752,47 @@ def test_create_model_mappings_dedupes_with_provider_identity_not_provider_type(
     assert len(providers_for_alias) == 2
 
 
+@pytest.mark.parametrize(
+    ("override_alias_ids", "routed", "unrouted"),
+    [
+        (None, "native/discovered-id", None),
+        (["operator-alias"], "operator-alias", "native/discovered-id"),
+    ],
+)
+def test_create_model_mappings_override_keeps_discovered_aliases_unless_set(
+    monkeypatch: pytest.MonkeyPatch,
+    override_alias_ids: list[str] | None,
+    routed: str,
+    unrouted: str | None,
+) -> None:
+    """A saved price override keeps discovered client aliases unless it sets its own."""
+    discovered = create_test_model("vendor/model", prompt_price=0.01)
+    discovered.alias_ids = ["native/discovered-id"]
+    provider = create_test_provider(
+        "provider-a", "https://provider-a.example/v1", db_id=1, models=[discovered]
+    )
+    override_model = create_test_model("vendor/model", prompt_price=0.002)
+    override_model.alias_ids = override_alias_ids
+    override_row = SimpleNamespace(
+        id="vendor/model", upstream_provider_id=1, enabled=True
+    )
+    monkeypatch.setattr(
+        "routstr.payment.models._row_to_model", lambda *args, **kwargs: override_model
+    )
+
+    _, provider_map, _ = create_model_mappings(
+        upstreams=[provider],
+        overrides_by_key={("vendor/model", 1): (override_row, 1.0)},
+        disabled_model_keys=set(),
+    )
+
+    model, _ = provider_map[routed][0]
+    assert model.pricing.prompt == 0.002
+    if unrouted is not None:
+        assert unrouted not in provider_map
+    assert discovered.alias_ids == ["native/discovered-id"]
+
+
 def test_create_model_mappings_applies_override_only_to_matching_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

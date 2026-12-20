@@ -260,6 +260,82 @@ async def test_anthropic_snapshot_restores_native_model_names(
         fetch.assert_awaited_once()
 
 
+def _fireworks_worker(monkeypatch: pytest.MonkeyPatch, *, discovery_fails: bool) -> Any:
+    """A Fireworks provider whose native discovery returns glm-5 or fails."""
+    from routstr.upstream.fireworks import FireworksUpstreamProvider
+
+    worker = FireworksUpstreamProvider(api_key="k")
+    provider_models = AsyncMock(
+        return_value={"data": [{"id": "accounts/fireworks/models/glm-5"}]}
+    )
+    if discovery_fails:
+        provider_models.side_effect = RuntimeError("fireworks unavailable")
+    monkeypatch.setattr(worker, "_fetch_provider_models", provider_models)
+    monkeypatch.setattr(
+        worker,
+        "_fetch_openrouter_models",
+        AsyncMock(return_value=[_model("z-ai/glm-5").dict()]),
+    )
+    return worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot_fresh", [True, False])
+async def test_fireworks_snapshot_restores_native_model_names(
+    integration_session: AsyncSession,
+    patched_db_engine: None,
+    refresh_interval: int,
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_fresh: bool,
+) -> None:
+    provider_id = await _provider_row(integration_session)
+    first = _fireworks_worker(monkeypatch, discovery_fails=False)
+    await first._shared_upstream_models(provider_id)
+    snapshot = await integration_session.get(UpstreamModelSnapshot, provider_id)
+    assert snapshot is not None
+    if not snapshot_fresh:
+        snapshot.fetched_at -= refresh_interval
+        await integration_session.commit()
+
+    # A second worker whose own Fireworks discovery fails.
+    worker = _fireworks_worker(monkeypatch, discovery_fails=True)
+    models = await worker._shared_upstream_models(provider_id)
+
+    assert [m.id for m in models] == ["z-ai/glm-5"]
+    assert models[0].alias_ids is not None
+    assert models[0].alias_ids[0] == "accounts/fireworks/models/glm-5"
+    assert worker.transform_model_name("z-ai/glm-5") == (
+        "accounts/fireworks/models/glm-5"
+    )
+    if snapshot_fresh:
+        worker._fetch_provider_models.assert_not_awaited()
+    else:
+        worker._fetch_provider_models.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fireworks_config_change_clears_native_model_names(
+    integration_session: AsyncSession,
+    patched_db_engine: None,
+    refresh_interval: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_id = await _provider_row(integration_session)
+    worker = _fireworks_worker(monkeypatch, discovery_fails=False)
+    await worker._shared_upstream_models(provider_id)
+    assert worker.transform_model_name("z-ai/glm-5") == (
+        "accounts/fireworks/models/glm-5"
+    )
+
+    # A rotated key changes the catalog config hash; discovery then fails.
+    worker.api_key = "rotated"
+    worker._fetch_provider_models.side_effect = RuntimeError("fireworks unavailable")
+    models = await worker._shared_upstream_models(provider_id)
+
+    assert models == []
+    assert worker.transform_model_name("z-ai/glm-5") == "z-ai/glm-5"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fetch_fails", [False, True])
 @pytest.mark.parametrize("same_worker", [False, True])

@@ -8,6 +8,11 @@ from pydantic.v1 import BaseModel, Field
 from ..core import get_logger
 from ..core.settings import settings
 from .price import sats_usd_price
+from .pricing_tiers import (
+    pricing_tiers_from_litellm_entry,
+    resolve_sats_pricing_tiers,
+    select_pricing_tier,
+)
 from .rates import coerce_rate, is_usable_rate
 from .usage import (
     UsageFieldPresence,
@@ -224,6 +229,7 @@ async def calculate_cost(
     output_tokens = usage.output_tokens
     cache_read_tokens = usage.cache_read_tokens
     cache_creation_tokens = usage.cache_write_tokens
+    total_prompt_tokens = input_tokens + cache_read_tokens + cache_creation_tokens
 
     usd_cost = _resolve_usd_cost(usage_data, response_data)
     if flat_request_pricing_active():
@@ -293,7 +299,10 @@ async def calculate_cost(
             if cache_read_tokens > 0 or cache_creation_tokens > 0:
                 try:
                     reported_rates = _get_pricing_rates(
-                        response_data, model_obj, provider_fee
+                        response_data,
+                        model_obj,
+                        provider_fee,
+                        prompt_tokens=total_prompt_tokens,
                     )
                     if reported_rates is not None:
                         cache_pricing_rates = reported_rates[:4]
@@ -339,7 +348,11 @@ async def calculate_cost(
     # Fall back to token-based pricing
     try:
         pricing_rates = _get_pricing_rates(
-            response_data, model_obj, provider_fee, usage.pricing_dimensions
+            response_data,
+            model_obj,
+            provider_fee,
+            usage.pricing_dimensions,
+            prompt_tokens=total_prompt_tokens,
         )
     except ValueError as e:
         return CostDataError(message=str(e), code="pricing_error")
@@ -558,6 +571,7 @@ def _get_pricing_rates(
     pricing_dimensions: Mapping[str, str] | None = None,
     *,
     quote: bool = False,
+    prompt_tokens: int | None = None,
 ) -> tuple[float, float, float, float, str] | None:
     """Get configured rates, falling back to LiteLLM's model cost map.
 
@@ -574,6 +588,9 @@ def _get_pricing_rates(
     pricing an upstream-reported cost leave it out: that cost already
     includes them.
 
+    When ``prompt_tokens`` is provided (total ``input + cache_read +
+    cache_write``), selects the matching inclusive long-context pricing tier.
+
     Returns rates and their source (configured or LiteLLM).
     ``None`` means configured fixed pricing should be used by the caller.
     """
@@ -583,7 +600,7 @@ def _get_pricing_rates(
         return None
 
     from ..proxy import get_model_instance
-    from .models import litellm_cost_entry
+    from .models import Pricing, litellm_cost_entry
 
     response_model = response_data.get("model", "")
     if model_obj is None:
@@ -596,10 +613,40 @@ def _get_pricing_rates(
 
     if model_obj and model_obj.sats_pricing:
         try:
-            mspp = float(model_obj.sats_pricing.prompt)
-            mspc = float(model_obj.sats_pricing.completion)
-            mscr = float(model_obj.sats_pricing.input_cache_read or 0)
-            mscw = float(model_obj.sats_pricing.input_cache_write or 0)
+            active_tier = (
+                select_pricing_tier(
+                    resolve_sats_pricing_tiers(model_obj), prompt_tokens
+                )
+                if prompt_tokens is not None
+                else None
+            )
+            mspp = float(
+                active_tier.prompt
+                if active_tier is not None
+                else model_obj.sats_pricing.prompt
+            )
+            mspc = float(
+                active_tier.completion
+                if active_tier is not None
+                else model_obj.sats_pricing.completion
+            )
+            raw_mscr = (
+                active_tier.input_cache_read
+                if (
+                    active_tier is not None and active_tier.input_cache_read is not None
+                )
+                else model_obj.sats_pricing.input_cache_read
+            )
+            raw_mscw = (
+                active_tier.input_cache_write
+                if (
+                    active_tier is not None
+                    and active_tier.input_cache_write is not None
+                )
+                else model_obj.sats_pricing.input_cache_write
+            )
+            mscr = float(raw_mscr) if raw_mscr is not None else 0.0
+            mscw = float(raw_mscw) if raw_mscw is not None else 0.0
 
             mspp_1k = mspp * 1_000_000.0
             mspc_1k = mspc * 1_000_000.0
@@ -629,13 +676,33 @@ def _get_pricing_rates(
         if input_usd <= 0 or output_usd <= 0:
             raise ValueError(f"Incomplete LiteLLM pricing for model: {pricing_model}")
 
+        cache_read_usd = _coerce_usd(pricing.get("cache_read_input_token_cost"))
+        cache_write_usd = _coerce_usd(pricing.get("cache_creation_input_token_cost"))
+
+        if prompt_tokens is not None:
+            litellm_tiers = pricing_tiers_from_litellm_entry(
+                pricing,
+                Pricing(
+                    prompt=input_usd,
+                    completion=output_usd,
+                    input_cache_read=cache_read_usd,
+                    input_cache_write=cache_write_usd,
+                ),
+            )
+            litellm_tier = select_pricing_tier(litellm_tiers, prompt_tokens)
+            if litellm_tier is not None:
+                input_usd = litellm_tier.prompt
+                output_usd = litellm_tier.completion
+                if litellm_tier.input_cache_read is not None:
+                    cache_read_usd = litellm_tier.input_cache_read
+                if litellm_tier.input_cache_write is not None:
+                    cache_write_usd = litellm_tier.input_cache_write
+
         if provider_fee is None:
             provider_fee = _resolve_provider_fee(response_model)
         usd_per_sat = sats_usd_price()
         mspp_1k = input_usd * provider_fee * 1_000_000.0 / usd_per_sat
         mspc_1k = output_usd * provider_fee * 1_000_000.0 / usd_per_sat
-        cache_read_usd = _coerce_usd(pricing.get("cache_read_input_token_cost"))
-        cache_write_usd = _coerce_usd(pricing.get("cache_creation_input_token_cost"))
         mscr_1k = (
             cache_read_usd * provider_fee * 1_000_000.0 / usd_per_sat
             if cache_read_usd > 0
