@@ -9,6 +9,7 @@ import httpx
 from cashu.wallet.helpers import deserialize_token_from_string
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql.selectable import ScalarSelect
 from sqlmodel import col, func, select, update
 
 from .core.db import (
@@ -94,32 +95,40 @@ async def validate_lightning_destination(destination: str) -> None:
         )
 
 
+def claim_watermark(key_hash: str) -> ScalarSelect[int]:
+    return (
+        select(func.coalesce(func.max(col(Refund.created_at)), 0))
+        .where(Refund.api_key_hashed_key == key_hash)
+        .scalar_subquery()
+    )
+
+
 async def open_claim(
     session: AsyncSession,
     key: ApiKey,
     *,
     method: str,
     destination: str | None,
+    previous: int | None = None,
     payout: AsyncExitStack | None = None,
 ) -> Refund:
     """Zero the balance and insert the claim in one transaction."""
     unit = refund_unit(key)
-    latest = select(func.max(col(Refund.created_at))).where(
-        Refund.api_key_hashed_key == key.hashed_key
-    )
-    previous = (await session.exec(latest)).one()
+    latest = claim_watermark(key.hashed_key)
+    if previous is None:
+        previous = (await session.exec(select(latest))).one()
     if destination is None:
         # A cashu refund to the user's own foreign mint records that mint as
         # the destination; the payout is still drawn from a trusted mint.
         destination = await swap_destination(key, method, session)
     if payout is not None and method == "cashu" and not destination:
-        # Only direct sends queue here. Hold the lock through execute(), but
-        # release the database connection before waiting for the wallet.
+        # Only direct sends queue here. Return the connection before waiting,
+        # then keep the wallet from debit through token issuance.
         await session.commit()
         await payout.enter_async_context(wallet_operation_guard())
 
     # Each claim advances even when two refunds start in the same second.
-    created_at = max(int(time.time()), (previous or 0) + 1)
+    created_at = max(int(time.time()), previous + 1)
     refund = Refund(
         api_key_hashed_key=key.hashed_key,
         method=method,
@@ -137,7 +146,7 @@ async def open_claim(
         .where(col(ApiKey.balance) == key.balance)
         .where(col(ApiKey.reserved_balance) == key.reserved_balance)
         # An intervening payout and equal top-up can restore the same balance.
-        .where(latest.scalar_subquery().is_not_distinct_from(previous))
+        .where(latest == previous)
         .values(balance=0, reserved_balance=0, reserved_at=None)
     )
     try:
@@ -433,19 +442,24 @@ async def _pay_lightning(session: AsyncSession, refund: Refund) -> bool:
     return await settle(session, refund, quote_id=refund.quote_id)
 
 
-async def _pay_cashu(session: AsyncSession, refund: Refund) -> bool:
+async def _pay_cashu(
+    session: AsyncSession, refund: Refund, payout: AsyncExitStack | None
+) -> bool:
     amount = amount_in_unit(refund.amount_msats, refund.unit)
-    await renew_lease(session, refund)
-    if refund.destination:
-        from .foreign_mint_swap import swap_out_for_refund
+    try:
+        await renew_lease(session, refund)
+        if refund.destination:
+            from .foreign_mint_swap import swap_out_for_refund
 
-        return await swap_out_for_refund(session, refund, refund.destination)
-    token = await send_token(amount, refund.unit, refund.mint_url)
-    # From here the token is bearer money: keep it on the claim so a failed
-    # settle withholds the balance instead of restoring it.
-    refund.token = token
-    refund.mint_url = token_mint_url(token, refund.mint_url)
-    return await settle(session, refund, token=token, mint_url=refund.mint_url)
+            return await swap_out_for_refund(session, refund, refund.destination)
+        # Preserve the bearer token even if unlocking or settlement fails.
+        refund.token = await send_token(amount, refund.unit, refund.mint_url)
+    finally:
+        # Neither settlement nor error recovery needs the wallet.
+        if payout is not None:
+            await payout.aclose()
+    refund.mint_url = token_mint_url(refund.token, refund.mint_url)
+    return await settle(session, refund, token=refund.token, mint_url=refund.mint_url)
 
 
 async def _record_cashu_payout(refund: Refund) -> None:
@@ -508,7 +522,9 @@ async def _abort(session: AsyncSession, refund: Refund) -> None:
     raise unresolved_refund_error()
 
 
-async def execute(session: AsyncSession, refund: Refund) -> dict[str, str]:
+async def execute(
+    session: AsyncSession, refund: Refund, *, payout: AsyncExitStack | None = None
+) -> dict[str, str]:
     attached_refund = refund
     # Keep payout evidence outside the identity map: a failed flush/commit can
     # expire attached attributes, including the only copy of an issued token.
@@ -517,7 +533,7 @@ async def execute(session: AsyncSession, refund: Refund) -> dict[str, str]:
         if refund.method == "lightning":
             settled = await _pay_lightning(session, refund)
         else:
-            settled = await _pay_cashu(session, refund)
+            settled = await _pay_cashu(session, refund, payout)
     except MeltOutcomeAmbiguousError:
         # Already held by _pay_lightning; releasing here would pay out twice.
         raise unresolved_refund_error()

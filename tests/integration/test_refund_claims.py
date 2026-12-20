@@ -16,11 +16,12 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import event
+from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
 
-from routstr import refund
+from routstr import refund, wallet
 from routstr.auth import pay_for_request, release_reservation
-from routstr.balance import RefundRequest, refund_wallet_endpoint
+from routstr.balance import RefundRequest, refund_wallet_endpoint, topup_wallet_endpoint
 from routstr.core.db import (
     ApiKey,
     AsyncSession,
@@ -677,6 +678,121 @@ async def test_cancel_queued_cashu_refund_leaves_balance_available(
     key = await _load_key(session)
     assert key.balance == BALANCE_MSATS
     assert await refund.latest_open(session, key) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_fails", [False, True])
+async def test_refund_and_topup_share_one_connection(
+    integration_session: AsyncSession,
+    test_database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    send_fails: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    await _seed_key(integration_session)
+    await integration_session.commit()
+    engine = create_async_engine(
+        test_database_url, pool_size=1, max_overflow=0, pool_timeout=1
+    )
+    sending = asyncio.Event()
+    queued = asyncio.Event()
+    topup_transactions = []
+    settlement_depths = []
+
+    async def send(*args: Any) -> str:
+        assert wallet._wallet_operation_depth.get() > 0
+        sending.set()
+        await queued.wait()
+        if send_fails:
+            raise wallet.MintConnectionError("mint offline")
+        return "cashuAissued"
+
+    async def credit(token: str, key: ApiKey, session: AsyncSession) -> int:
+        topup_transactions.append(session.in_transaction())
+        queued.set()
+        return await wallet.credit_balance(token, key, session)
+
+    async def topup() -> dict[str, int | str]:
+        await sending.wait()
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            key = await _load_key(session)
+            return await topup_wallet_endpoint(
+                cashu_token="cashuAdeposit", key=key, session=session
+            )
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+
+            def on_begin(*args: Any) -> None:
+                if sending.is_set():
+                    settlement_depths.append(wallet._wallet_operation_depth.get())
+
+            event.listen(session.sync_session, "after_begin", on_begin)
+            with (
+                patch("routstr.core.db.engine", engine),
+                patch("routstr.refund.send_token", send),
+                patch("routstr.balance.credit_balance", credit),
+                patch("routstr.wallet.recieve_token", return_value=(25, "sat", "mint")),
+            ):
+                async with asyncio.timeout(5):
+                    result, deposit = await asyncio.gather(
+                        refund_wallet_endpoint(
+                            authorization=f"Bearer sk-{KEY_HASH}", session=session
+                        ),
+                        topup(),
+                        return_exceptions=True,
+                    )
+    finally:
+        await engine.dispose()
+
+    assert topup_transactions == [False]
+    assert settlement_depths and not any(settlement_depths)
+    assert deposit == {"msats": 25_000}
+    claim = (await integration_session.exec(select(Refund))).one()
+    if send_fails:
+        assert isinstance(result, HTTPException) and result.status_code == 503
+        assert claim.status == "failed"
+    else:
+        assert isinstance(result, dict)
+        assert result["token"] == claim.token == "cashuAissued"
+        assert claim.status == "paid"
+    expected = 25_000 + (BALANCE_MSATS if send_fails else 0)
+    assert (await _load_key(integration_session)).balance == expected
+
+
+@pytest.mark.asyncio
+async def test_refund_cannot_adopt_an_intervening_claim_as_its_watermark(
+    integration_session: AsyncSession, integration_engine: Any
+) -> None:
+    key = await _seed_key(integration_session)
+    open_claim = refund.open_claim
+
+    async def pay_and_topup_before_open(*args: Any, **kwargs: Any) -> Refund:
+        # The waiter has already read its key and checked for an open claim.
+        winner = await open_claim(
+            integration_session, key, method="lightning", destination=ADDRESS
+        )
+        await refund.settle(integration_session, winner)
+        await _topup(integration_session)
+        return await open_claim(*args, **kwargs)
+
+    async with AsyncSession(integration_engine, expire_on_commit=False) as waiter:
+        with (
+            patch("routstr.refund.open_claim", pay_and_topup_before_open),
+            patch("routstr.refund.send_token", return_value="cashuAstale") as send,
+            patch("routstr.refund.store_cashu_transaction", AsyncMock()),
+            pytest.raises(HTTPException) as exc,
+        ):
+            await refund_wallet_endpoint(
+                authorization=f"Bearer sk-{KEY_HASH}", session=waiter
+            )
+    assert exc.value.status_code == 409
+    send.assert_not_awaited()
+    assert (await _load_key(integration_session)).balance == BALANCE_MSATS
+    assert (await integration_session.exec(select(Refund.method))).all() == [
+        "lightning"
+    ]
 
 
 @pytest.mark.asyncio
