@@ -2905,7 +2905,7 @@ class BaseUpstreamProvider:
         usage_finalized = False
         last_model_seen: str | None = None
         provider_seen: str | None = None
-        prompt_usage: dict[str, int] | None = None
+        prompt_usage: dict[str, object] | None = None
         usage_presence = UsageFieldPresence()
         outcome_state = TerminalOutcomeState()
         inference_geo: str | None = None
@@ -2996,6 +2996,7 @@ class BaseUpstreamProvider:
             nonlocal usage_finalized, last_model_seen, provider_seen, usage_presence
             nonlocal prompt_usage, inference_geo, speed
             terminal_seen = False
+            read_timed_out = False
             usage_seen = False
             input_tokens: int = 0
             output_tokens: int = 0
@@ -3044,11 +3045,12 @@ class BaseUpstreamProvider:
                 while True:
                     try:
                         chunk = await anext(guarded_chunks)
-                    except (
-                        StopAsyncIteration,
-                        httpx.ReadError,
-                        httpx.RemoteProtocolError,
-                    ):
+                    except StopAsyncIteration:
+                        break
+                    except httpx.TransportError as exc:
+                        # httpx's read timeout is the stall detector when the
+                        # idle guard is disabled; settle it like a stall.
+                        read_timed_out = isinstance(exc, httpx.TimeoutException)
                         break
 
                     # The guard yields one reassembled event, except for a possible
@@ -3157,6 +3159,11 @@ class BaseUpstreamProvider:
                                                 "cache_read_input_tokens": cache_read_input_tokens,
                                                 "cache_creation_input_tokens": cache_creation_input_tokens,
                                             }
+                                            # Keeps 1h cache writes at the 1h rate.
+                                            if cache_creation:
+                                                prompt_usage["cache_creation"] = (
+                                                    cache_creation
+                                                )
 
                                     if (
                                         isinstance(usage := data.get("usage"), dict)
@@ -3311,12 +3318,13 @@ class BaseUpstreamProvider:
                 if not usage_finalized:
                     cost_event = await finalize_without_usage(
                         charge_prompt=guarded_chunks.timed_out
+                        or read_timed_out
                         or prompt_usage is not None
                     )
                 if cost_event is not None:
                     yield cost_event
                 if not terminal_seen:
-                    if guarded_chunks.timed_out:
+                    if guarded_chunks.timed_out or read_timed_out:
                         code = "UPSTREAM_TIMEOUT"
                         message = "Upstream stream stalled"
                     else:
