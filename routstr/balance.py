@@ -1,5 +1,6 @@
 import hashlib
 import time
+from contextlib import AsyncExitStack
 from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -241,6 +242,8 @@ async def topup_wallet_endpoint(
         if source_mint != "unknown" and not is_trusted_source_mint(source_mint):
             # Top-up is the only entry point that swaps: the caller is already
             # waiting on a long operation here, unlike bearer auth or X-Cashu.
+            # The swap uses its own sessions and eventually takes the wallet.
+            await session.commit()
             swap_result = await swap_in_and_credit(cashu_token, billing_key, session)
             amount_msats = swap_result.credited_msats
             if swap_result.change_token:
@@ -268,6 +271,8 @@ async def topup_wallet_endpoint(
                 )
                 response["msats"] = replayed
                 return response
+            # Return the auth/replay connection before waiting for the wallet.
+            await session.commit()
             amount_msats = await credit_balance(cashu_token, billing_key, session)
     except Exception as e:
         # Shared taxonomy so top-up matches the bearer/X-Cashu paths (503 for an
@@ -338,14 +343,21 @@ async def topup_status_endpoint(
 
 async def _lookup_key_no_create(
     bearer_value: str, session: AsyncSession
-) -> ApiKey | None:
-    """Look up an existing API key without creating one Used by the refund endpoint"""
+) -> tuple[ApiKey, int] | None:
+    """Read the balance and claim watermark from a single database snapshot."""
     if bearer_value.startswith("sk-"):
-        return await session.get(ApiKey, bearer_value[3:])
-    if bearer_value.startswith("cashu"):
+        hashed = bearer_value[3:]
+    elif bearer_value.startswith("cashu"):
         hashed = hashlib.sha256(bearer_value.encode()).hexdigest()
-        return await session.get(ApiKey, hashed)
-    return None
+    else:
+        return None
+    result = await session.exec(
+        select(ApiKey, refund.claim_watermark(hashed))
+        .where(ApiKey.hashed_key == hashed)
+        .execution_options(populate_existing=True)
+    )
+    row = result.one_or_none()
+    return (row[0], row[1]) if row is not None else None
 
 
 async def _get_persisted_api_key_refund(
@@ -503,8 +515,8 @@ async def refund_wallet_endpoint(
         )
 
     bearer_value: str = authorization[7:]
-    key: ApiKey | None = await _lookup_key_no_create(bearer_value, session)
-    if key is None:
+    snapshot = await _lookup_key_no_create(bearer_value, session)
+    if snapshot is None:
         raise HTTPException(
             status_code=401,
             detail={
@@ -516,6 +528,7 @@ async def refund_wallet_endpoint(
             },
         )
 
+    key, previous = snapshot
     # Check for an open claim before any replay or destination lookup.
     if open_claim := await refund.latest_open(session, key):
         raise refund.refund_in_progress_error(open_claim)
@@ -581,13 +594,16 @@ async def refund_wallet_endpoint(
         # Stored addresses can rot too; reject before any balance is debited.
         await refund.validate_lightning_destination(destination)
 
-    claim = await refund.open_claim(
-        session,
-        key,
-        method="lightning" if destination else "cashu",
-        destination=destination,
-    )
-    return await refund.execute(session, claim)
+    async with AsyncExitStack() as payout:
+        claim = await refund.open_claim(
+            session,
+            key,
+            method="lightning" if destination else "cashu",
+            destination=destination,
+            previous=previous,
+            payout=payout,
+        )
+        return await refund.execute(session, claim, payout=payout)
 
 
 @router.get("/history")

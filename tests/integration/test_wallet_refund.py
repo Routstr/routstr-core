@@ -381,14 +381,16 @@ async def test_refund_rejects_concurrent_topup_on_same_key(
     original_lookup = balance_module._lookup_key_no_create
     delayed_once = False
 
-    async def delayed_lookup_key_no_create(*args: Any, **kwargs: Any) -> ApiKey | None:
+    async def delayed_lookup_key_no_create(
+        *args: Any, **kwargs: Any
+    ) -> tuple[ApiKey, int] | None:
         nonlocal delayed_once
-        key = await original_lookup(*args, **kwargs)
-        if not delayed_once and key is not None:
+        snapshot = await original_lookup(*args, **kwargs)
+        if not delayed_once and snapshot is not None:
             delayed_once = True
             key_looked_up.set()
             await allow_refund_to_continue.wait()
-        return key
+        return snapshot
 
     async def issue_refund() -> Any:
         return await authenticated_client.post("/v1/wallet/refund")

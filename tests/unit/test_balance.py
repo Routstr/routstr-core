@@ -37,10 +37,6 @@ def _exec_result(tx: CashuTransaction | None) -> MagicMock:
 def _update_result(rowcount: int) -> MagicMock:
     result = MagicMock()
     result.rowcount = rowcount
-    # Claim and ledger lookups share this stubbed session; an empty row set
-    # means the key has no prior refund to replay, report, or order after.
-    result.first.return_value = None
-    result.one.return_value = None
     return result
 
 
@@ -261,6 +257,19 @@ def _make_api_key(
     return key
 
 
+def _refund_session(
+    key: ApiKey | None, *, rowcount: int = 1, refund_tx: CashuTransaction | None = None
+) -> MagicMock:
+    session = MagicMock()
+    result = _update_result(rowcount)
+    result.one_or_none.return_value = (key, 0) if key is not None else None
+    result.first.return_value = refund_tx
+    session.exec = AsyncMock(return_value=result)
+    session.commit = AsyncMock()
+    session.rollback = AsyncMock()
+    return session
+
+
 @pytest.mark.asyncio
 async def test_apikey_refund_rejects_persisted_token_after_sweep() -> None:
     from fastapi import HTTPException
@@ -276,12 +285,7 @@ async def test_apikey_refund_rejects_persisted_token_after_sweep() -> None:
     refund_tx.source = "apikey"
     refund_tx.api_key_hashed_key = key.hashed_key
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    session.exec = AsyncMock(return_value=_exec_result(refund_tx))
-    session.add = MagicMock()
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key, refund_tx=refund_tx)
 
     with (
         patch("routstr.refund.latest_open", AsyncMock(return_value=None)),
@@ -305,12 +309,7 @@ async def test_apikey_refund_stores_cashu_transaction_with_apikey_source() -> No
     key = _make_api_key(balance=5000, refund_currency="sat")
     refund_token = "cashuArefund_apikey_token"
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    session.exec = AsyncMock(return_value=_update_result(1))
-    session.add = MagicMock()
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key)
 
     with (
         patch("routstr.refund.renew_lease", AsyncMock()),
@@ -342,12 +341,7 @@ async def test_apikey_refund_logs_token() -> None:
     key = _make_api_key(balance=5000, refund_currency="sat")
     refund_token = "cashuAlogged_token"
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    session.exec = AsyncMock(return_value=_update_result(1))
-    session.add = MagicMock()
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key)
 
     with (
         patch("routstr.refund.renew_lease", AsyncMock()),
@@ -373,12 +367,7 @@ async def test_apikey_refund_log_identifies_the_claim() -> None:
     key = _make_api_key(balance=5000, refund_currency="sat")
     refund_token = "cashuApath_token"
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    session.exec = AsyncMock(return_value=_update_result(1))
-    session.add = MagicMock()
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key)
 
     with (
         patch("routstr.refund.renew_lease", AsyncMock()),
@@ -413,12 +402,7 @@ async def test_apikey_refund_rejects_on_concurrent_balance_change() -> None:
 
     key = _make_api_key(balance=5000, refund_currency="sat")
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    # Debit returns rowcount=0 → balance changed concurrently
-    session.exec = AsyncMock(return_value=_update_result(0))
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key, rowcount=0)
 
     mock_send_token = AsyncMock(return_value="cashuAshould_not_be_minted")
 
@@ -473,13 +457,7 @@ async def test_apikey_refund_restores_balance_on_mint_failure() -> None:
 
     key = _make_api_key(balance=5000, refund_currency="sat")
 
-    # First exec call = debit (succeeds), second = restore
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    # claim lookup, claim ordering, debit, claim close, balance restore
-    session.exec = AsyncMock(side_effect=[_update_result(1)] * 5)
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key)
 
     with (
         patch("routstr.refund.renew_lease", AsyncMock()),
@@ -501,7 +479,7 @@ async def test_apikey_refund_restores_balance_on_mint_failure() -> None:
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail == "Mint service unavailable"
     assert "raw mint outage detail" not in exc_info.value.detail
-    # claim lookup, claim ordering, debit, claim close, balance restore
+    # snapshot, open claim lookup, debit, claim close, balance restore
     assert session.exec.await_count == 5
 
 
@@ -513,12 +491,7 @@ async def test_apikey_refund_generic_failure_is_sanitized_500() -> None:
     key = _make_api_key(balance=5000, refund_currency="sat")
     raw_error = "database secret token raw-mint-response"
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    # claim lookup, claim ordering, debit, claim close, balance restore
-    session.exec = AsyncMock(side_effect=[_update_result(1)] * 5)
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key)
 
     with (
         patch("routstr.refund.renew_lease", AsyncMock()),
@@ -552,8 +525,7 @@ async def test_refund_fresh_cashu_bearer_returns_401() -> None:
     """Fresh Cashu token not in DB must get 401, never create a new ApiKey."""
     from fastapi import HTTPException
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=None)
+    session = _refund_session(None)
 
     with pytest.raises(HTTPException) as exc_info:
         await refund_wallet_endpoint(
@@ -570,7 +542,7 @@ async def test_refund_fresh_cashu_bearer_returns_401() -> None:
             "code": "key_not_found",
         }
     }
-    session.get.assert_awaited_once()
+    session.exec.assert_awaited_once()
     # No add/commit → no key was persisted
     session.add.assert_not_called()
     session.commit.assert_not_called()
@@ -581,8 +553,7 @@ async def test_refund_unknown_sk_bearer_returns_401() -> None:
     """Unknown sk- key not in DB must get 401."""
     from fastapi import HTTPException
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=None)
+    session = _refund_session(None)
 
     with pytest.raises(HTTPException) as exc_info:
         await refund_wallet_endpoint(
@@ -592,7 +563,7 @@ async def test_refund_unknown_sk_bearer_returns_401() -> None:
         )
 
     assert exc_info.value.status_code == 401
-    session.get.assert_awaited_once()
+    session.exec.assert_awaited_once()
 
 
 # --- Topup redemption error taxonomy (POST /v1/wallet/topup) ------------------
@@ -638,7 +609,7 @@ async def test_topup_mint_unreachable_returns_503(
     from fastapi import HTTPException
 
     key = _make_api_key(balance=1000)
-    session = MagicMock()
+    session = _session_answering_ledger(None)
 
     with (
         patch("routstr.balance.credit_balance", AsyncMock(side_effect=error)),
@@ -664,7 +635,7 @@ async def test_topup_unreachable_source_mint_explains_why_fallback_is_impossible
     from routstr.wallet import SourceMintConnectionError
 
     key = _make_api_key(balance=1000)
-    session = MagicMock()
+    session = _session_answering_ledger(None)
     error = SourceMintConnectionError("Issuing Cashu mint is unreachable")
 
     with (
@@ -689,7 +660,7 @@ async def test_topup_already_spent_still_returns_400() -> None:
     from fastapi import HTTPException
 
     key = _make_api_key(balance=1000)
-    session = MagicMock()
+    session = _session_answering_ledger(None)
 
     with (
         patch(
@@ -716,7 +687,7 @@ async def test_topup_zero_value_returns_400_zero_value_message() -> None:
     from fastapi import HTTPException
 
     key = _make_api_key(balance=1000)
-    session = MagicMock()
+    session = _session_answering_ledger(None)
 
     with (
         patch(
@@ -749,7 +720,7 @@ async def test_topup_token_consumed_returns_500() -> None:
     from routstr.wallet import TokenConsumedError
 
     key = _make_api_key(balance=1000)
-    session = MagicMock()
+    session = _session_answering_ledger(None)
 
     with (
         patch(
@@ -805,7 +776,7 @@ async def test_topup_fee_and_swap_failures_return_422(
     from fastapi import HTTPException
 
     key = _make_api_key(balance=1000)
-    session = MagicMock()
+    session = _session_answering_ledger(None)
 
     with (
         patch("routstr.balance.credit_balance", AsyncMock(side_effect=error)),
@@ -829,7 +800,7 @@ async def test_topup_unexpected_non_valueerror_returns_500() -> None:
     from fastapi import HTTPException
 
     key = _make_api_key(balance=1000)
-    session = MagicMock()
+    session = _session_answering_ledger(None)
 
     with (
         patch(
@@ -858,11 +829,7 @@ async def test_apikey_refund_ambiguous_melt_does_not_restore_balance() -> None:
 
     key = _make_api_key(balance=5000, refund_address="user@ln.example.com")
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    session.exec = AsyncMock(return_value=_update_result(1))
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key)
 
     with (
         patch(
@@ -890,11 +857,7 @@ async def test_apikey_refund_clean_failure_still_restores_balance() -> None:
 
     key = _make_api_key(balance=5000, refund_address="user@ln.example.com")
 
-    session = MagicMock()
-    session.get = AsyncMock(return_value=key)
-    session.exec = AsyncMock(return_value=_update_result(1))
-    session.commit = AsyncMock()
-    session.rollback = AsyncMock()
+    session = _refund_session(key)
 
     with (
         patch(
@@ -982,7 +945,7 @@ async def test_replay_of_another_keys_deposit_still_redeems() -> None:
 async def test_a_ledger_lookup_failure_does_not_block_a_first_deposit() -> None:
     """Degrading the replay must never cost the caller their deposit."""
     key = _make_api_key(balance=6000)
-    session = MagicMock()
+    session = _session_answering_ledger(None)
     session.get = AsyncMock(side_effect=RuntimeError("ledger unavailable"))
 
     with patch(
