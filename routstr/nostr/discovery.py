@@ -3,6 +3,7 @@ import json
 import random
 import string
 from contextvars import Context
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -15,6 +16,7 @@ from ..core.logging import get_logger
 from ..core.settings import settings
 from ..net_guard import BlockedDestinationError, validated_fetch_target
 from .listing import DEFAULT_RELAY_URLS
+from .sdk import EventQueryResult, QueryStatus
 
 logger = get_logger(__name__)
 
@@ -24,6 +26,11 @@ providers_router = APIRouter(prefix="/v1/providers")
 _PROVIDERS_CACHE: list[dict[str, Any]] = []
 _PROVIDERS_CACHE_LOCK = asyncio.Lock()
 _PROVIDERS_CACHE_REFRESH_TASK: asyncio.Task[None] | None = None
+_PROVIDER_RELAY_SNAPSHOTS: dict[str, list[dict[str, Any]]] = {}
+
+# websockets 12 can take up to five times close_timeout to close a client.
+_RELAY_CLOSE_TIMEOUT = 1.0
+_PROVIDER_HEALTH_ATTEMPT_TIMEOUT = 30.0
 
 
 def _is_signed(event: Any) -> bool:
@@ -42,13 +49,14 @@ async def query_nostr_relay_for_providers(
     relay_url: str,
     pubkey: str | None = None,
     limit: int = 1000,
-    timeout: int = 30,
-) -> list[dict[str, Any]]:
+    timeout: float = 30,
+) -> EventQueryResult:
     """
     Query a Nostr relay for provider announcements.
     Searches for NIP-91 (kind:38421) events.
     """
-    events = []
+    events: list[dict[str, Any]] = []
+    status = QueryStatus.FAILED
 
     # Build filter for NIP-91 events
     filter_obj: dict[str, Any] = {
@@ -63,48 +71,46 @@ async def query_nostr_relay_for_providers(
     sub_id = generate_subscription_id()
     req_message = json.dumps(["REQ", sub_id, filter_obj])
 
+    deadline = asyncio.get_running_loop().time() + timeout
     try:
-        async with websockets.connect(relay_url, open_timeout=timeout) as websocket:
-            logger.debug("Connected to relay, searching for NIP-91 events (kind 38421)")
-            await websocket.send(req_message)
+        async with websockets.connect(
+            relay_url, open_timeout=timeout, close_timeout=_RELAY_CLOSE_TIMEOUT
+        ) as websocket:
+            async with asyncio.timeout_at(deadline):
+                await websocket.send(req_message)
 
-            while True:
-                try:
-                    message = await asyncio.wait_for(websocket.recv(), timeout=5)
-                    data = json.loads(message)
+                while True:
+                    try:
+                        message = await asyncio.wait_for(websocket.recv(), timeout=5)
+                        data = json.loads(message)
+                    except TimeoutError:
+                        logger.debug("Timeout waiting for message")
+                        break
+                    except json.JSONDecodeError:
+                        logger.warning("Failed to decode message as JSON")
+                        continue
 
                     if data[0] == "EVENT" and data[1] == sub_id:
                         event = data[2]
-                        if not _is_signed(event):
-                            continue
-                        logger.debug(
-                            f"Found provider announcement: {event['id'][:6]}...{event['id'][-6:]}"
-                        )
-                        events.append(event)
+                        if len(events) < limit and _is_signed(event):
+                            events.append(event)
                     elif data[0] == "EOSE" and data[1] == sub_id:
-                        logger.debug("Received EOSE message")
+                        status = QueryStatus.COMPLETE
                         break
                     elif data[0] == "NOTICE":
-                        try:
-                            msg = str(data[1])
-                            logger.debug(f"Relay notice: {msg}")
-                        except Exception:
-                            logger.debug("Relay notice received")
+                        logger.debug(
+                            f"Relay notice: {data[1] if len(data) > 1 else ''}"
+                        )
 
-                except asyncio.TimeoutError:
-                    logger.debug("Timeout waiting for message")
-                    break
-                except json.JSONDecodeError:
-                    logger.warning("Failed to decode message as JSON")
-                    continue
-
-            await websocket.send(json.dumps(["CLOSE", sub_id]))
+                await websocket.send(json.dumps(["CLOSE", sub_id]))
 
     except Exception as e:
         logger.debug(f"Query failed: {type(e).__name__}")
 
-    logger.info(f"Query complete. Found {len(events)} provider announcements")
-    return events
+    logger.info(
+        f"Relay query {status.value}. Found {len(events)} provider announcements"
+    )
+    return EventQueryResult(events, status)
 
 
 def parse_provider_announcement(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -220,7 +226,28 @@ def _get_discovery_relays() -> list[str]:
     return relays
 
 
-async def _discover_providers(pubkey: str | None = None) -> list[dict[str, Any]]:
+@dataclass(frozen=True)
+class _DiscoveredProviders:
+    providers: list[dict[str, Any]]
+    relay_snapshots: dict[str, list[dict[str, Any]]]
+    has_complete_snapshot: bool
+
+
+def _parse_relay_providers(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_endpoint: dict[str, dict[str, Any]] = {}
+    for event in events:
+        tags = event.get("tags")
+        if isinstance(tags, list) and any(
+            isinstance(tag, list) and tag[:2] == ["u", "http://localhost:8000"]
+            for tag in tags
+        ):
+            continue
+        if provider := parse_provider_announcement(event):
+            by_endpoint.setdefault(provider["endpoint_url"], provider)
+    return list(by_endpoint.values())
+
+
+async def _discover_providers(pubkey: str | None = None) -> _DiscoveredProviders:
     discovery_relays = _get_discovery_relays()
 
     tasks = [
@@ -229,49 +256,37 @@ async def _discover_providers(pubkey: str | None = None) -> list[dict[str, Any]]
     ]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    all_events: list[dict[str, Any]] = []
-    event_ids: set[str] = set()
-    for res in results:
-        if isinstance(res, BaseException):
-            logger.error(f"Relay query failed: {res}")
+    relay_snapshots = {
+        relay: _PROVIDER_RELAY_SNAPSHOTS[relay]
+        for relay in discovery_relays
+        if not pubkey and relay in _PROVIDER_RELAY_SNAPSHOTS
+    }
+    has_complete_snapshot = False
+    by_endpoint: dict[str, dict[str, Any]] = {}
+    for relay, result in zip(discovery_relays, results, strict=True):
+        if isinstance(result, BaseException):
+            logger.error(f"Relay query failed: {result}")
             continue
-        if isinstance(res, list):
-            for event in res:
-                # Filter out localhost announcements
-                try:
-                    tags = event.get("tags", [])
-                    is_localhost = any(
-                        isinstance(tag, list)
-                        and len(tag) >= 2
-                        and tag[0] == "u"
-                        and tag[1] == "http://localhost:8000"
-                        for tag in tags
-                    )
-                    if is_localhost:
-                        logger.debug(
-                            f"Skipping localhost provider event: {event.get('id', 'unknown')}"
-                        )
-                        continue
-                except Exception:
-                    # If tags are malformed, fall through to normal handling
-                    pass
+        complete = result.status is QueryStatus.COMPLETE
+        if not complete and relay in relay_snapshots:
+            continue
+        relay_providers = _parse_relay_providers(result.events)
+        if complete:
+            relay_snapshots[relay] = relay_providers
+            has_complete_snapshot = True
 
-                if (eid := event.get("id")) and eid not in event_ids:
-                    event_ids.add(eid)
-                    all_events.append(event)
-        else:
-            logger.error(f"Unexpected relay result type: {type(res)}")
+        for provider in relay_providers:
+            by_endpoint.setdefault(provider["endpoint_url"], provider)
 
-    providers: list[dict[str, Any]] = []
-    seen_endpoints: set[str] = set()
-    for event in all_events:
-        parsed = parse_provider_announcement(event)
-        if parsed and (eu := parsed.get("endpoint_url")) and eu not in seen_endpoints:
-            seen_endpoints.add(eu)
-            providers.append(parsed)
+    # A fresh announcement takes precedence over a cached copy from another relay.
+    for snapshot in relay_snapshots.values():
+        for provider in snapshot:
+            by_endpoint.setdefault(provider["endpoint_url"], provider)
 
+    providers = list(by_endpoint.values())
     random.shuffle(providers)
-    return providers[:42]
+    # Keep complete relay snapshots so unsampled providers remain available.
+    return _DiscoveredProviders(providers[:42], relay_snapshots, has_complete_snapshot)
 
 
 def _clear_providers_cache_refresh(task: asyncio.Task[None]) -> None:
@@ -308,8 +323,14 @@ async def stop_providers_cache_refresh() -> None:
 
 async def _refresh_providers_cache(pubkey: str | None = None) -> None:
     try:
-        providers = await _discover_providers(pubkey=pubkey)
+        discovered = await _discover_providers(pubkey=pubkey)
+        if not discovered.has_complete_snapshot and _PROVIDERS_CACHE:
+            logger.info(
+                "Keeping provider cache because no relay returned a complete result"
+            )
+            return
 
+        providers = discovered.providers
         health_tasks = [
             fetch_provider_health(provider["endpoint_url"]) for provider in providers
         ]
@@ -328,8 +349,12 @@ async def _refresh_providers_cache(pubkey: str | None = None) -> None:
             new_cache.append({"provider": provider, "health": health})
 
         async with _PROVIDERS_CACHE_LOCK:
-            _PROVIDERS_CACHE.clear()
-            _PROVIDERS_CACHE.extend(new_cache)
+            if not discovered.has_complete_snapshot and _PROVIDERS_CACHE:
+                return
+            _PROVIDERS_CACHE[:] = new_cache
+            if not pubkey:
+                _PROVIDER_RELAY_SNAPSHOTS.clear()
+                _PROVIDER_RELAY_SNAPSHOTS.update(discovered.relay_snapshots)
         logger.info(
             f"Providers cache refreshed with {len(new_cache)} entries (limit 42)"
         )
@@ -398,38 +423,26 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
             proxy = tor_proxy
 
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0),
+            timeout=httpx.Timeout(_PROVIDER_HEALTH_ATTEMPT_TIMEOUT),
             follow_redirects=False,
             proxy=proxy,
         ) as client:
-            # Prefer provider's /v1/info for full details
-            info_url = f"{endpoint_url.rstrip('/')}/v1/info"
-            try:
-                response = await _get_announced_url(client, info_url, is_onion)
-                if response.status_code == 200:
-                    return {
-                        "status_code": response.status_code,
-                        "endpoint": "info",
-                        "json": response.json(),
-                    }
-            except Exception:
-                pass
+            for endpoint in ("info", "models"):
+                url = f"{endpoint_url.rstrip('/')}/v1/{endpoint}"
+                try:
+                    async with asyncio.timeout(_PROVIDER_HEALTH_ATTEMPT_TIMEOUT):
+                        response = await _get_announced_url(client, url, is_onion)
+                    if response.status_code == 200:
+                        return {
+                            "status_code": response.status_code,
+                            "endpoint": endpoint,
+                            "json": response.json(),
+                        }
+                except Exception:
+                    continue
 
-            # Fallback to /v1/models
-            models_url = f"{endpoint_url.rstrip('/')}/v1/models"
-            try:
-                response = await _get_announced_url(client, models_url, is_onion)
-                if response.status_code == 200:
-                    return {
-                        "status_code": response.status_code,
-                        "endpoint": "models",
-                        "json": response.json(),
-                    }
-            except Exception:
-                pass
-
-            # Fallback to root endpoint
-            response = await _get_announced_url(client, endpoint_url, is_onion)
+            async with asyncio.timeout(_PROVIDER_HEALTH_ATTEMPT_TIMEOUT):
+                response = await _get_announced_url(client, endpoint_url, is_onion)
             return {
                 "status_code": response.status_code,
                 "endpoint": "root",
@@ -444,7 +457,9 @@ async def fetch_provider_health(endpoint_url: str) -> dict[str, Any]:
         return {
             "status_code": 500,
             "endpoint": "error",
-            "json": {"error": f"Failed to fetch provider: {str(e)}"},
+            "json": {
+                "error": f"Failed to fetch provider: {str(e) or type(e).__name__}"
+            },
         }
 
 
