@@ -584,8 +584,9 @@ If you started with `--port`, proxy to that port instead of `8000`.
 
 ### Admin login limits
 
-Each worker runs at most two login checks at once. A busy worker returns HTTP
-429 with `Retry-After: 1` rather than queueing another check. This always applies.
+Each worker runs at most two login checks at once and queues up to 30 more.
+When all 32 places are taken, the worker returns HTTP 429 with `Retry-After: 1`.
+These limits apply regardless of the proxy settings.
 
 For per-address cooldowns, set `FORWARDED_ALLOW_IPS` before Uvicorn starts.
 With Compose, set it in `.env` and recreate the container. When running Uvicorn

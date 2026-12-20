@@ -384,12 +384,15 @@ class AdminLoginRequest(BaseModel):
 
 
 MAX_CONCURRENT_LOGINS = 2
+MAX_PENDING_LOGINS = 32
 login_limiter = LoginLimiter()
+_login_slots = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
 _login_checks: set[asyncio.Task[bool]] = set()
 
 
 async def _verify_login(password: str, address: str | None) -> bool:
-    valid = await _verify_admin_password(password)
+    async with _login_slots:
+        valid = await _verify_admin_password(password)
     login_limiter.record_result(address, valid)
     return valid
 
@@ -413,15 +416,15 @@ async def admin_login(
             detail=f"Too many failed attempts. Try again in {retry_after} {unit}.",
             headers={"Retry-After": str(retry_after)},
         )
-    if len(_login_checks) >= MAX_CONCURRENT_LOGINS:
+    if len(_login_checks) >= MAX_PENDING_LOGINS:
         raise HTTPException(
             status_code=429,
             detail="Login is busy. Try again in 1 second.",
             headers={"Retry-After": "1"},
         )
 
-    # Claim a slot before any await. The check owns it until the thread exits,
-    # even if the request is cancelled. Only a live request issues a session.
+    # Count queued and running checks before any await. Cancelling a request
+    # must not free capacity while its check is still pending.
     check = asyncio.create_task(_verify_login(payload.password, address))
     _login_checks.add(check)
     check.add_done_callback(_login_check_done)

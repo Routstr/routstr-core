@@ -170,7 +170,7 @@ async def test_login_and_password_change_run_off_loop(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_login_refuses_when_all_check_slots_are_busy(
+async def test_login_queues_until_pending_limit(
     integration_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _seed_password("correct horse")
@@ -180,15 +180,19 @@ async def test_login_refuses_when_all_check_slots_are_busy(
     def blocking_verify(password: str, stored: str) -> bool:
         started.release()
         release.wait(timeout=10)
-        return False
+        return password == "correct horse"
 
     monkeypatch.setattr(vault, "verify_password", blocking_verify)
     busy = [
-        asyncio.create_task(_login(integration_client, "wrong horse")) for _ in range(2)
+        asyncio.create_task(_login(integration_client, "wrong horse"))
+        for _ in range(admin.MAX_PENDING_LOGINS - 1)
     ]
+    busy.append(asyncio.create_task(_login(integration_client, "correct horse")))
     try:
-        for _ in busy:
+        for _ in range(admin.MAX_CONCURRENT_LOGINS):
             assert await asyncio.to_thread(started.acquire, timeout=5)
+        assert len(admin._login_checks) == admin.MAX_PENDING_LOGINS
+        assert not started.acquire(blocking=False)
         busy[0].cancel()
         with pytest.raises(asyncio.CancelledError):
             await busy[0]
@@ -199,7 +203,8 @@ async def test_login_refuses_when_all_check_slots_are_busy(
         release.set()
         await asyncio.gather(*busy, return_exceptions=True)
         await asyncio.gather(*admin._login_checks)
-    assert busy[1].result().status_code == 401
+    assert all(task.result().status_code == 401 for task in busy[1:-1])
+    assert busy[-1].result().status_code == 200
     assert (await _login(integration_client, "wrong horse")).status_code == 401
 
 
