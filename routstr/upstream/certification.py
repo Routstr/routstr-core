@@ -29,7 +29,9 @@ import httpx
 
 from ..core.logging import get_logger
 from ..payment.cost_calculation import (
+    _msats_per_token,
     _resolve_usd_cost,
+    _round_token_msats,
     calculate_cost,
     flat_request_pricing_active,
 )
@@ -658,8 +660,9 @@ def _expected_token_msats(sats_pricing: Any, usage: Any) -> tuple[int, int, int]
     """Re-derive the token-priced charge independently of the engine.
 
     Reproduces ``_calculate_from_tokens``'s arithmetic rather than calling the
-    engine and comparing it to itself, so a swapped rate, a dropped cache term
-    or a changed rounding rule shows up as a mismatch.
+    engine and comparing it to itself, so a swapped rate or a dropped cache
+    term shows up as a mismatch. The per-component decimal rounding helpers
+    are shared with the engine so exact msat boundaries agree.
 
     Returns ``(total_msats, input_msats, output_msats)``. Raises ``ValueError``
     on a non-finite rate, which would otherwise crash ``math.ceil`` downstream.
@@ -669,10 +672,16 @@ def _expected_token_msats(sats_pricing: Any, usage: Any) -> tuple[int, int, int]
         raise ValueError(f"non-finite pricing rate in {rates!r}")
     input_rate, output_rate, cache_read_rate, cache_write_rate = rates
 
-    calc_input = round(usage.input_tokens / 1000 * input_rate, 3)
-    calc_output = round(usage.output_tokens / 1000 * output_rate, 3)
-    calc_cache_read = round(usage.cache_read_tokens / 1000 * cache_read_rate, 3)
-    calc_cache_write = round(usage.cache_write_tokens / 1000 * cache_write_rate, 3)
+    calc_input = _round_token_msats(usage.input_tokens * _msats_per_token(input_rate))
+    calc_output = _round_token_msats(
+        usage.output_tokens * _msats_per_token(output_rate)
+    )
+    calc_cache_read = _round_token_msats(
+        usage.cache_read_tokens * _msats_per_token(cache_read_rate)
+    )
+    calc_cache_write = _round_token_msats(
+        usage.cache_write_tokens * _msats_per_token(cache_write_rate)
+    )
 
     total = math.ceil(calc_input + calc_output + calc_cache_read + calc_cache_write)
     visible_output = int(calc_output)
