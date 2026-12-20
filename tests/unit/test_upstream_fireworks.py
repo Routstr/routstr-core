@@ -89,6 +89,16 @@ def _sent_model(body: bytes | None) -> str:
             "fireworks/accounts/custom-org/deployedModels/my-model",
             "accounts/custom-org/deployedModels/my-model",
         ),
+        (
+            "Fireworks/accounts/fireworks/models/glm-5",
+            "accounts/fireworks/models/glm-5",
+        ),
+        ("fireworks/glm-5", "glm-5"),
+        ("glm-5", "glm-5"),
+        ("unknown/model", "unknown/model"),
+        # A bare prefix has no model after it; never forward an empty name.
+        ("fireworks/", "fireworks/"),
+        ("fireworks", "fireworks"),
     ],
 )
 def test_transform_model_name_preserves_fireworks_paths(
@@ -120,6 +130,22 @@ def test_transform_model_name_uses_discovered_native_map() -> None:
     assert provider.transform_model_name("accounts/fireworks/models/glm-5") == (
         "accounts/fireworks/models/glm-5"
     )
+
+
+def test_transform_model_name_maps_discovered_ids_case_insensitively() -> None:
+    provider = FireworksUpstreamProvider(api_key="fw-test")
+    provider._restore_catalog_state(
+        [
+            Model(
+                **_or_model("Z-AI/GLM-5"), alias_ids=["accounts/fireworks/models/glm-5"]
+            )
+        ]
+    )
+
+    for model_id in ["Z-AI/GLM-5", "z-ai/glm-5", "FIREWORKS/z-ai/glm-5"]:
+        assert provider.transform_model_name(model_id) == (
+            "accounts/fireworks/models/glm-5"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -209,10 +235,11 @@ async def test_fetch_models_discovers_models_and_routers_and_stores_native_ids()
         "deepseek/deepseek-v4p1-flash-1017-ultrafast",
     ]
     assert models[0].forwarded_model_id is None
-    assert models[0].alias_ids == ["accounts/fireworks/models/glm-5"]
+    assert models[0].alias_ids == ["accounts/fireworks/models/glm-5", "fireworks/glm-5"]
     assert models[1].forwarded_model_id is None
     assert models[1].alias_ids == [
-        "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+        "fireworks/deepseek-v4p1-flash-1017-ultrafast",
     ]
     assert provider.transform_model_name("z-ai/glm-5") == (
         "accounts/fireworks/models/glm-5"
@@ -247,7 +274,104 @@ async def test_fetch_models_prefers_models_over_routers_on_slug_collision() -> N
         models = await provider.fetch_models()
 
     assert len(models) == 1
-    assert models[0].alias_ids == ["accounts/fireworks/models/glm-5"]
+    assert models[0].alias_ids == ["accounts/fireworks/models/glm-5", "fireworks/glm-5"]
+    assert provider.transform_model_name("z-ai/glm-5") == (
+        "accounts/fireworks/models/glm-5"
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "native_ids",
+    [
+        [
+            "accounts/fireworks/routers/glm-5",
+            "accounts/custom-org/models/glm-5",
+            "accounts/fireworks/models/glm-5",
+        ],
+        [
+            "accounts/custom-org/models/glm-5",
+            "accounts/fireworks/models/glm-5",
+            "accounts/fireworks/routers/glm-5",
+        ],
+    ],
+)
+async def test_fetch_models_prefers_fireworks_models_on_cross_account_slug_collision(
+    native_ids: list[str],
+) -> None:
+    respx.get("https://api.fireworks.ai/inference/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": i} for i in native_ids]})
+    )
+    provider = FireworksUpstreamProvider(api_key="fw-test")
+
+    with patch.object(
+        provider,
+        "_fetch_openrouter_models",
+        AsyncMock(return_value=[_or_model("z-ai/glm-5")]),
+    ):
+        models = await provider.fetch_models()
+
+    assert [m.alias_ids for m in models] == [
+        ["accounts/fireworks/models/glm-5", "fireworks/glm-5"]
+    ]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_fetch_models_prefers_other_account_models_over_routers() -> None:
+    respx.get("https://api.fireworks.ai/inference/v1/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "accounts/fireworks/routers/glm-5"},
+                    {"id": "accounts/custom-org/models/glm-5"},
+                ]
+            },
+        )
+    )
+    provider = FireworksUpstreamProvider(api_key="fw-test")
+
+    with patch.object(
+        provider,
+        "_fetch_openrouter_models",
+        AsyncMock(return_value=[_or_model("z-ai/glm-5")]),
+    ):
+        models = await provider.fetch_models()
+
+    assert provider.transform_model_name(models[0].id) == (
+        "accounts/custom-org/models/glm-5"
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_fetch_models_skips_unparseable_openrouter_entry() -> None:
+    respx.get("https://api.fireworks.ai/inference/v1/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "accounts/fireworks/models/broken"},
+                    {"id": "accounts/fireworks/models/glm-5"},
+                ]
+            },
+        )
+    )
+    broken = _or_model("vendor/broken")
+    del broken["architecture"]
+    provider = FireworksUpstreamProvider(api_key="fw-test")
+
+    with patch.object(
+        provider,
+        "_fetch_openrouter_models",
+        AsyncMock(return_value=[broken, _or_model("z-ai/glm-5")]),
+    ):
+        models = await provider.fetch_models()
+
+    assert [m.id for m in models] == ["z-ai/glm-5"]
+    assert provider.transform_model_name("vendor/broken") == "vendor/broken"
     assert provider.transform_model_name("z-ai/glm-5") == (
         "accounts/fireworks/models/glm-5"
     )
@@ -298,7 +422,7 @@ def _discovered_provider() -> FireworksUpstreamProvider:
     provider.db_id = 7
     model = Model(
         **_or_model("z-ai/glm-5"),
-        alias_ids=["accounts/fireworks/models/glm-5"],
+        alias_ids=["accounts/fireworks/models/glm-5", "fireworks/glm-5"],
     )
     provider._models_cache = [model]
     provider._restore_catalog_state([model])
@@ -310,7 +434,12 @@ def test_discovered_model_aliases_and_request_bodies_send_native_id() -> None:
     _, provider_map, public_models = create_model_mappings([provider], {}, set())
 
     assert list(public_models) == ["glm-5"]
-    for alias in ["glm-5", "z-ai/glm-5", "accounts/fireworks/models/glm-5"]:
+    for alias in [
+        "glm-5",
+        "z-ai/glm-5",
+        "accounts/fireworks/models/glm-5",
+        "fireworks/glm-5",
+    ]:
         model, _ = provider_map[alias][0]
         body = json.dumps({"model": alias, "messages": []}).encode()
         assert _sent_model(provider.prepare_request_body(body, model)) == (
@@ -319,6 +448,44 @@ def test_discovered_model_aliases_and_request_bodies_send_native_id() -> None:
         assert _sent_model(provider.prepare_responses_request_body(body, model)) == (
             "accounts/fireworks/models/glm-5"
         )
+
+
+@pytest.mark.parametrize(
+    ("requested", "routes"),
+    [
+        ("z-ai/glm-5", True),
+        ("glm-5", True),
+        ("GLM-5", True),
+        ("accounts/fireworks/models/glm-5", True),
+        ("Accounts/Fireworks/Models/GLM-5", True),
+        ("fireworks/glm-5", True),
+        ("accounts/fireworks/routers/glm-5", False),
+        ("accounts/fireworks/models/glm-5/", False),
+        ("accounts/fireworks/models/", False),
+        ("fireworks/", False),
+        ("unknown-model", False),
+    ],
+)
+def test_client_model_names_route_to_discovered_model(
+    requested: str, routes: bool
+) -> None:
+    from routstr import proxy
+
+    provider = _discovered_provider()
+    _, provider_map, _ = create_model_mappings([provider], {}, set())
+
+    with patch.object(proxy, "_provider_map", provider_map):
+        candidates = proxy.get_candidates(requested)
+
+    if not routes:
+        assert candidates is None
+        return
+    assert candidates is not None
+    model, upstream = candidates[0]
+    body = json.dumps({"model": requested, "messages": []}).encode()
+    assert _sent_model(upstream.prepare_request_body(body, model)) == (
+        "accounts/fireworks/models/glm-5"
+    )
 
 
 def test_saved_override_keeps_client_alias_and_sends_native_id() -> None:
@@ -336,7 +503,12 @@ def test_saved_override_keeps_client_alias_and_sends_native_id() -> None:
 
     assert len(public_models) == 1
     assert next(iter(public_models.values())).forwarded_model_id == "my-glm"
-    for alias in ["my-glm", "z-ai/glm-5"]:
+    for alias in [
+        "my-glm",
+        "z-ai/glm-5",
+        "accounts/fireworks/models/glm-5",
+        "fireworks/glm-5",
+    ]:
         model, _ = provider_map[alias][0]
         assert model.pricing.prompt == 2e-7
         body = json.dumps({"model": alias, "messages": []}).encode()

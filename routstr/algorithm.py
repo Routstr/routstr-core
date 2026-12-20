@@ -269,6 +269,12 @@ def create_model_mappings(
                 # An override replaces the price, not how the upstream bills
                 # its variants, so the discovered multipliers carry over.
                 model_to_use.usage_multipliers = model.usage_multipliers
+                # Discovered client aliases (e.g. a provider-native ID) stay
+                # routable unless the saved row defines its own aliases.
+                if not model_to_use.alias_ids and model.alias_ids:
+                    model_to_use = model_to_use.copy(
+                        update={"alias_ids": list(model.alias_ids)}
+                    )
             else:
                 model_to_use = model
 
@@ -277,9 +283,7 @@ def create_model_mappings(
             # override row would otherwise strip reasoning from any model
             # that is also persisted for pricing. Keep the live metadata.
             if model_to_use.reasoning is None and model.reasoning is not None:
-                model_to_use = model_to_use.copy(
-                    update={"reasoning": model.reasoning}
-                )
+                model_to_use = model_to_use.copy(update={"reasoning": model.reasoning})
 
             if _unusable_price(model_to_use):
                 continue

@@ -10,6 +10,18 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+_FIREWORKS_PREFIX = "fireworks/"
+_FIREWORKS_MODELS_PREFIX = "accounts/fireworks/models/"
+
+
+def _native_id_preference(native_id: str) -> int:
+    """Rank Fireworks-owned models, then other accounts' models, then routers."""
+    if "/routers/" in native_id:
+        return 2
+    if native_id.startswith(_FIREWORKS_MODELS_PREFIX):
+        return 0
+    return 1
+
 
 class FireworksUpstreamProvider(BaseUpstreamProvider):
     """Upstream provider specifically configured for Fireworks.ai API."""
@@ -46,9 +58,9 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
         }
 
     def _restore_catalog_state(self, models: list[Model]) -> None:
-        # Native discovery stores the exact Fireworks resource ID as the sole alias.
+        # Native discovery stores the exact Fireworks resource ID as the first alias.
         self._native_model_names = {
-            model.id: model.alias_ids[0] for model in models if model.alias_ids
+            model.id.lower(): model.alias_ids[0] for model in models if model.alias_ids
         }
 
     def _match_model(self, model_id: str, or_models: list[dict]) -> dict | None:
@@ -105,11 +117,9 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
                 for mid in self._parse_model_ids(provider_models_response)
                 if isinstance(mid, str) and mid
             ]
-            # Prefer direct model resources over router aliases when both share
-            # a trailing slug that resolves to the same OpenRouter model.
-            ordered_model_ids = sorted(
-                provider_model_ids, key=lambda mid: "/routers/" in mid
-            )
+            # When several resources share a trailing slug that resolves to the
+            # same OpenRouter model, keep the first by this order.
+            ordered_model_ids = sorted(provider_model_ids, key=_native_id_preference)
 
             found_models: list[Model] = []
             seen_model_ids: set[str] = set()
@@ -129,7 +139,8 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
                     if model.id in seen_model_ids:
                         continue
                     seen_model_ids.add(model.id)
-                    model.alias_ids = [native_id]
+                    slug = native_id.rsplit("/", 1)[-1]
+                    model.alias_ids = [native_id, f"{_FIREWORKS_PREFIX}{slug}"]
                     found_models.append(model)
                 else:
                     not_found_models.append(native_id)
@@ -152,7 +163,8 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
 
     def transform_model_name(self, model_id: str) -> str:
         """Strip leading 'fireworks/' prefix and map discovered IDs to native Fireworks IDs."""
-        model_id = model_id.removeprefix("fireworks/")
-        if model_id in self._native_model_names:
-            return self._native_model_names[model_id]
-        return model_id
+        stripped = model_id[len(_FIREWORKS_PREFIX) :]
+        # A bare "fireworks/" has no model after the prefix; never send "".
+        if model_id[: len(_FIREWORKS_PREFIX)].lower() == _FIREWORKS_PREFIX and stripped:
+            model_id = stripped
+        return self._native_model_names.get(model_id.lower(), model_id)
