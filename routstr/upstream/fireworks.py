@@ -163,6 +163,10 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
 
     def transform_model_name(self, model_id: str) -> str:
         """Strip leading 'fireworks/' prefix and map discovered IDs to native Fireworks IDs."""
+        # OpenRouter lists some Fireworks-made models as "fireworks/<slug>", so
+        # a discovered ID is looked up before the prefix is stripped.
+        if native_id := self._native_model_names.get(model_id.lower()):
+            return native_id
         stripped = model_id[len(_FIREWORKS_PREFIX) :]
         # A bare "fireworks/" has no model after the prefix; never send "".
         if model_id[: len(_FIREWORKS_PREFIX)].lower() == _FIREWORKS_PREFIX and stripped:

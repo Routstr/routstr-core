@@ -132,6 +132,33 @@ def test_transform_model_name_uses_discovered_native_map() -> None:
     )
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_fetch_models_maps_fireworks_prefixed_openrouter_id_to_native_id() -> (
+    None
+):
+    """OpenRouter lists Fireworks' own models as fireworks/<slug> (e.g. ember-1)."""
+    respx.get("https://api.fireworks.ai/inference/v1/models").mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"id": "accounts/fireworks/models/ember-1"}]}
+        )
+    )
+    provider = FireworksUpstreamProvider(api_key="fw-test")
+
+    with patch.object(
+        provider,
+        "_fetch_openrouter_models",
+        AsyncMock(return_value=[_or_model("fireworks/ember-1")]),
+    ):
+        models = await provider.fetch_models()
+
+    assert [m.id for m in models] == ["fireworks/ember-1"]
+    body = json.dumps({"model": "fireworks/ember-1", "messages": []}).encode()
+    assert _sent_model(provider.prepare_request_body(body, models[0])) == (
+        "accounts/fireworks/models/ember-1"
+    )
+
+
 def test_transform_model_name_maps_discovered_ids_case_insensitively() -> None:
     provider = FireworksUpstreamProvider(api_key="fw-test")
     provider._restore_catalog_state(
