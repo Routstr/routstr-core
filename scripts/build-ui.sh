@@ -34,8 +34,8 @@ UVICORN_ENV=""
 if [ -f "$ROOT_ENV_FILE" ]; then
     UVICORN_ENV=" --env-file .env"
     echo "Loading environment variables from $ROOT_ENV_FILE"
-    # Extract NEXT_PUBLIC_ variables and create .env.local for Next.js
-    grep '^NEXT_PUBLIC_' "$ROOT_ENV_FILE" > "$UI_ENV_FILE"
+    # A backend-only .env is valid even when it has no NEXT_PUBLIC_ entries.
+    awk '/^NEXT_PUBLIC_/' "$ROOT_ENV_FILE" > "$UI_ENV_FILE"
     echo "Created $UI_ENV_FILE with UI configuration"
 else
     echo "Warning: .env file not found in project root. Using default configuration."
