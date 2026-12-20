@@ -358,7 +358,7 @@ LOG_LEVEL=DEBUG make dev
 
 # Or with debugger
 uv run python -m debugpy --listen 5678 --wait-for-client \
-    -m uvicorn routstr:fastapi_app --reload
+    -m uvicorn routstr:fastapi_app --env-file .env --reload
 ```
 
 #### Debug Tests

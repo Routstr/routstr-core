@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import re
@@ -55,6 +56,7 @@ from .exceptions import json_compliant
 from .ledger_analytics import get_ledger_usage_dashboard
 from .log_manager import log_manager
 from .logging import get_logger
+from .login_limiter import LoginLimiter, client_key
 from .provider_slugs import allocate_unique_provider_slug
 from .redaction import SECRET_PLACEHOLDER
 from .settings import (
@@ -305,30 +307,29 @@ async def update_settings(request: Request, update: SettingsUpdate) -> dict:
     return data
 
 
+async def _verify_admin_password(password: str) -> bool:
+    # Release the connection before waiting for a worker or running scrypt.
+    async with create_session() as session:
+        password_hash = (await get_secret(session)).admin_password_hash
+
+    if not password_hash:
+        raise HTTPException(status_code=500, detail="Admin password not configured")
+    return await asyncio.to_thread(vault.verify_password, password, password_hash)
+
+
 @admin_router.patch("/api/password", dependencies=[Depends(require_admin_api)])
 async def update_password(request: Request, password_update: PasswordUpdate) -> dict:
+    if not await _verify_admin_password(password_update.current_password):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+
+    new_password = password_update.new_password.strip()
+    if len(new_password) < vault.MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"New password must be at least {vault.MIN_PASSWORD_LENGTH} characters",
+        )
+
     async with create_session() as session:
-        secret = await get_secret(session)
-
-        if not secret.admin_password_hash:
-            raise HTTPException(status_code=500, detail="Admin password not configured")
-
-        if not vault.verify_password(
-            password_update.current_password, secret.admin_password_hash
-        ):
-            raise HTTPException(status_code=401, detail="Current password is incorrect")
-
-        # Validate new password
-        new_password = password_update.new_password.strip()
-        if len(new_password) < vault.MIN_PASSWORD_LENGTH:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "New password must be at least "
-                    f"{vault.MIN_PASSWORD_LENGTH} characters"
-                ),
-            )
-
         await set_admin_password(session, new_password)
 
     return {"ok": True, "message": "Password updated successfully"}
@@ -382,20 +383,52 @@ class AdminLoginRequest(BaseModel):
     password: str
 
 
+MAX_CONCURRENT_LOGINS = 2
+MAX_PENDING_LOGINS = 32
+login_limiter = LoginLimiter()
+_login_slots = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
+_login_checks: set[asyncio.Task[bool]] = set()
+
+
+async def _verify_login(password: str, address: str | None) -> bool:
+    async with _login_slots:
+        valid = await _verify_admin_password(password)
+    login_limiter.record_result(address, valid)
+    return valid
+
+
+def _login_check_done(check: asyncio.Task[bool]) -> None:
+    _login_checks.discard(check)
+    if not check.cancelled():
+        check.exception()  # The requesting task may already have disconnected.
+
+
 @admin_router.post("/api/login")
 async def admin_login(
     request: Request, payload: AdminLoginRequest
 ) -> dict[str, object]:
-    async with create_session() as session:
-        secret = await get_secret(session)
-        # Read the hash while the session is open; the ORM object is detached
-        # once the context exits and its attributes can no longer be loaded.
-        password_hash = secret.admin_password_hash
+    address = client_key(request.client)
+    retry_after = login_limiter.retry_after(address)
+    if retry_after is not None:
+        unit = "second" if retry_after == 1 else "seconds"
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in {retry_after} {unit}.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if len(_login_checks) >= MAX_PENDING_LOGINS:
+        raise HTTPException(
+            status_code=429,
+            detail="Login is busy. Try again in 1 second.",
+            headers={"Retry-After": "1"},
+        )
 
-    if not password_hash:
-        raise HTTPException(status_code=500, detail="Admin password not configured")
-
-    if not vault.verify_password(payload.password, password_hash):
+    # Count queued and running checks before any await. Cancelling a request
+    # must not free capacity while its check is still pending.
+    check = asyncio.create_task(_verify_login(payload.password, address))
+    _login_checks.add(check)
+    check.add_done_callback(_login_check_done)
+    if not await asyncio.shield(check):
         raise HTTPException(status_code=401, detail="Invalid password")
 
     token = secrets.token_urlsafe(32)

@@ -261,6 +261,7 @@ Use environment variables for:
 | `UPSTREAM_BASE_URL`  | Upstream API endpoint             | —                                    |
 | `UPSTREAM_API_KEY`   | Upstream API key                  | —                                    |
 | `ADMIN_PASSWORD`     | Legacy seed for the dashboard password (otherwise generated + logged on first start) | (auto-generated) |
+| `FORWARDED_ALLOW_IPS` | Uvicorn proxy trust list. Set explicitly to enable [admin login cooldowns](deployment.md#admin-login-limits). Empty means direct connections only. | Unset (concurrency limit only) |
 | `ROUTSTR_SECRET_KEY` | Master key encrypting node secrets at rest. Auto-generated to a key file if unset | (auto-generated) |
 | `ROUTSTR_SECRET_KEY_FILE` | Path to the generated key file (used when `ROUTSTR_SECRET_KEY` is unset) | `routstr_secret.key` beside a SQLite database, otherwise in the working directory (the checkout on Compose) |
 | `DATABASE_URL`       | Database connection string. SQLite or PostgreSQL, e.g. `postgresql+asyncpg://user:pass@host:5432/routstr`. Overrides the bundled PostgreSQL on Docker Compose | Compose stacks: bundled PostgreSQL; otherwise `sqlite+aiosqlite:///keys.db` |

@@ -66,6 +66,7 @@ from .exceptions import (
 )
 from .lifecycle import RequestLifecycleMiddleware
 from .logging import get_logger, setup_logging
+from .login_limiter import login_source_mode
 from .middleware import LoggingMiddleware, NoStoreMiddleware
 from .not_found import _NOT_FOUND_HTML, not_found_catch_all  # noqa: F401
 from .settings import Settings, SettingsService, bootstrap_secrets
@@ -96,6 +97,12 @@ async def release_leaked_reservations_on_startup(
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Application startup initiated", extra={"version": __version__})
+    if login_source_mode() is None:
+        logger.warning(
+            "Admin login limits concurrency only. For per-IP cooldowns, set "
+            "FORWARDED_ALLOW_IPS to an empty string for direct connections "
+            "or to the trusted proxy addresses."
+        )
 
     btc_price_task = None
     pricing_task = None
@@ -388,6 +395,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=[
+        "Retry-After",
         "x-routstr-request-id",
         "x-cashu",
         "x-routstr-error-scope",
