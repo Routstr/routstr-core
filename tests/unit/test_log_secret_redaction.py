@@ -10,14 +10,17 @@ import logging
 import os
 import time
 from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pythonjsonlogger import jsonlogger
 
+from routstr.core import logging as routstr_logging
 from routstr.core.logging import (
     DailyRotatingFileHandler,
     RequestIdFilter,
@@ -215,8 +218,36 @@ def test_middleware_logs_query_param_names_without_values(
     assert record["query_param_names"] == ["api_key", "page"]
 
 
+def test_opening_log_handler_enforces_the_retention_limit(
+    log_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    today = datetime(2026, 12, 3, 12)
+    monkeypatch.setattr(routstr_logging, "datetime", Mock(now=lambda: today))
+    active = log_dir / "app_2026-12-03.log"
+    newest_archive = log_dir / "app_2026-12-02.log"
+    oldest_archive = log_dir / "app_2026-12-01.log"
+    manual_log = log_dir / "app_manual.log"
+    now = time.time()
+    for offset, path in enumerate((manual_log, newest_archive, oldest_archive, active)):
+        path.write_text("existing log\n")
+        os.utime(path, (now - offset * 60, now - offset * 60))
+
+    restarted = DailyRotatingFileHandler(
+        str(log_dir / "app.log"), when="midnight", backupCount=2
+    )
+    try:
+        assert set(log_dir.iterdir()) == {active, newest_archive, manual_log}
+        assert active.read_text() == "existing log\n"
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize("crossed_midnight", [False, True])
 def test_forced_rollover_enforces_the_retention_limit(
-    handler: DailyRotatingFileHandler, log_dir: Path
+    handler: DailyRotatingFileHandler,
+    log_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crossed_midnight: bool,
 ) -> None:
     handler.backupCount = 3
     handler.emit(
@@ -229,6 +260,10 @@ def test_forced_rollover_enforces_the_retention_limit(
         stale = log_dir / f"app_2024-01-0{day}.log"
         stale.write_text("stale\n")
         os.utime(stale, (now - day * 86400, now - day * 86400))
+
+    if crossed_midnight:
+        tomorrow = datetime.now() + timedelta(days=1)
+        monkeypatch.setattr(routstr_logging, "datetime", Mock(now=lambda: tomorrow))
 
     handler.rolloverAt = int(now)  # midnight has passed
     handler.doRollover()
