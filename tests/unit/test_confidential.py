@@ -1927,6 +1927,60 @@ def test_frozen_cost() -> None:
     assert cost is not None and cost <= bound
 
 
+def test_frozen_cost_never_below_plain_decimal_billing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The confidential charge against upstream's decimal token billing.
+
+    Upstream bills a plain request per component in ``Decimal`` (rounded to
+    0.001 msat, half-even) before the ceiling; ``frozen_cost_msats`` keeps the
+    float formula the three clients bound a receipt by. Both read the same
+    rates (``price_entry`` takes them from ``_get_pricing_rates``), and
+    ``CONFIDENTIAL_PRICE_BASIS=list`` promises a confidential request is never
+    below a plain one. So for the same uncached usage the confidential charge
+    is the plain charge or one msat more, never less.
+    """
+    from routstr.payment import cost_calculation as cc
+
+    monkeypatch.setattr(cc, "sats_usd_price", lambda: 0.001)
+
+    def plain(rates: dict[str, float], prompt: int, completion: int) -> int:
+        cost = cc._calculate_from_tokens(
+            prompt,
+            completion,
+            0,
+            0,
+            0,
+            rates["in"],
+            rates["out"],
+            rates["cached_in"],
+            rates["in"],
+            {},
+            0,
+        )
+        return int(cost.total_msats)
+
+    grid = [0.03, 0.1, 0.3, 0.7, 1.1, 2.3, 3.3, 7.7, 12.6, 150.0, 2_500.0, 10_000.0]
+    for in_rate in grid:
+        for out_rate in grid:
+            rates = {"in": in_rate, "cached_in": in_rate, "out": out_rate}
+            for prompt in (0, 1, 7, 999, 1000, 4096, 206_580):
+                for completion in (0, 1, 13, 2940, 8192):
+                    usage = {"prompt_tokens": prompt, "completion_tokens": completion}
+                    ours = conf.frozen_cost_msats(rates, usage, 10**12)
+                    theirs = plain(rates, prompt, completion)
+                    assert ours is not None
+                    assert theirs <= ours <= theirs + 1, (rates, usage, ours, theirs)
+
+    # The exact boundary where the float sum lands just above a whole msat:
+    # 1.1 * 206580 + 2.3 * 2940 = 234000 exactly. Upstream's decimal billing
+    # charges 234; the confidential formula (and the clients' bound) 235.
+    rates = {"in": 1.1, "cached_in": 1.1, "out": 2.3}
+    usage = {"prompt_tokens": 206_580, "completion_tokens": 2940}
+    assert plain(rates, 206_580, 2940) == 234
+    assert conf.frozen_cost_msats(rates, usage, 10**12) == 235
+
+
 def test_frozen_cost_bills_cache_writes() -> None:
     rates = {"in": 10_000.0, "cached_in": 2_500.0, "cache_write": 12_500.0}
     rates["out"] = 100_000.0
