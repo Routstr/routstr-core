@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from routstr.payment.cost_calculation import CostData
 from routstr.upstream.certification import (
     STATUS_FAIL,
     STATUS_OK,
@@ -295,6 +296,49 @@ class TestExpectedTokenMsats:
         usage = self._usage(input_tokens=77, output_tokens=33)
         total, inp, outp = _expected_token_msats(pricing, usage)
         assert inp + outp == total
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("cache_read_price", "expected_msats"),
+        [
+            (0.00001, 3),  # 0.1 + 2.7 + 0.2 is exactly 3 msats.
+            (0.00001005, 4),  # 3.001 must still round up.
+        ],
+    )
+    async def test_matches_engine_charge_at_msat_boundary(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        cache_read_price: float,
+        expected_msats: int,
+    ) -> None:
+        from unittest.mock import Mock
+
+        from routstr.core.settings import settings
+        from routstr.payment import cost_calculation
+        from routstr.payment.usage import normalize_usage
+
+        monkeypatch.setattr(settings, "fixed_pricing", False)
+        monkeypatch.setattr(cost_calculation, "sats_usd_price", lambda: 5.0e-5)
+        pricing = self._pricing(
+            prompt=0.0001, completion=0.0003, input_cache_read=cache_read_price
+        )
+        model = Mock(sats_pricing=pricing, usage_multipliers=None)
+        raw_usage = {
+            "prompt_tokens": 21,
+            "completion_tokens": 9,
+            "prompt_tokens_details": {"cached_tokens": 20},
+        }
+        usage = normalize_usage(raw_usage)
+        assert usage is not None
+
+        engine = await cost_calculation.calculate_cost(
+            {"model": "m", "usage": raw_usage}, max_cost=100000, model_obj=model
+        )
+
+        assert isinstance(engine, CostData)
+        expected = _expected_token_msats(pricing, usage)
+        assert expected == (engine.total_msats, engine.input_msats, engine.output_msats)
+        assert expected[0] == expected_msats
 
 
 # --- cost_prompt_completion_row ---------------------------------------------

@@ -1,6 +1,7 @@
 import logging
 import math
 from collections.abc import Mapping
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import TYPE_CHECKING, Any
 
 from pydantic.v1 import BaseModel, Field
@@ -407,11 +408,10 @@ async def calculate_cost(
             **presence.sources_dict(),
         )
 
-    web_search_msats = 0.0
+    web_search_msats = Decimal(0)
     if pricing_rates is not None and model_obj and model_obj.sats_pricing:
-        web_search_msats = (
-            usage.web_search_requests * model_obj.sats_pricing.web_search * 1000
-        )
+        search_price_sats = Decimal(str(model_obj.sats_pricing.web_search))
+        web_search_msats = usage.web_search_requests * search_price_sats * 1000
 
     return _calculate_from_tokens(
         input_tokens,
@@ -866,6 +866,14 @@ def _calculate_from_usd_cost(
     )
 
 
+def _msats_per_token(rate_per_1k: float) -> Decimal:
+    return Decimal(str(rate_per_1k)) / 1000
+
+
+def _round_token_msats(msats: Decimal) -> Decimal:
+    return msats.quantize(Decimal("0.001"), rounding=ROUND_HALF_EVEN)
+
+
 def _calculate_from_tokens(
     input_tokens: int,
     output_tokens: int,
@@ -877,25 +885,32 @@ def _calculate_from_tokens(
     cache_read_rate: float,
     cache_creation_rate: float,
     response_data: dict,
-    web_search_msats: float,
+    web_search_msats: Decimal | float,
     usage_presence: UsageFieldPresence | None = None,
     pricing_source: str = "missing",
 ) -> CostData:
     """Calculate cost from token counts using pricing rates."""
-    calc_input_msats = round(input_tokens / 1000 * input_rate, 3)
-    calc_output_msats = round(output_tokens / 1000 * output_rate, 3)
-    calc_cache_read_msats = round(cache_read_tokens / 1000 * cache_read_rate, 3)
-    calc_cache_write_msats = round(
-        (cache_creation_tokens - cache_write_1h_tokens) / 1000 * cache_creation_rate
-        + cache_write_1h_tokens / 1000 * input_rate * 2,
-        3,
+    # Keep the rounded components in decimal through the ceiling: even a tiny
+    # float error above a whole msat would add an extra msat to the bill.
+    input_msats_per_token = _msats_per_token(input_rate)
+    calc_input_msats = _round_token_msats(input_tokens * input_msats_per_token)
+    calc_output_msats = _round_token_msats(
+        output_tokens * _msats_per_token(output_rate)
+    )
+    calc_cache_read_msats = _round_token_msats(
+        cache_read_tokens * _msats_per_token(cache_read_rate)
+    )
+    calc_cache_write_msats = _round_token_msats(
+        (cache_creation_tokens - cache_write_1h_tokens)
+        * _msats_per_token(cache_creation_rate)
+        + cache_write_1h_tokens * input_msats_per_token * 2
     )
     token_based_cost = math.ceil(
         calc_input_msats
         + calc_output_msats
         + calc_cache_read_msats
         + calc_cache_write_msats
-        + web_search_msats
+        + Decimal(str(web_search_msats))
     )
     total_usd = (token_based_cost / 1000.0) * sats_usd_price()
 
@@ -906,10 +921,10 @@ def _calculate_from_tokens(
             "output_tokens": output_tokens,
             "cache_read_input_tokens": cache_read_tokens,
             "cache_creation_input_tokens": cache_creation_tokens,
-            "input_cost_msats": calc_input_msats,
-            "output_cost_msats": calc_output_msats,
-            "cache_read_cost_msats": calc_cache_read_msats,
-            "cache_creation_cost_msats": calc_cache_write_msats,
+            "input_cost_msats": float(calc_input_msats),
+            "output_cost_msats": float(calc_output_msats),
+            "cache_read_cost_msats": float(calc_cache_read_msats),
+            "cache_creation_cost_msats": float(calc_cache_write_msats),
             "total_cost_msats": token_based_cost,
             "total_usd": total_usd,
             "model": response_data.get("model", "unknown"),

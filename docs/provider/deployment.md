@@ -575,11 +575,41 @@ server {
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
     }
 }
 ```
 
 If you started with `--port`, proxy to that port instead of `8000`.
+
+### Admin login limits
+
+Each worker runs at most two login checks at once and queues up to 30 more.
+When all 32 places are taken, the worker returns HTTP 429 with `Retry-After: 1`.
+These limits apply regardless of the proxy settings.
+
+For per-address cooldowns, set `FORWARDED_ALLOW_IPS` before Uvicorn starts.
+With Compose, set it in `.env` and recreate the container. When running Uvicorn
+directly, export the variable or start it from the project root with
+`uvicorn routstr.core.main:app --env-file .env`. Uvicorn reads proxy settings
+before importing the app, so the app loading `.env` is too late.
+
+- **Unset** (default): the node warns at startup and skips address cooldowns.
+  Leave it unset for shared ingress such as Tor without a client address.
+- **Direct connections only:** set `FORWARDED_ALLOW_IPS=` explicitly (empty).
+  Uvicorn ignores forwarded addresses and the node uses the connecting IP.
+- **Behind a reverse proxy:** list only the trusted proxy IPs or CIDRs as seen
+  by the node, for example `FORWARDED_ALLOW_IPS=192.0.2.10`. For a host proxy
+  with Docker, check the actual bridge gateway address. The proxy must set
+  `X-Forwarded-For`. Only addresses resolved by Uvicorn get a cooldown, not
+  the proxy itself. Do not use `*`: it trusts every sender and the node will
+  skip address cooldowns. This setting affects all routes.
+
+Five consecutive failures for one IPv4 address or IPv6 /64 start a two-second
+cooldown. Each further failure doubles it up to five minutes. HTTP 429 includes
+`Retry-After` in seconds. Success or one hour without a failure clears the
+count. Each worker tracks the 10,000 most recently failed addresses in memory;
+restarts clear this history. For a limit across workers, enforce it at ingress.
 
 ### Publishing a Node
 
