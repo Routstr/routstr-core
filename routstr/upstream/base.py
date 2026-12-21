@@ -7025,37 +7025,36 @@ class BaseUpstreamProvider:
                     include_disabled=False,
                     apply_fees=False,
                 )
-                db_model_ids: set[str] = {model.id for model in db_models}
-                models = list(await self._shared_upstream_models(provider.id))
-                model_ids = [model.id for model in models]
-                diff = set(db_model_ids) - set(model_ids)
 
-                for db_model_id in diff:
-                    found_db_model = next(
-                        (
-                            model_obj
-                            for model_obj in db_models
-                            if model_obj.id == db_model_id
-                        )
+            # Snapshot reads and writes open their own sessions around the upstream fetch.
+            db_model_ids: set[str] = {model.id for model in db_models}
+            models = list(await self._shared_upstream_models(provider.id))
+            model_ids = [model.id for model in models]
+            diff = set(db_model_ids) - set(model_ids)
+
+            for db_model_id in diff:
+                found_db_model = next(
+                    (
+                        model_obj
+                        for model_obj in db_models
+                        if model_obj.id == db_model_id
                     )
-                    models.append(found_db_model)
+                )
+                models.append(found_db_model)
 
-                models_with_fees = [
-                    self._apply_provider_fee_to_model(m) for m in models
+            models_with_fees = [self._apply_provider_fee_to_model(m) for m in models]
+
+            try:
+                sats_to_usd = sats_usd_price()
+                self._models_cache = [
+                    _update_model_sats_pricing(m, sats_to_usd) for m in models_with_fees
                 ]
+            except Exception:
+                self._models_cache = models_with_fees
 
-                try:
-                    sats_to_usd = sats_usd_price()
-                    self._models_cache = [
-                        _update_model_sats_pricing(m, sats_to_usd)
-                        for m in models_with_fees
-                    ]
-                except Exception:
-                    self._models_cache = models_with_fees
-
-                self._models_by_id = {
-                    m.forwarded_model_id or m.id: m for m in self._models_cache
-                }
+            self._models_by_id = {
+                m.forwarded_model_id or m.id: m for m in self._models_cache
+            }
 
         except Exception as e:
             logger.error(

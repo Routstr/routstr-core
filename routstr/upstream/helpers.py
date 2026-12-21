@@ -254,31 +254,32 @@ async def init_upstreams() -> list[BaseUpstreamProvider]:
                     f"Seeded {len(existing_providers)} upstream providers from settings"
                 )
 
-        async def _init_single_provider(
-            provider_row: UpstreamProviderRow,
-        ) -> BaseUpstreamProvider | None:
-            if not provider_row.enabled:
-                logger.debug(f"Skipping disabled provider: {provider_row.base_url}")
-                return None
-
-            provider = _instantiate_provider(provider_row)
-            if provider:
-                await provider.refresh_models_cache()
-                logger.debug(
-                    f"Initialized {provider_row.provider_type} provider",
-                    extra={
-                        "base_url": provider_row.base_url,
-                        "models_cached": len(provider.get_cached_models()),
-                    },
-                )
-                return provider
+    # Each provider refresh opens its own session. Release the list query first.
+    async def _init_single_provider(
+        provider_row: UpstreamProviderRow,
+    ) -> BaseUpstreamProvider | None:
+        if not provider_row.enabled:
+            logger.debug(f"Skipping disabled provider: {provider_row.base_url}")
             return None
 
-        tasks = [_init_single_provider(row) for row in existing_providers]
-        results = await asyncio.gather(*tasks)
-        upstreams = [p for p in results if p is not None]
+        provider = _instantiate_provider(provider_row)
+        if provider:
+            await provider.refresh_models_cache()
+            logger.debug(
+                f"Initialized {provider_row.provider_type} provider",
+                extra={
+                    "base_url": provider_row.base_url,
+                    "models_cached": len(provider.get_cached_models()),
+                },
+            )
+            return provider
+        return None
 
-        return upstreams
+    tasks = [_init_single_provider(row) for row in existing_providers]
+    results = await asyncio.gather(*tasks)
+    upstreams = [p for p in results if p is not None]
+
+    return upstreams
 
 
 async def _seed_providers_from_settings(
