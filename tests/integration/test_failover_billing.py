@@ -2,7 +2,7 @@
 
 Covers the whole-system settlement path when two enabled providers expose the
 same model under different spellings and prices: the routing winner fails with
-a 502, the fallback provider serves, and the response must be billed at the
+a 502 or 402, the fallback provider serves, and the response must be billed at the
 fallback's configured rate, carry the fallback's model id in the forwarded
 request body, and echo the fallback's model id to the client.
 """
@@ -13,11 +13,13 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from fastapi.responses import JSONResponse
 from httpx import AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from routstr.core.db import ReservationRelease
+from routstr.core.error_scope import ERROR_SCOPE_HEADER, ERROR_SCOPE_NODE
 from routstr.payment.models import Architecture, Model, Pricing
 from routstr.proxy import refresh_model_maps
 from routstr.upstream.base import BaseUpstreamProvider
@@ -139,27 +141,29 @@ def _successful_upstream_response() -> httpx.Response:
     )
 
 
-def _upstream_response(request: httpx.Request) -> httpx.Response:
-    """502 from the cheap (winning) provider; a served completion elsewhere."""
+def _upstream_response(
+    request: httpx.Request, first_status: int = 502
+) -> httpx.Response:
+    """Fail the cheap (winning) provider; serve a completion elsewhere."""
     if request.url.host == "cheap.example.com":
-        return httpx.Response(
-            502,
-            content=json.dumps({"error": {"message": "bad gateway"}}).encode(),
-            headers={"content-type": "application/json"},
-        )
+        message = "insufficient credits" if first_status == 402 else "bad gateway"
+        return httpx.Response(first_status, json={"error": {"message": message}})
     return _successful_upstream_response()
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_status, first_attempts", [(502, 2), (402, 1)])
 async def test_failover_serve_billed_at_serving_providers_rate(
+    first_status: int,
+    first_attempts: int,
     authenticated_client: AsyncClient,
     dual_provider_maps: tuple[_StaticProvider, _StaticProvider],
     integration_session: AsyncSession,
 ) -> None:
     """A fallback serve is billed at the fallback's price, not the winner's.
 
-    The cheap provider ranks first for the shared tail; it 502s and the
+    The cheap provider ranks first for the shared tail; it fails and the
     expensive provider serves 1000 input + 500 output tokens. At the serving
     provider's sats pricing (0.005/0.010 sats per token) that is 10_000 msats;
     at the winner's (0.001/0.002) it would be 2_000 msats.
@@ -173,7 +177,7 @@ async def test_failover_serve_billed_at_serving_providers_rate(
         request: httpx.Request, *args: Any, **kwargs: Any
     ) -> httpx.Response:
         sent_requests.append(request)
-        return _upstream_response(request)
+        return _upstream_response(request, first_status)
 
     with (
         patch(
@@ -199,15 +203,14 @@ async def test_failover_serve_billed_at_serving_providers_rate(
     assert response.status_code == 200
     payload = response.json()
 
-    # The winner is tried twice: its 502 is retried in place before failover.
+    # Retry a 502 in place, but move on immediately for an upstream 402.
     assert [r.url.host for r in sent_requests] == [
-        "cheap.example.com",
-        "cheap.example.com",
+        *(["cheap.example.com"] * first_attempts),
         "expensive.example.com",
     ]
 
     # The fallback must be asked for ITS OWN model spelling, not the winner's.
-    forwarded_body = json.loads(sent_requests[2].content)
+    forwarded_body = json.loads(sent_requests[-1].content)
     assert forwarded_body["model"] == "provb/dual-model"
 
     # The response echo names the model that actually served.
@@ -232,6 +235,33 @@ async def test_failover_serve_billed_at_serving_providers_rate(
         )
     ).all()
     assert sorted(record.status for record in records) == ["charged", "released"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [{}, {ERROR_SCOPE_HEADER: ERROR_SCOPE_NODE}])
+async def test_non_upstream_402_does_not_fail_over(
+    headers: dict[str, str],
+    authenticated_client: AsyncClient,
+    dual_provider_maps: tuple[_StaticProvider, _StaticProvider],
+) -> None:
+    with patch.object(
+        _StaticProvider,
+        "forward_request",
+        return_value=JSONResponse(
+            {"error": "insufficient balance"}, status_code=402, headers=headers
+        ),
+    ) as forward:
+        response = await authenticated_client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "dual-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+
+    assert response.status_code == 402
+    forward.assert_awaited_once()
 
 
 @pytest.fixture
