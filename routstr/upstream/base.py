@@ -7026,7 +7026,8 @@ class BaseUpstreamProvider:
                     apply_fees=False,
                 )
 
-            # Snapshot reads and writes open their own sessions around the upstream fetch.
+            # Closed before the catalog fetch: snapshot I/O opens its own sessions
+            # and the fetch awaits the network.
             db_model_ids: set[str] = {model.id for model in db_models}
             models = list(await self._shared_upstream_models(provider.id))
             model_ids = [model.id for model in models]
