@@ -297,7 +297,7 @@ async def test_openai_provider_shaped_field_is_recorded(
 ) -> None:
     from routstr.upstream.openai import OpenAIUpstreamProvider
 
-    monkeypatch.setattr("routstr.upstream.openai._rejects_max_tokens", lambda _: True)
+    monkeypatch.setattr("routstr.upstream.openai.rejects_max_tokens", lambda _: True)
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":

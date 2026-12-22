@@ -61,7 +61,7 @@ from ..payment.cost_calculation import (
     cost_field,
     unpriced_cost,
 )
-from ..payment.helpers import create_error_response
+from ..payment.helpers import create_error_response, is_valid_completion_cap
 from ..payment.image_pricing import produces_images, settle_image_sats
 from ..payment.models import (
     Model,
@@ -93,6 +93,7 @@ from .cache_breakpoints import (
     inject_anthropic_cache_breakpoints,
     is_explicit_cache_model,
 )
+from .completion_cap import rejects_max_tokens
 from .cooldown import model_identity, provider_identity, record_failure
 from .count_tokens import MissingUsageEstimator, count_tokens_locally
 from .http_client import acquire_upstream_http_client, build_x_cashu_client
@@ -106,6 +107,10 @@ from .litellm_routing import detect_litellm_prefix
 from .model_paths import public_provider_url
 from .rate_limit import UPSTREAM_RATE_LIMIT, classify_rate_limit
 from .reasoning_effort import apply_reasoning_effort
+from .request_correction import (
+    asks_for_max_completion_tokens,
+    error_message_from_body,
+)
 from .sse_splitter import SSEEventSplitter
 from .stream_ownership import (
     ClosingStreamingResponse,
@@ -629,6 +634,10 @@ def _x_cashu_path_has_settlement_handler(path: str) -> bool:
     )
 
 
+# The refund is already minted when this body is read, so never hold it back long.
+_REJECTION_READ_TIMEOUT_SECONDS = 5.0
+
+
 class TopupData(BaseModel):
     """Universal top-up data schema for Lightning Network invoices."""
 
@@ -663,8 +672,12 @@ class BaseUpstreamProvider:
     supports_anthropic_messages: bool = False
     supports_decisions: bool = False
     # Whether the upstream's chat/completions applies ``max_completion_tokens``.
-    # Many OpenAI-compatible APIs read only ``max_tokens`` and ignore it.
+    # Many OpenAI-compatible APIs read only ``max_tokens`` and ignore it, so
+    # without this flag the cap is sent as ``max_tokens``.
     reads_max_completion_tokens: bool = False
+    # Models that rejected ``max_tokens`` and asked for the modern field.
+    # Only ever rebound, never mutated, so the class-level default is safe.
+    _max_tokens_rejecting_models: frozenset[str] = frozenset()
     # When None, the prefix is detected from `base_url` at dispatch time
     # (see `get_litellm_provider_prefix`). Subclasses set this to lock the
     # provider regardless of URL.
@@ -1154,6 +1167,25 @@ class BaseUpstreamProvider:
     def _apply_reasoning_effort(self, data: dict, model_obj: Model) -> bool:
         return apply_reasoning_effort(data, model_obj)
 
+    def translates_completion_cap(self, body: dict, model_obj: Model) -> bool:
+        """Whether a chat ``body``'s ``max_completion_tokens`` is made to bind here.
+
+        Pricing credits the cap on this answer and forwarding acts on it, so
+        the two cannot disagree. It stays true for a model that turned out to
+        reject ``max_tokens``: that model reads the original field.
+        """
+        return (
+            not self.reads_max_completion_tokens
+            and "messages" in body
+            and body.get("max_tokens") is None
+            and is_valid_completion_cap(body.get("max_completion_tokens"))
+            and not rejects_max_tokens(self.transform_model_name(model_obj.id))
+        )
+
+    def remember_max_tokens_rejection(self, model_obj: Model) -> None:
+        """Stop sending ``max_tokens`` in place of the modern cap to this model."""
+        self._max_tokens_rejecting_models |= {model_obj.id}
+
     def prepare_request_body(
         self,
         body: bytes | None,
@@ -1244,9 +1276,29 @@ class BaseUpstreamProvider:
         if self._apply_reasoning_effort(data, model_obj):
             changed = True
 
+        if (
+            self.translates_completion_cap(data, model_obj)
+            and model_obj.id not in self._max_tokens_rejecting_models
+        ):
+            data["max_tokens"] = data.pop("max_completion_tokens")
+            changed = True
+
         if changed:
             return json.dumps(data).encode()
         return body
+
+    async def _note_max_tokens_rejection(
+        self, response: httpx.Response, request_body: bytes, model_obj: Model
+    ) -> None:
+        """Learn from a rejected X-Cashu request, which is refunded, not retried."""
+        try:
+            async with asyncio.timeout(_REJECTION_READ_TIMEOUT_SECONDS):
+                error_message = error_message_from_body(await response.aread())
+            body = json.loads(request_body)
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            return
+        if asks_for_max_completion_tokens(error_message, body):
+            self.remember_max_tokens_rejection(model_obj)
 
     def _extract_upstream_error_message(
         self, body_bytes: bytes
@@ -5783,6 +5835,11 @@ class BaseUpstreamProvider:
                         else refund_token,
                     },
                 )
+
+                if response.status_code == 400 and completion_path is not None:
+                    await self._note_max_tokens_rejection(
+                        response, request_body, model_obj
+                    )
 
                 error_response = Response(
                     content=json.dumps(
