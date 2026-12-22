@@ -1566,7 +1566,10 @@ async def _proxy(
                     401,
                     403,
                     404,
-                ]
+                ] or (
+                    response.status_code == 402
+                    and response.headers.get(ERROR_SCOPE_HEADER) == ERROR_SCOPE_UPSTREAM
+                )
                 if should_retry and i < len(candidates) - 1:
                     error_message = ""
                     try:
