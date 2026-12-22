@@ -23,7 +23,9 @@ dependencies = [
     "pillow>=13.0.0",
     "openai>=1.98.0",
     "litellm>=1.101.3,<1.102",
-    "backoff>=2.2",  # litellm's native Anthropic-messages streaming (e.g. deepseek/) imports litellm.proxy, which needs it
+    # LiteLLM 1.101 imports backoff and orjson via litellm.proxy for DeepSeek Messages streams.
+    "backoff>=2.2",
+    "meteorjson[orjson]>=3.13.0,<4",
 ]
 
 [dependency-groups]
