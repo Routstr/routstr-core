@@ -592,6 +592,8 @@ async def refund_wallet_endpoint(
     destination = requested or key.refund_address
     if destination:
         # Stored addresses can rot too; reject before any balance is debited.
+        # That server may be slow: do not keep a database connection meanwhile.
+        await session.commit()
         await refund.validate_lightning_destination(destination)
 
     async with AsyncExitStack() as payout:

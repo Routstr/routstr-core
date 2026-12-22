@@ -5,6 +5,7 @@ hand an LNURL a set of unreserved proofs, and reserving only after that check
 is what stops a pre-dispatch failure from stranding proofs.
 """
 
+import asyncio
 import math
 import socket
 from collections.abc import AsyncIterator, Callable
@@ -16,6 +17,7 @@ import httpx
 import pytest
 from cashu.core.base import MeltQuoteState
 
+from routstr.mint import MintCooldownError, MintRateGuard
 from routstr.payment import lnurl as lnurl_module
 from routstr.payment.lnurl import (
     InvoiceRateLimitedError,
@@ -24,7 +26,12 @@ from routstr.payment.lnurl import (
     get_lnurl_invoice,
     raw_send_to_lnurl,
 )
-from routstr.wallet import periodic_payout, periodic_routstr_fee_payout
+from routstr.wallet import (
+    NoSpendableMint,
+    periodic_payout,
+    periodic_routstr_fee_payout,
+    send_to_lnurl,
+)
 
 LNURL_DATA = {
     "callback_url": "https://ln.tld/cb",
@@ -943,3 +950,67 @@ async def test_fee_payout_spaces_invoice_request_outside_the_wallet_lock() -> No
     cycle.logger.error.assert_not_called()
     cycle.logger.critical.assert_not_called()
     cycle.logger.warning.assert_called_once()
+
+
+async def _refund(cycle: _PayoutCycle, *coins: list[int]) -> int:
+    """Refund 1000 sat; ``coins`` is what each lock finds left in the wallet."""
+    wallet, _ = _wallet()
+    found = iter([[1000], *coins])
+
+    def quote(invoice: str) -> MagicMock:
+        return MagicMock(fee_reserve=1, quote="q", amount=int(cycle.amounts[-1]) / 1000)
+
+    def melt(**_: object) -> MagicMock:
+        cycle.events.append("melt")
+        return MagicMock(state=MeltQuoteState.paid)
+
+    wallet.get_fees_for_proofs = lambda proofs: len(proofs) // 10
+    wallet.melt_quote = AsyncMock(side_effect=quote)
+    wallet.melt = AsyncMock(side_effect=melt)
+    with cycle.patches(wallet, []) as stack:
+        for name, replacement in {
+            "find_trusted_mint_with_funds": AsyncMock(return_value=wallet.url),
+            "get_proofs_per_mint_and_unit": lambda *_, **__: [
+                MagicMock(amount=amount, reserved=False) for amount in next(found)
+            ],
+        }.items():
+            stack.enter_context(patch(f"routstr.wallet.{name}", replacement))
+        return await send_to_lnurl(1000, "sat", wallet.url, "user@ln.tld")
+
+
+@pytest.mark.asyncio
+async def test_refund_never_asks_the_users_server_under_the_wallet_lock() -> None:
+    cycle = _PayoutCycle([200, 200, 200])
+
+    # Another payout takes the big coin meanwhile; the small ones cost a fee.
+    paid = await _refund(cycle, [1000], [100] * 10, [100] * 10)
+
+    assert paid == 998_000
+    look = ["lock", "unlock"]
+    refused = ["invoice", "lock", "unlock"]
+    paying = ["invoice", "lock", "melt", "unlock"]
+    assert cycle.events == [*look, *refused, *refused, *paying]
+
+
+@pytest.mark.asyncio
+async def test_refund_is_not_cut_to_what_others_left_in_the_wallet() -> None:
+    cycle = _PayoutCycle([200])
+
+    with pytest.raises(NoSpendableMint):
+        await _refund(cycle, [500])
+
+    assert cycle.events == ["lock", "unlock", "invoice", "lock", "unlock"]
+
+
+@pytest.mark.asyncio
+async def test_refund_does_not_wait_for_a_cooling_mint() -> None:
+    cycle = _PayoutCycle([200])
+    MintRateGuard.get("https://mint.test").apply_cooldown(60)
+    try:
+        with pytest.raises(MintCooldownError):
+            async with asyncio.timeout(1):
+                await _refund(cycle)
+    finally:
+        MintRateGuard._guards.clear()
+
+    assert cycle.events == ["lock", "unlock", "invoice"]

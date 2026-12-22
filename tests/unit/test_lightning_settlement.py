@@ -435,7 +435,7 @@ async def test_credited_invoice_is_not_minted() -> None:
         await check_invoice_payment(invoice, session)  # type: ignore[arg-type]
 
     get_wallet.assert_not_awaited()
-    session.commit.assert_awaited_once()
+    session.commit.assert_awaited()
     assert _invoice_settlement_locks == {}
 
 
@@ -466,8 +466,56 @@ async def test_ambiguous_invoice_mint_timeout_remains_recoverable() -> None:
     assert invoice.status == "settlement_pending"
     state_session.commit.assert_awaited_once()
     session.rollback.assert_not_awaited()
-    # One commit closes the initial read transaction before external I/O.
-    session.commit.assert_awaited_once()
+    session.commit.assert_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paid", [False, True])
+async def test_poll_takes_the_wallet_only_for_a_paid_quote(paid: bool) -> None:
+    _invoice_settlement_locks.clear()
+    invoice = _invoice()
+    events: list[str] = []
+    session = AsyncMock()
+    session.refresh.side_effect = lambda _: events.append("connect")
+    session.commit.side_effect = lambda: events.append("release")
+
+    async def ask(_: str) -> Mock:
+        events.append("ask mint")
+        return Mock(paid=paid)
+
+    @asynccontextmanager
+    async def guard() -> AsyncIterator[None]:
+        events.append("lock wallet")
+        # While this one waited, another worker began to mint.
+        invoice.status, invoice.mint_counter = "settlement_pending", 7
+        yield
+
+    wallet = Mock(get_mint_quote=ask)
+    with (
+        patch("routstr.lightning.get_wallet", AsyncMock(return_value=wallet)),
+        patch("routstr.lightning.wallet_operation_guard", guard),
+        patch("routstr.lightning._reload_invoice_view", AsyncMock()),
+        patch("routstr.lightning._mint_invoice_quote", AsyncMock()) as mint,
+    ):
+        await check_invoice_payment(invoice, session)  # type: ignore[arg-type]
+
+    settling = ["lock wallet", "connect", "release"] if paid else []
+    assert events == ["release", "connect", "release", "ask mint", *settling]
+    mint.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_poll_does_not_wait_for_a_cooling_mint() -> None:
+    MintRateGuard.get("http://mint:3338").apply_cooldown(60)
+
+    with (
+        patch("routstr.lightning.get_wallet", AsyncMock()),
+        patch("routstr.lightning._reload_invoice_view", AsyncMock()),
+    ):
+        async with asyncio.timeout(1):
+            unpaid = await check_invoice_payment(_invoice(), AsyncMock())  # type: ignore[arg-type]
+
+    assert unpaid is False
 
 
 @pytest.mark.asyncio

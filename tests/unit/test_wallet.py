@@ -182,7 +182,10 @@ async def test_unreachable_mint_load_stays_retryable() -> None:
     mock_wallet = Mock(
         load_mint=AsyncMock(side_effect=failure), load_proofs=AsyncMock()
     )
-    with patch("routstr.wallet.Wallet.with_db", AsyncMock(return_value=mock_wallet)):
+    with (
+        patch("routstr.wallet.Wallet.with_db", AsyncMock(return_value=mock_wallet)),
+        patch("routstr.mint.MINT_TRANSPORT_COOLDOWN_SECONDS", 0),
+    ):
         for _ in range(2):
             with pytest.raises(Exception):
                 await get_wallet("http://mint:3338", "sat")

@@ -7,11 +7,12 @@ import math
 import socket
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from contextvars import ContextVar
 from typing import Any, TypedDict
 
 import httpx
-from cashu.core.base import MeltQuoteState
+from cashu.core.base import MeltQuote, MeltQuoteState
 from cashu.core.settings import settings as cashu_settings
 from cashu.wallet.wallet import Proof, Wallet
 
@@ -423,6 +424,7 @@ async def raw_send_to_lnurl(
     *,
     on_melt_quote: Callable[[str, str], Awaitable[None]] | None = None,
     scale_fee_reserve: bool = False,
+    lock_proofs: Callable[[], AbstractAsyncContextManager[list[Proof]]] | None = None,
 ) -> int:
     """Send funds to an LNURL address.
 
@@ -434,6 +436,9 @@ async def raw_send_to_lnurl(
             Fee reserves have a fixed floor, so scaling can overestimate and
             pay less than the budget allows. Only callers that carry the
             remainder forward (payouts) should enable it.
+        lock_proofs: Holds the wallet lock and yields the proofs as they are
+            then. Give it when a user chose the address: that server may answer
+            as slowly as it likes, so it is never asked under the lock.
 
     Returns:
         Amount actually paid in the specified currency unit
@@ -487,7 +492,6 @@ async def raw_send_to_lnurl(
     )
     lnurl_host = await _lnurl_host(lnurl)
 
-    selected_proofs: list[Proof] | None = None
     # Find the largest amount covered by the budget after reserve and input fees.
     for _ in range(8):
         if final_amount < lnurl_data["min_sendable"]:
@@ -522,24 +526,40 @@ async def raw_send_to_lnurl(
                 int(melt_quote_resp.fee_reserve),
             )
 
-        selected_proofs, shortfall = _select_melt_proofs(
-            wallet,
-            proofs,
-            quote_amount=quoted_amount,
-            fee_reserve=int(melt_quote_resp.fee_reserve),
-            gross_budget=amount,
-        )
-        if selected_proofs is not None:
-            break
+        async with lock_proofs() if lock_proofs else nullcontext(proofs) as available:
+            selected_proofs, shortfall = _select_melt_proofs(
+                wallet,
+                available,
+                quote_amount=quoted_amount,
+                fee_reserve=int(melt_quote_resp.fee_reserve),
+                gross_budget=amount,
+            )
+            if selected_proofs is not None:
+                return await _pay_invoice(
+                    wallet,
+                    selected_proofs,
+                    bolt11_invoice,
+                    melt_quote_resp,
+                    final_amount,
+                    on_melt_quote,
+                )
         final_amount -= shortfall * (1000 if unit == "sat" else 1)
-    else:
-        raise LNURLError("Cashu melt fees exceed the requested gross amount")
+    raise LNURLError("Cashu melt fees exceed the requested gross amount")
 
+
+async def _pay_invoice(
+    wallet: Wallet,
+    proofs: list[Proof],
+    bolt11_invoice: str,
+    melt_quote_resp: MeltQuote,
+    final_amount: int,
+    on_melt_quote: Callable[[str, str], Awaitable[None]] | None,
+) -> int:
+    """Melt ``proofs``; returns ``final_amount`` once the mint says it is paid."""
     if on_melt_quote is not None:
         await on_melt_quote(melt_quote_resp.quote, bolt11_invoice)
 
-    assert selected_proofs is not None
-    proofs = selected_proofs
+    quoted_amount = int(melt_quote_resp.amount)
     # Cashu uses this argument only to size blank outputs, not set mint fees.
     change_budget = sum(proof.amount for proof in proofs) - quoted_amount
     await wallet.set_reserved_for_send(proofs, reserved=True)

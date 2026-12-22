@@ -4,7 +4,7 @@ import math
 import re
 import secrets
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator
 
@@ -37,6 +37,7 @@ from .core.settings import settings
 from .mint import (
     MintCooldownError,
     MintError,
+    fail_fast_mint_operations,
     is_mint_rate_limited,
     mint_cooldown_remaining,
     run_mint_operation,
@@ -602,8 +603,16 @@ async def check_invoice_payment(
 
     False covers paid, pending, and ambiguous transport/DB outcomes so callers
     never expire a quote merely because reconciliation could not complete.
+
+    Anyone can poll an unpaid invoice, so a poll holds neither the wallet nor a
+    database connection until the mint says the quote is paid.
     """
-    async with _invoice_settlement_lock(invoice.id), wallet_operation_guard():
+    await session.commit()
+    async with (
+        _invoice_settlement_lock(invoice.id),
+        fail_fast_mint_operations(),
+        AsyncExitStack() as settling,
+    ):
         minted = False
         payment_confirmed = False
         try:
@@ -621,11 +630,13 @@ async def check_invoice_payment(
             mint_url = settlement.mint_url or settings.primary_mint
             wallet = await get_wallet(mint_url, "sat", load_proofs=False)
             try:
-                mint_status = await run_mint_operation(
-                    lambda: wallet.get_mint_quote(settlement.payment_hash),
-                    op_name="get_mint_quote",
-                    mint_url=mint_url,
-                )
+                # Polls ask a mint one by one: its other requests are for deposits.
+                async with _invoice_settlement_lock(mint_url):
+                    mint_status = await run_mint_operation(
+                        lambda: wallet.get_mint_quote(settlement.payment_hash),
+                        op_name="get_mint_quote",
+                        mint_url=mint_url,
+                    )
             except Exception as error:
                 if not _is_quote_not_found(error):
                     raise
@@ -643,6 +654,18 @@ async def check_invoice_payment(
             ):
                 return state == MintQuoteState.unpaid
             payment_confirmed = True
+
+            await settling.enter_async_context(wallet_operation_guard())
+            # Another worker may have settled it, or begun to, while this one waited.
+            await session.refresh(invoice)
+            await session.commit()
+            if (
+                invoice.status not in _SETTLEABLE_INVOICE_STATUSES
+                or invoice.mint_counter != settlement.mint_counter
+            ):
+                return False
+            observed_status = invoice.status
+            settlement = _InvoiceSettlement.from_invoice(invoice)
 
             # Fence expiry and other workers before consuming the paid quote.
             # If a concurrent expiry/finalization won, this worker must not mint.
