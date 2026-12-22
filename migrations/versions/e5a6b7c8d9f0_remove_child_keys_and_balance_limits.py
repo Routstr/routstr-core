@@ -22,6 +22,11 @@ depends_on = None
 
 
 def upgrade() -> None:
+    columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("api_keys")}
+    if "parent_key_hash" not in columns:
+        # An older version was started in between; this ran before that.
+        return
+
     # Convert child keys into standalone keys before dropping the link.
     # Their balance is always 0 (they spent from the parent), so this
     # cannot strand any funds.

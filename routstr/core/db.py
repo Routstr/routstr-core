@@ -12,6 +12,8 @@ from typing import Any, AsyncGenerator
 
 from alembic import command
 from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from alembic.util.exc import CommandError
 from sqlalchemy import (
     BigInteger,
@@ -30,7 +32,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import create_engine, make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio.engine import create_async_engine
@@ -1854,19 +1856,18 @@ def fix_cashu_migrations() -> None:
             logger.warning(f"Could not check/fix Cashu database {db_file}: {e}")
 
 
-def _clear_alembic_version() -> None:
-    """Clear the alembic_version table so stamp/upgrade can proceed.
-
-    Callers are gated to SQLite, so stripping ``+aiosqlite`` is enough to get a
-    sync engine here.
-    """
-    sync_url = DATABASE_URL.replace("+aiosqlite", "")
-    from sqlalchemy import create_engine
-
-    eng = create_engine(sync_url)
-    with eng.begin() as conn:
-        conn.execute(text("DELETE FROM alembic_version"))
+def _skip_next_migration(alembic_cfg: Config) -> None:
+    """Stamp a SQLite database as if the next pending migration had run."""
+    eng = create_engine(DATABASE_URL.replace("+aiosqlite", ""))
+    with eng.connect() as conn:
+        heads = MigrationContext.configure(conn).get_current_heads()
     eng.dispose()
+    script = ScriptDirectory.from_config(alembic_cfg)
+    steps = script.iterate_revisions("head", heads, implicit_base=True)
+    pending = [step.revision for step in steps]
+    # Up to this one (v0.3.0) they replace tables with their rows: skip them all.
+    replaces_tables = "c2d3e4f5a6b7" in pending
+    command.stamp(alembic_cfg, "head" if replaces_tables else pending[-1])
 
 
 def run_migrations() -> None:
@@ -1891,38 +1892,34 @@ def run_migrations() -> None:
         # configparser interpolates "%", which %-encoded passwords and socket paths contain.
         alembic_cfg.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
-        try:
-            command.upgrade(alembic_cfg, "head")
-        except CommandError as e:
-            # Preserve legacy SQLite recovery only. Blindly stamping head hides
-            # whatever the real failure was, so an unknown revision on any other
-            # backend needs operator reconciliation, not an automatic stamp.
-            if make_url(
-                DATABASE_URL
-            ).get_backend_name() == "sqlite" and "Can't locate revision" in str(e):
+        sqlite = make_url(DATABASE_URL).get_backend_name() == "sqlite"
+        while True:
+            try:
+                command.upgrade(alembic_cfg, "head")
+                break
+            except CommandError as e:
+                # A newer version migrated this database and was rolled back.
+                # This version runs on it as it is. The stamp must stay: the
+                # next update continues from there.
+                if not (sqlite and "Can't locate revision" in str(e)):
+                    raise
                 logger.warning(
-                    "Database stamped with unknown revision (likely from another branch). "
-                    "Re-stamping to current head.",
+                    "Database was migrated by another, probably newer version; "
+                    "leaving it as it is",
                     extra={"error": str(e)},
                 )
-                _clear_alembic_version()
-                command.stamp(alembic_cfg, "head")
-            else:
-                raise
-        except OperationalError as e:
-            if (
-                make_url(DATABASE_URL).get_backend_name() == "sqlite"
-                and "duplicate column name" in str(e).lower()
-            ):
+                break
+            except OperationalError as e:
+                # Older versions stamped such a database back to their own head,
+                # so this step ran before. Skip it alone: later ones may be new.
+                ran_before = ("duplicate column name", "already exists")
+                if not (sqlite and any(text in str(e.orig) for text in ran_before)):
+                    raise
                 logger.warning(
-                    "Migration hit a column that already exists (likely added via "
-                    "create_all on another branch). Stamping to current head.",
+                    "Skipping a migration that was applied before",
                     extra={"error": str(e)},
                 )
-                _clear_alembic_version()
-                command.stamp(alembic_cfg, "head")
-            else:
-                raise
+                _skip_next_migration(alembic_cfg)
 
         logger.info("Database migrations completed successfully")
 
