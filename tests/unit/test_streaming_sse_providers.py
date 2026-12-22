@@ -209,14 +209,15 @@ async def test_json_split_across_chunk_boundary() -> None:
 async def test_byte_by_byte_fragmentation() -> None:
     """Pathological framing: one byte per chunk. Must still parse cleanly."""
     raw = (
-        b'data: {"id":"x","choices":[{"delta":{"content":"drip"}}]}\n\n'
-        b": OPENROUTER PROCESSING\n\n"
-        b"data: [DONE]\n\n"
-    )
+        'data: {"id":"x", "choices":[{"delta":{"content": "drip 💧"}}]}\n\n'
+        ": OPENROUTER PROCESSING\n\n"
+        "data: [DONE]\n\n"
+    ).encode()
     chunks = [raw[i : i + 1] for i in range(len(raw))]
     out = await _drive(chunks)
     objs = _assert_clean(out)
-    assert objs and objs[0]["choices"][0]["delta"]["content"] == "drip"
+    assert objs and objs[0]["choices"][0]["delta"]["content"] == "drip 💧"
+    assert '"choices":[{"delta":{"content":"drip 💧"}}]'.encode() in b"".join(out)
 
 
 @pytest.mark.asyncio
