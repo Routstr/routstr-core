@@ -509,9 +509,14 @@ async def dispatch_gemini_messages(
     response = await _post_and_stream(base_url, api_key, openai_kwargs, log_extra)
 
     async def line_iter() -> AsyncGenerator[str, None]:
+        done = False
         try:
             async for line in response.aiter_lines():
+                done = done or line.endswith("[DONE]")
                 yield line
+        except httpx.RequestError:
+            if not done:
+                raise
         finally:
             await response.aclose()
 

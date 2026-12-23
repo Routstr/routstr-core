@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from typing import Any, Self, cast
 
 import httpx
@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from ..core import get_logger
+from ..core.lifecycle import AnswerCut
 from ..core.settings import settings
 
 logger = get_logger(__name__)
@@ -160,6 +161,23 @@ class FinalizingAsyncIterator:
             await self._finalizer.run()
 
 
+async def _cut_or_whole(
+    body: AsyncIterable[Any], ended: Callable[[], bool], cut_event: bytes
+) -> AsyncIterator[Any]:
+    """Pass an answer on, and end it the way the provider ended it."""
+    try:
+        async for chunk in body:
+            yield chunk
+    except Exception as error:
+        if not ended():
+            if cut_event:
+                yield cut_event
+            raise AnswerCut from error
+        # Only our own work is left, such as booking the payment: the client has
+        # the whole answer and must not ask for it again.
+        logger.exception("Failed after relaying an answer")
+
+
 class ClosingStreamingResponse(StreamingResponse):
     """Close the body iterator even when downstream ASGI sends fail."""
 
@@ -168,17 +186,23 @@ class ClosingStreamingResponse(StreamingResponse):
         content: AsyncIterator[bytes],
         *,
         finalizer: PersistentStreamFinalizer | None = None,
+        ended: Callable[[], bool] = lambda: False,
+        cut_event: bytes = b"",
         **kwargs: Any,
     ) -> None:
+        self._ended = ended
+        self._cut_event = cut_event
         if finalizer is not None:
             content = FinalizingAsyncIterator(content, finalizer)
         super().__init__(content, **kwargs)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        body = self.body_iterator
+        self.body_iterator = _cut_or_whole(body, self._ended, self._cut_event)
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await asyncio.shield(aclose_if_needed(self.body_iterator))
+            await asyncio.shield(aclose_if_needed(body))
 
 
 class OwnedUpstreamStream:

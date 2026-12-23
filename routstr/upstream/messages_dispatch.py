@@ -42,6 +42,13 @@ logger = get_logger(__name__)
 # OpenAI-compatible servers, which the chat path reaches without auth.
 KEYLESS_UPSTREAM_API_KEY = "no-key"
 
+# Sent before the connection breaks: Claude Code then asks once more, without
+# streaming. After a broken connection alone it repeats the stream many times.
+ANSWER_CUT_EVENT = (
+    b'event: error\ndata: {"type":"error","error":{"type":"api_error",'
+    b'"message":"Upstream stream interrupted"}}\n\n'
+)
+
 # Anthropic-Messages-only fields that don't translate to OpenAI
 # Chat Completions. ``litellm.drop_params`` only filters *known*
 # unsupported params; these newer/extension fields get passed through

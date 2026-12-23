@@ -28,11 +28,34 @@ def _event_usage(event: dict[str, Any], payload: dict[str, Any]) -> object:
     return usage
 
 
+_FINAL_EVENT_TYPES = frozenset(
+    {
+        "message_stop",
+        "response.completed",
+        "response.failed",
+        "response.incomplete",
+    }
+)
+
+
+def _ends_answer(event: dict[str, Any]) -> bool:
+    choices = event.get("choices")
+    return (
+        event.get("type") in _FINAL_EVENT_TYPES
+        or isinstance(choices, list)
+        and any(isinstance(c, dict) and c.get("finish_reason") for c in choices)
+    )
+
+
 @dataclass
 class TerminalOutcomeState:
     usage: dict[str, Any] | None = None
+    # The provider said the answer is over. Losing the connection after that is
+    # harmless; losing it before leaves the client with half an answer.
+    finished: bool = False
 
     def observe(self, event: dict[str, Any]) -> None:
+        self.finished = self.finished or _ends_answer(event)
         # Messages report input and output usage in separate events, and a
         # completed Responses event nests its usage under "response".
         for payload in (event.get("message"), event.get("response"), event):

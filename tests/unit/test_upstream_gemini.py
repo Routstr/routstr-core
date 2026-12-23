@@ -404,6 +404,29 @@ async def test_translator_handles_done_sentinel_and_blank_lines() -> None:
 
 
 @pytest.mark.asyncio
+async def test_line_that_drops_after_done_keeps_the_end_of_the_answer() -> None:
+    async def lines() -> AsyncGenerator[str, None]:
+        yield 'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}'
+        yield "data: [DONE]"
+        raise httpx.RemoteProtocolError("incomplete chunked read")
+
+    response = MagicMock(aiter_lines=lines, aclose=AsyncMock())
+    with patch.object(
+        gemini_messages, "_post_and_stream", AsyncMock(return_value=response)
+    ):
+        _, events, _ = await gemini_messages.dispatch_gemini_messages(
+            request_body=b'{"stream":true,"messages":[{"role":"user","content":"hi"}]}',
+            model_obj=MagicMock(id="m", forwarded_model_id=None),
+            base_url="https://gemini.example",
+            api_key="k",
+            transform_model_name=lambda name: name,
+        )
+        received = b"".join([event async for event in events])
+
+    assert b"message_stop" in received
+
+
+@pytest.mark.asyncio
 async def test_post_and_stream_maps_pool_timeout_to_503() -> None:
     client = MagicMock()
     client.timeout = httpx.Timeout(10.0)

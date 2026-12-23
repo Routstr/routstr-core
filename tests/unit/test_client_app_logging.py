@@ -2,11 +2,13 @@
 
 import asyncio
 import logging
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI, Request, Response
 from fastapi.testclient import TestClient
 from starlette.datastructures import Headers
+from starlette.types import Receive, Scope, Send
 
 from routstr.core.logging import ClientAppFilter
 from routstr.core.middleware import (
@@ -107,65 +109,55 @@ def test_filter_reads_context_variable() -> None:
         client_app_context.reset(token)
 
 
+def _scope(*headers: tuple[bytes, bytes]) -> Scope:
+    return {
+        "type": "http",
+        "method": "GET",
+        "path": "/test",
+        "query_string": b"",
+        "headers": list(headers),
+    }
+
+
 @pytest.mark.parametrize("fail", [False, True])
 async def test_context_is_restored_after_request(fail: bool) -> None:
-    middleware = LoggingMiddleware(FastAPI())
-    request = Request(
-        {
-            "type": "http",
-            "method": "GET",
-            "path": "/test",
-            "query_string": b"",
-            "headers": [],
-        }
-    )
-
-    async def call_next(request: Request) -> Response:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         assert client_app_context.get() == UNKNOWN_CLIENT_APP
         if fail:
             raise RuntimeError("handler failed")
-        return Response()
+        await Response()(scope, receive, send)
 
+    middleware = LoggingMiddleware(app)
     token = client_app_context.set("outer")
     try:
         if fail:
             with pytest.raises(RuntimeError, match="handler failed"):
-                await middleware.dispatch(request, call_next)
+                await middleware(_scope(), AsyncMock(), AsyncMock())
         else:
-            await middleware.dispatch(request, call_next)
+            await middleware(_scope(), AsyncMock(), AsyncMock())
         assert client_app_context.get() == "outer"
     finally:
         client_app_context.reset(token)
 
 
 async def test_concurrent_requests_keep_their_own_client_app() -> None:
-    middleware = LoggingMiddleware(FastAPI())
     ready = asyncio.Event()
     apps: list[str] = []
 
-    async def call_next(request: Request) -> Response:
-        apps.append(request.headers["x-title"])
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        title = Request(scope).headers["x-title"]
+        apps.append(title)
         if len(apps) == 2:
             ready.set()
         await asyncio.wait_for(ready.wait(), timeout=5)
-        assert client_app_context.get() == request.headers["x-title"]
-        return Response()
+        assert client_app_context.get() == title
+        await Response()(scope, receive, send)
 
+    middleware = LoggingMiddleware(app)
     await asyncio.gather(
         *(
-            middleware.dispatch(
-                Request(
-                    {
-                        "type": "http",
-                        "method": "GET",
-                        "path": "/test",
-                        "query_string": b"",
-                        "headers": [(b"x-title", app)],
-                    }
-                ),
-                call_next,
-            )
-            for app in (b"Goose", b"Pi")
+            middleware(_scope((b"x-title", name)), AsyncMock(), AsyncMock())
+            for name in (b"Goose", b"Pi")
         )
     )
 

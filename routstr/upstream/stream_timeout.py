@@ -22,10 +22,17 @@ class GuardedStream(AsyncIterator[bytes]):
         first: bytes | None,
         chunks: AsyncIterator[bytes],
         provider_type: str,
-        on_idle_timeout: Callable[[], None] | None,
+        on_failure: Callable[[], None] | None,
+        finished: Callable[[], bool],
     ) -> None:
         self.timed_out = False
-        self._chunks = self._resume(first, chunks, provider_type, on_idle_timeout)
+        self._closed = False
+        self._finished = finished
+        self._chunks = self._resume(first, chunks, provider_type, on_failure)
+
+    def ended(self) -> bool:
+        """The provider ended the answer: nothing more was to come."""
+        return self._closed or self._finished()
 
     def __aiter__(self) -> GuardedStream:
         return self
@@ -38,7 +45,7 @@ class GuardedStream(AsyncIterator[bytes]):
         first: bytes | None,
         chunks: AsyncIterator[bytes],
         provider_type: str,
-        on_idle_timeout: Callable[[], None] | None,
+        on_failure: Callable[[], None] | None,
     ) -> AsyncIterator[bytes]:
         chunk = first
         while chunk is not None:
@@ -56,9 +63,17 @@ class GuardedStream(AsyncIterator[bytes]):
                         "idle_timeout_seconds": settings.upstream_stream_idle_timeout_seconds,
                     },
                 )
-                if on_idle_timeout is not None:
-                    on_idle_timeout()
+                if on_failure is not None:
+                    on_failure()
                 return
+            except httpx.RequestError:
+                if self.ended():
+                    # The line dropped after the last event: nothing is missing.
+                    return
+                if on_failure is not None:
+                    on_failure()
+                raise
+        self._closed = True
 
 
 def _has_data(event: bytes) -> bool:
@@ -86,12 +101,14 @@ async def open_guarded_stream(
     provider_type: str,
     *,
     sse: bool = False,
-    on_idle_timeout: Callable[[], None] | None = None,
+    on_failure: Callable[[], None] | None = None,
+    finished: Callable[[], bool] = lambda: False,
 ) -> GuardedStream:
     """Prefetch a deliverable event before handing a response to the client.
 
     Once the first event is sent, a stall cannot fail over; the stream ends and
     the caller's finalizer settles usage observed before the interruption.
+    ``finished`` tells whether the answer's last event has been read.
     """
     chunks = response.aiter_bytes().__aiter__()
     guarded_chunks = _sse_events(chunks) if sse else chunks
@@ -105,7 +122,7 @@ async def open_guarded_stream(
             status_code=UPSTREAM_ERROR_STATUS,
             code="UPSTREAM_TIMEOUT",
         ) from None
-    return GuardedStream(first, guarded_chunks, provider_type, on_idle_timeout)
+    return GuardedStream(first, guarded_chunks, provider_type, on_failure, finished)
 
 
 async def _next_chunk(chunks: AsyncIterator[bytes], timeout: float) -> bytes | None:
