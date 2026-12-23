@@ -139,6 +139,13 @@ EHBP), at rates fixed when the request is accepted:
    `offer_sig` names. An unknown or expired offer, or a model it does not
    price, is refused (409 `offer_expired`) and the client refetches the offer.
    At most 512 offers without a live connection are kept.
+   An entry has `tiers` when the model's long prompts cost more (the served
+   model's `pricing_tiers` and, with `CONFIDENTIAL_PRICE_BASIS=list`, the
+   provider's catalogue ones): `[{above, in, cached_in, cache_write, out}]`.
+   A request whose `prompt_tokens` exceed `above` is billed whole at the last
+   such tier, and its receipt's `rates` carry that `above`. A model with a
+   step below 32000 tokens, more than four steps, or no known context length
+   for them is left out of the offer, with a warning in the log.
 3. The prompt is opaque to the node, so `pay_for_request` reserves the
    full-context prompt plus the pinned `max_tokens` at the frozen rates, plus
    the larger fee:
@@ -152,7 +159,9 @@ EHBP), at rates fixed when the request is accepted:
    `margin` is the offer's `reserve_margin_tokens` (providers may bill a few
    completion tokens past the cap; the charge is still the usage). Usage
    beyond the reservation is paid by the node, so size the margin for the
-   provider. A model without a known context length reserves its undiscounted
+   provider. With `tiers` the `ceil` term is the largest over the entry's own
+   rates and each tier's, each with the longest prompt it covers. A model
+   without a known context length reserves its undiscounted
    maximum cost `max_cost` (msat) plus the margin, scaled for cache
    writes:
    `max(MIN_REQUEST_MSAT, ceil(max_cost*ratio*(1+pct/100) + margin*out/1000))`

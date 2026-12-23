@@ -94,6 +94,7 @@ from .confidential import (
     Billing,
     BillingError,
     OfferRefused,
+    billed_rates,
     cached_sidecar_offer,
     canonical_json,
     charge_fee,
@@ -1724,7 +1725,7 @@ async def _settle(
             msat_per_image=billing.msat_per_image,
         )
     else:
-        receipt["rates"] = billing.rates
+        receipt["rates"] = billed_rates(billing, usage)
         if _pinned(billing) != billing.model_id:
             # The id the suffix pinned (the offer's `upstream_models`).
             receipt["upstream_model"] = _pinned(billing)

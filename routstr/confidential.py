@@ -233,12 +233,23 @@ def rate_surcharge_pct() -> float:
     return pct if math.isfinite(pct) and pct > 0 else 0.0
 
 
-def surcharged(entry: dict[str, float], pct: float) -> dict[str, float]:
-    """``entry``'s rates raised by ``pct`` percent (unchanged at 0)."""
+def surcharged(entry: dict[str, Any], pct: float) -> dict[str, Any]:
+    """``entry``'s rates, its tiers' included, raised by ``pct`` percent
+    (unchanged at 0)."""
     if pct <= 0:
         return dict(entry)
     factor = 1.0 + pct / 100.0
-    return {k: float(v) * factor for k, v in entry.items()}
+
+    def raised(rates: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: v if k in ("above", "tiers") else float(v) * factor
+            for k, v in rates.items()
+        }
+
+    out = raised(entry)
+    if "tiers" in entry:
+        out["tiers"] = [raised(tier) for tier in entry["tiers"]]
+    return out
 
 
 def pricing_fields(fee_msat: int, abandon_msat: int, pct: float) -> dict[str, Any]:
@@ -1006,17 +1017,29 @@ def images_offer_block(side_offer: dict[str, Any], pct: float) -> dict[str, Any]
     return block
 
 
-def price_entry(model_id: str, cand: Candidate) -> dict[str, float] | None:
-    """msats per 1k tokens, from the same rate function billing uses."""
-    from .payment.cost_calculation import _get_pricing_rates
+RATE_KEYS = ("in", "cached_in", "cache_write", "out")
 
-    rates = _get_pricing_rates(
-        {"model": model_id},
-        cand.model,
-        getattr(cand.upstream, "provider_fee", None),
-        quote=True,
-    )
-    if rates is None:  # fixed-pricing deployment
+# A signed entry's ``tiers`` (PROTOCOL-V3.md §12.1). An ordinary conversation
+# is billed at the entry's own rates: no threshold below the minimum.
+MAX_PRICE_TIERS = 4
+MIN_TIER_TOKENS = 32_000
+
+
+def price_entry(model_id: str, cand: Candidate) -> dict[str, Any] | None:
+    """msats per 1k tokens, from the same rate function billing uses.
+
+    ``tiers``, when the model's long prompts cost more: the rates of a prompt
+    of more than ``above`` tokens, each by the same rule as the entry's own.
+    Every step of the prices is listed; ``priced_models`` drops those no
+    prompt can reach.
+    """
+    rows = [getattr(cand, "model", None)]
+    if price_basis() == "list":
+        listed = _listed_model(model_id, cand)
+        if listed is not None:
+            rows.append(listed)
+    entry = _rates_for_prompt(model_id, cand, rows, 0)
+    if entry is None:  # fixed-pricing deployment
         in_rate = float(settings.fixed_per_1k_input_tokens) * 1000.0
         out_rate = float(settings.fixed_per_1k_output_tokens) * 1000.0
         return {
@@ -1025,19 +1048,141 @@ def price_entry(model_id: str, cand: Candidate) -> dict[str, float] | None:
             "cache_write": in_rate,
             "out": out_rate,
         }
-    in_rate, out_rate, cache_read_rate, cache_write_rate = rates[:4]
-    entry = {
-        "in": float(in_rate),
-        "cached_in": float(cache_read_rate),
-        "cache_write": float(cache_write_rate),
-        "out": float(out_rate),
-    }
-    if price_basis() == "list":
-        listed = _list_price_entry(model_id, cand)
-        if listed is not None:
-            # Never below what a plain request of the model costs here.
-            entry = {k: max(v, listed.get(k, v)) for k, v in entry.items()}
+    tiers: list[dict[str, Any]] = []
+    last = entry
+    for above in _tier_thresholds(rows):
+        rates = _rates_for_prompt(model_id, cand, rows, above + 1)
+        if rates is not None and rates != last:
+            tiers.append({"above": above, **rates})
+            last = rates
+    return {**entry, "tiers": tiers} if tiers else entry
+
+
+def _rates_for_prompt(
+    model_id: str, cand: Candidate, rows: list[Any], prompt_tokens: int
+) -> dict[str, float] | None:
+    """The rates of a prompt of ``prompt_tokens``: what a plain request of the
+    model costs (``rows[0]``) and never below the other rows' price."""
+    from .payment.cost_calculation import _get_pricing_rates
+
+    entry: dict[str, float] | None = None
+    for row in rows:
+        try:
+            rates = _get_pricing_rates(
+                {"model": model_id},
+                row,
+                getattr(getattr(cand, "upstream", None), "provider_fee", None),
+                quote=True,
+                prompt_tokens=prompt_tokens,
+            )
+        except Exception:
+            if entry is None:
+                raise
+            continue  # an unpriced catalogue row
+        if rates is None:
+            continue
+        in_rate, out_rate, cache_read_rate, cache_write_rate = rates[:4]
+        found = {
+            "in": float(in_rate),
+            "cached_in": float(cache_read_rate),
+            "cache_write": float(cache_write_rate),
+            "out": float(out_rate),
+        }
+        if entry is None:
+            entry = found
+        else:
+            entry = {k: max(v, found[k]) for k, v in entry.items()}
     return entry
+
+
+def _tier_thresholds(rows: list[Any]) -> list[int]:
+    """The prompt sizes past which a row's rates change, ascending."""
+    from .payment.pricing_tiers import resolve_sats_pricing_tiers
+
+    return sorted(
+        {
+            tier.up_to_tokens
+            for row in rows
+            for tier in resolve_sats_pricing_tiers(row) or []
+            if tier.up_to_tokens is not None
+        }
+    )
+
+
+def price_tiers_problem(entry: dict[str, Any], limit: int | None) -> str | None:
+    """Why the entry's ``tiers`` break the rules a client holds a signed offer
+    to (§12.1); ``None``: they do not. ``limit`` is the context length the
+    offer signs for the model."""
+    from .payment.rates import is_usable_rate
+
+    if "tiers" not in entry:
+        return None
+    tiers = entry["tiers"]
+    if not isinstance(tiers, list) or not 1 <= len(tiers) <= MAX_PRICE_TIERS:
+        return f"not a list of 1 to {MAX_PRICE_TIERS} price tiers"
+    if limit is None:
+        return "price tiers without a known context length"
+    previous = 0
+    for tier in tiers:
+        if not isinstance(tier, dict):
+            return "a price tier is not an object"
+        above = tier.get("above")
+        if not _is_int(above) or above < MIN_TIER_TOKENS:
+            return f"a price tier starts below {MIN_TIER_TOKENS} tokens"
+        if above <= previous:
+            return "the price tiers' thresholds do not rise"
+        if above >= limit:
+            return "a price tier starts at or above the context length"
+        for key in RATE_KEYS:
+            rate = tier.get(key)
+            if (
+                not isinstance(rate, (int, float))
+                or isinstance(rate, bool)
+                or not is_usable_rate(rate)
+            ):
+                return f"a price tier has no usable {key!r} rate"
+        previous = above
+    return None
+
+
+def _reachable_tiers(entry: dict[str, Any], limit: int | None) -> dict[str, Any]:
+    """``entry`` without the tiers no prompt within ``limit`` can reach."""
+    if limit is None or "tiers" not in entry:
+        return entry
+    tiers = [tier for tier in entry["tiers"] if tier["above"] < limit]
+    entry = {k: v for k, v in entry.items() if k != "tiers"}
+    return {**entry, "tiers": tiers} if tiers else entry
+
+
+def rates_for_prompt(entry: dict[str, Any], prompt_tokens: int) -> dict[str, Any]:
+    """The rates of a signed entry a request with ``prompt_tokens`` is billed
+    at, for all its tokens: those of the last tier with ``above`` below it
+    (that tier, ``above`` included), else the entry's own."""
+    found = {k: v for k, v in entry.items() if k != "tiers"}
+    for tier in entry.get("tiers") or ():
+        if tier["above"] < prompt_tokens:
+            found = tier
+    return dict(found)
+
+
+def reservation_usage_msats(
+    entry: dict[str, Any], limit: int, completion_tokens: int
+) -> int:
+    """The most a prompt of up to ``limit`` tokens and ``completion_tokens``
+    can cost: the dearest of the entry's own rates and its tiers', each with
+    the longest prompt it covers (§12.10)."""
+    tiers = list(entry.get("tiers") or ())
+    longest = [tier["above"] for tier in tiers] + [limit]
+    return max(
+        math.ceil(
+            (
+                prompt * max(rates["in"], rates.get("cache_write", 0.0))
+                + completion_tokens * rates["out"]
+            )
+            / 1000
+        )
+        for rates, prompt in zip([entry, *tiers], longest)
+    )
 
 
 def price_basis() -> str:
@@ -1046,52 +1191,29 @@ def price_basis() -> str:
     return basis if basis in ("served", "list") else "served"
 
 
-def _list_price_entry(model_id: str, cand: Candidate) -> dict[str, float] | None:
-    """The rates of the provider's own catalogue row of the model (its list
-    price times ``provider_fee``, before any per-model override row), or
-    ``None`` when the provider's cache has no priced row for it."""
-    from .payment.cost_calculation import _get_pricing_rates
-
-    upstream = getattr(cand, "upstream", None)
-    lookup = getattr(upstream, "get_cached_model_by_id", None)
+def _listed_model(model_id: str, cand: Candidate) -> Any:
+    """The provider's own catalogue row of the model (its list price times
+    ``provider_fee``, before any per-model override row), or ``None`` when the
+    provider's cache has no priced row for it."""
+    lookup = getattr(getattr(cand, "upstream", None), "get_cached_model_by_id", None)
     if lookup is None:
         return None
     served = getattr(cand, "model", None)
-    keys = [
+    for key in (
         getattr(served, "forwarded_model_id", None),
         getattr(cand, "provider_model", None),
         getattr(served, "id", None),
         model_id,
-    ]
-    listed = None
-    for key in keys:
+    ):
         if isinstance(key, str) and key:
             listed = lookup(key)
             if listed is not None:
-                break
-    if listed is None or getattr(listed, "sats_pricing", None) is None:
-        return None
-    try:
-        rates = _get_pricing_rates(
-            {"model": model_id},
-            listed,
-            getattr(upstream, "provider_fee", None),
-            quote=True,
-        )
-    except Exception:
-        return None
-    if rates is None:
-        return None
-    in_rate, out_rate, cache_read_rate, cache_write_rate = rates[:4]
-    return {
-        "in": float(in_rate),
-        "cached_in": float(cache_read_rate),
-        "cache_write": float(cache_write_rate),
-        "out": float(out_rate),
-    }
+                priced = getattr(listed, "sats_pricing", None) is not None
+                return listed if priced else None
+    return None
 
 
-def usable_price_entry(model_id: str, cand: Candidate) -> dict[str, float] | None:
+def usable_price_entry(model_id: str, cand: Candidate) -> dict[str, Any] | None:
     """``price_entry`` when every rate in it can be billed on, else ``None``."""
     from .payment.rates import is_usable_rate
 
@@ -1111,9 +1233,9 @@ def usable_price_entry(model_id: str, cand: Candidate) -> dict[str, float] | Non
 
 def priced_models(
     side_offer: dict[str, Any],
-) -> dict[str, tuple[Candidate, dict[str, float]]]:
+) -> dict[str, tuple[Candidate, dict[str, Any]]]:
     """Offered models that have a usable rate entry: the one advertised set."""
-    out: dict[str, tuple[Candidate, dict[str, float]]] = {}
+    out: dict[str, tuple[Candidate, dict[str, Any]]] = {}
     for model_id, cand in offered_models(side_offer).items():
         problem = pinned_id_problem(model_id, getattr(cand, "provider_model", None))
         if problem is not None:
@@ -1133,8 +1255,20 @@ def priced_models(
             )
             continue
         entry = usable_price_entry(model_id, cand)
-        if entry is not None:
-            out[model_id] = (cand, entry)
+        if entry is None:
+            continue
+        limit = prompt_token_limit(getattr(cand, "model", None))
+        entry = _reachable_tiers(entry, limit)
+        problem = price_tiers_problem(entry, limit)
+        if problem is not None:
+            _warn_once(
+                ("price_tiers", model_id, problem),
+                "confidential: model %r left out of the offer: %s",
+                model_id,
+                problem,
+            )
+            continue
+        out[model_id] = (cand, entry)
     return out
 
 
@@ -1386,9 +1520,10 @@ def signed_offer_terms(sig: str) -> OfferTerms | None:
     return found[1]
 
 
-def signed_offer_rates(sig: str, model_id: str) -> dict[str, float] | None:
-    """The rates for ``model_id`` in an offer this node signed recently
-    (surcharge included: they are the rates the client verified)."""
+def signed_offer_rates(sig: str, model_id: str) -> dict[str, Any] | None:
+    """The rates for ``model_id`` in an offer this node signed recently, its
+    ``tiers`` included (with the surcharge: they are the rates the client
+    verified)."""
     terms = signed_offer_terms(sig)
     if terms is None:
         return None
@@ -1593,9 +1728,10 @@ class Billing:
     reserved_msats: int
     snapshot: Any  # auth.ReservationSnapshot
     # Frozen at setup: msats per 1k tokens ({"in", "cached_in", "cache_write",
-    # "out"}; offers signed before cache writes were priced lack "cache_write"),
-    # surcharge included.
-    rates: dict[str, float]
+    # "out"}; offers signed before cache writes were priced lack "cache_write";
+    # "tiers": the rates of long prompts, ``rates_for_prompt``), surcharge
+    # included.
+    rates: dict[str, Any]
     # Frozen from the same offer; the larger fee is part of
     # ``reserved_msats``. ``session_fee_msat`` is what this request owes: the
     # offer's fee (``offer_session_fee_msat``) while the connection has no
@@ -1724,9 +1860,10 @@ def _undiscounted_max_cost_msats(model_obj: Any) -> int | None:
 
 
 def frozen_cost_msats(
-    rates: dict[str, float], usage: Any, reserved_msats: int
+    rates: dict[str, Any], usage: Any, reserved_msats: int
 ) -> int | None:
-    """The cost of the provider-reported usage at the frozen rates.
+    """The cost of the provider-reported usage at the frozen rates (those of
+    the tier its prompt selects, when the entry has ``tiers``).
 
     ``None`` when the usage carries no prompt/completion counts. Prompt tokens
     are billed at ``in``, less the cached reads (at ``cached_in``, never above
@@ -1760,6 +1897,7 @@ def frozen_cost_msats(
     )
     cached = min(max(cached, 0), prompt)
     written = min(cache_write_tokens(usage), prompt - cached)
+    rates = rates_for_prompt(rates, prompt)
     in_rate, out_rate = rates["in"], rates["out"]
     cached_rate = min(rates["cached_in"], in_rate)
     write_rate = rates.get("cache_write", in_rate)
@@ -2163,7 +2301,7 @@ async def _chat_reservation_msats(
     model_id: str,
     cand: Candidate,
     terms: OfferTerms,
-    rates: dict[str, float],
+    rates: dict[str, Any],
     max_tokens: int,
     session: Any,
 ) -> int:
@@ -2206,13 +2344,7 @@ async def _chat_reservation_msats(
     else:
         max_cost = max(
             settings.min_request_msat,
-            math.ceil(
-                (
-                    limit * max(rates["in"], rates.get("cache_write", 0.0))
-                    + (max_tokens + margin) * rates["out"]
-                )
-                / 1000
-            ),
+            reservation_usage_msats(rates, limit, max_tokens + margin),
         )
     max_cost += max(fee, abandon)
     return int(max_cost)
@@ -2350,6 +2482,17 @@ def settle_cost(billing: Billing, usage_event: dict[str, Any]) -> int:
     if usage_cost is None:
         return billing.reserved_msats
     return min(usage_cost + billing.session_fee_msat, billing.reserved_msats)
+
+
+def billed_rates(billing: Billing, usage_event: dict[str, Any]) -> dict[str, Any]:
+    """The receipt's ``rates``: those ``settle_cost`` billed the usage at, with
+    ``above`` when they are a tier's; the entry's own for an event without
+    token counts (charged the reservation)."""
+    usage = usage_event.get("usage")
+    prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    return rates_for_prompt(
+        billing.rates, prompt if _is_int(prompt) and prompt > 0 else 0
+    )
 
 
 def flat_cost(billing: Billing) -> int:
