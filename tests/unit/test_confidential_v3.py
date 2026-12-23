@@ -58,6 +58,7 @@ from .test_confidential import (  # noqa: F401
     _released,
     _request,
     _request_ok,
+    _run_request,
     _settled,
     _setup,
     _Up,
@@ -1427,6 +1428,24 @@ async def test_a_sidecar_that_never_closes_does_not_hold_a_departed_client(
     assert not [
         t for t in asyncio.all_tasks() if "_sidecar_to_client" in repr(t.get_coro())
     ]
+
+
+def test_upstream_lost_is_relayed_and_changes_no_money(
+    monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str]
+) -> None:
+    """The sidecar's notice that the provider's connection was cut reaches the
+    client as it is; an answer disclosed after it still settles (§12.9)."""
+    ledger = _Ledger(monkeypatch)
+    notice = {"type": "upstream_lost", "n": 1}
+    _, got = _run_request(
+        monkeypatch,
+        [_request_ok(1, "2"), _released(1), notice, _attest(1, "2"), _usage(1, "2")],
+        5,
+        http="2",
+    )
+    assert got[2] == notice
+    assert [m["type"] for m in got[3:]] == ["attestation", "receipt"]
+    assert "settle:rel-1" in ledger.calls
 
 
 async def test_which_socket_ended_decides_between_unused_and_sidecar_failure(

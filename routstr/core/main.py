@@ -20,7 +20,7 @@ from ..auth import (
 from ..balance import balance_router, deprecated_wallet_router
 from ..cashu_compat import install_cashu_httpx_shim, install_cashu_mint_compat
 from ..confidential import confidential_router
-from ..confidential_ws import confidential_ws_router
+from ..confidential_ws import confidential_ws_router, end_connections
 from ..foreign_mint_swap import periodic_swap_reconcile
 from ..lightning import (
     lightning_router,
@@ -257,7 +257,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         routstr_fee_task = asyncio.create_task(periodic_routstr_fee_payout())
         invoice_watcher_task = asyncio.create_task(periodic_invoice_watcher())
         x_cashu_recovery_task = asyncio.create_task(periodic_x_cashu_recovery())
-        stop_watching = watch_stop_signals()
+        stop_watching = watch_stop_signals(end_connections)
 
         yield
 

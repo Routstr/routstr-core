@@ -482,6 +482,8 @@ class SessionState:
         # sidecar's socket on its way out).
         self.h2_sidecar_gone = False
         self.h2_client_gone = False
+        # The node's own stop ends the connection (§12.10 row 14).
+        self.h2_stopping = False
         # The node's own last frame after a failure of its own (a settlement
         # that could not be written): the session task sends it, with the
         # deposit's outcome, and ends the connection.
@@ -702,6 +704,10 @@ async def confidential_session_proxy(
         return
     if not node_pubkey_hex():
         await websocket.close(code=1011, reason="node has no signing identity")
+        return
+    if node_stopping():
+        await websocket.send_text(json.dumps(_stopping_frame()))
+        await _close(websocket, 1012, "the node is stopping")
         return
     # The session slots and the unused limit are taken only once the setup is
     # reserved (``_claim_slot``); this early check just spares a reservation
@@ -1849,7 +1855,11 @@ async def _finalize_unsettled(
     # Decided before the write, so a write that commits and then raises is
     # recognised by the reservation row it leaves.
     cost, outcome = 0, "released"
-    if state.body_released:
+    if state.h2_stopping and not failed_settlement:
+        # The node stops before a settlement began: nothing the client did,
+        # so nothing is kept, though the provider may have the request.
+        reason = "node_stopping"
+    elif state.body_released:
         # The upstream got the complete request but no usage was settled.
         cost, outcome = billing.reserved_msats, "charged_reservation"
         reason = "settlement_failed" if failed_settlement else "request_received"
@@ -2041,7 +2051,8 @@ def _h2_deposit_verdict(state: SessionState, ended: str) -> tuple[bool, str]:
     """Whether the deposit of a connection that is ending is charged, and why.
 
     Released, first match: a request of the connection reached settlement
-    (``request_settled``); the sidecar or the provider failed, or the
+    (``request_settled``); the node itself stops (``node_stopping``, row
+    14); the sidecar or the provider failed, or the
     sidecar's socket was lost (``state.h2_fault``: rows 3, 4, 5); a
     settlement's billing write failed (``node_failure``); the sidecar never
     accepted the setup (``not_started``); the node refused a request with a
@@ -2058,6 +2069,8 @@ def _h2_deposit_verdict(state: SessionState, ended: str) -> tuple[bool, str]:
     that is evicted had a settlement and holds no deposit)."""
     if state.h2_settled > 0:
         return False, "request_settled"
+    if state.h2_stopping:
+        return False, "node_stopping"
     if state.h2_fault is not None:
         return False, state.h2_fault
     if state.h2_node_failed:
@@ -2511,6 +2524,10 @@ async def _run_h2_session(
     last: dict[str, Any] | None = None
     try:
         while True:
+            if node_stopping():
+                last = state.h2_node_error or _stopping_frame()
+                cut = True
+                break
             if next_request is None:
                 next_request = asyncio.ensure_future(state.h2_requests.get())
             if moved is None:
@@ -2679,16 +2696,17 @@ async def _run_h2_session(
             await asyncio.wait({settling}, timeout=SETTLE_GRACE_S)
         if (
             node_stopping()
-            and ended == "unused"
             and state.h2_ready
-            and not state.body_released
+            and (
+                state.h2_deposit is not None
+                or (state.billing is not None and not state.finalized)
+            )
         ):
-            # The node is being stopped: its server closed the client's
-            # socket, which reads like a client that left. Row 4, as for a
-            # sidecar the node lost: the deposit and a request the provider
-            # does not have go back. (Not a connection the node had ended
-            # for another reason before.)
-            state.h2_fault = state.h2_fault or "sidecar_failure"
+            # Row 14, decided here once for both: the deposit and a request
+            # whose settlement has not begun go back, also one the provider
+            # already has.
+            state.h2_stopping = True
+            last = state.h2_node_error or _stopping_frame()
         deposit = await _h2_end_deposit(state, ended)
         # The connection's last frame: the node's own, else the sidecar's
         # (``error`` or ``closed``), with the deposit's outcome.
@@ -2719,6 +2737,21 @@ async def _run_h2_session(
                 "settled": state.h2_settled,
             },
         )
+
+
+def _stopping_frame() -> dict[str, Any]:
+    frame = _error_frame(503, "the node is stopping")
+    frame["fault"] = "node"
+    return frame
+
+
+async def end_connections() -> None:
+    """The node is stopping: every connection ends now, while its client can
+    still be sent the signed outcomes. Returns when all have."""
+    while _slot_holders:
+        for state in _slot_holders:
+            state.h2_moved.set()
+        await asyncio.sleep(0.05)
 
 
 def _sidecar_lost(state: SessionState) -> bool:

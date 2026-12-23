@@ -203,7 +203,8 @@ EHBP), at rates fixed when the request is accepted:
 | accepted, and the connection ends before `body_released` (a failed π_WIN, the client leaves, the time limit) | the abandon fee; nothing when the deposit is charged for it (below), and nothing when the sidecar named the provider or itself as the cause (`fault`) |
 | before `body_released`, the provider closed (`upstream_closed_early`) and the client disclosed its answer within 60 s (its error head, or a refusal) | settled by that answer, as the rows above |
 | before `body_released`, the provider closed and no answer was disclosed, whatever `response_bytes` and `client_caused` say (the bytes may be a TLS alert for a record the client corrupted on purpose) | as an abandoned request: the abandon fee, or the deposit on a connection with no settlement |
-| after `body_released` with no settlement | the reservation. (EHBP can charge nothing here because the node reads the usage itself; in this mode the client controls the disclosure.) |
+| the node itself is stopped before the request's settlement began, also after `body_released` | nothing (`node_stopping`); the last frame is `error` 503 with `fault: "node"` |
+| after `body_released` with no settlement, for any other reason | the reservation. (EHBP can charge nothing here because the node reads the usage itself; in this mode the client controls the disclosure.) |
 
 A usage disclosed before the sidecar's attestation, or a settlement the node
 cannot write after three retries, is the node's own failure: the client gets
@@ -225,7 +226,7 @@ session fee of an early provider close; this node never names it),
 `provider_unreachable`, `sidecar_failure`, `request_abandoned` (the abandon
 fee, or released when the deposit is charged for it), `evicted` (released
 when the deposit is charged for it, else the abandon fee),
-`unattested` or `not_started` (the sidecar never accepted it). The clients
+`unattested`, `node_stopping` or `not_started` (the sidecar never accepted it). The clients
 hold each reason to the node's ceiling (`PROTOCOL-V3.md` §12.10; the table
 and its test cases are `crypto/conformance/request-outcome-vectors.json` in
 routstr-confidential). A refused request (`request_refused`) has none. A
@@ -283,7 +284,7 @@ first matching row:
 | 1 | the setup was refused before the sidecar was dialed | never reserved | (the `error`) |
 | 2 | no session slot, the sidecar unreachable, or it refused the setup | released | `not_started` |
 | 3 | the sidecar reported `fault: "upstream"` (the provider unreachable, `h2` not selected, framing `"2"` withdrawn) | released | `provider_unreachable` |
-| 4 | the sidecar reported `fault: "node"`, or its socket ended without `error` or `closed`; or the node itself was stopped (SIGTERM, SIGINT) before `body_released` | released | `sidecar_failure` |
+| 4 | the sidecar reported `fault: "node"`, or its socket ended without `error` or `closed` | released | `sidecar_failure` |
 | 5 | the provider closed the open, idle connection before any request, with no `request` waiting for or in its reservation | released | `provider_closed` |
 | 6 | the node refused a request of this connection with a 5xx and accepted none after it, or a settlement's billing write failed | released | `node_failure` |
 | 7 | a request was written in full (`body_released`) and never settled | released (the reservation is charged) | `request_received` |
@@ -293,6 +294,7 @@ first matching row:
 | 11 | `head_written` not reached within 10 minutes | **charged** | `setup_timeout` |
 | 12 | anything else: the client left, a failed handshake or π_NK, a protocol error, only refused requests | **charged** | `unused` |
 | 13 | a newer setup closed the connection under slot pressure while it had no settled request (above; checked before rows 9 to 12) | **charged** | `evicted` |
+| 14 | the node itself was stopped (SIGTERM, SIGINT); checked after rows 1 and 2, before every other row | released | `node_stopping` |
 
 A 5xx refusal of the node returns the deposit only while no later request of
 the connection was accepted (`request_ok`): after that, the connection's end
@@ -306,8 +308,9 @@ The connection's last frame then carries
 that leaves is never read as a sidecar failure: row 4 needs the sidecar's
 socket to end while the client's is still there. What the sidecar sent before
 it saw the node close its socket still counts (a `body_released`, a `usage`).
-A stop of the node closes the clients' sockets, so they rarely receive the
-last frame: the balance shows the release. If the node process dies,
+On SIGTERM or SIGINT the node ends its connections before the server closes
+their sockets (for at most 7 seconds; a second signal stops at once), so the
+clients receive their last frame. If the node process dies,
 the reservation's lease lapses and the stale-reservation sweeper releases it.
 
 Example: session fee 3 sat, abandon fee 5 sat, deposit 7 sat. A connection
