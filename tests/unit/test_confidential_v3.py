@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 import routstr.confidential as conf
 import routstr.confidential_ws as cws
@@ -1261,6 +1262,171 @@ def test_a_client_that_leaves_while_the_sidecar_is_sending_is_not_a_sidecar_fail
     state = asyncio.run(run())
     assert state.h2_fault is None and state.h2_sidecar_gone is False
     assert ledger.calls == ["deposit", "charge:dep"]
+
+
+_RECORD = b"\x17\x03\x03\x00\x01x"
+
+
+class _DepartingClient(_IdleClient):
+    """Sends request 1 and one ``release``, then its socket is gone: every
+    send to it fails, as starlette raises it over uvicorn. ``notices`` False:
+    the disconnect is only seen by a failed send, never by ``receive``."""
+
+    def __init__(self, notices: bool = True) -> None:
+        super().__init__()
+        self.notices = notices
+        self.gone = False
+        self.sends_after_leaving = 0
+        self.frames = [json.dumps({"type": "release"}), json.dumps(_request(1))]
+
+    async def receive(self) -> dict[str, Any]:
+        await asyncio.sleep(0.05)
+        if self.frames:
+            return {"type": "websocket.receive", "text": self.frames.pop()}
+        self.gone = True
+        if not self.notices:
+            await asyncio.Event().wait()
+        return {"type": "websocket.disconnect", "code": 1006, "reason": ""}
+
+    def _check(self) -> None:
+        if self.gone:
+            self.sends_after_leaving += 1
+            raise WebSocketDisconnect(1006)
+
+    async def send_text(self, text: str) -> None:
+        self._check()
+        await super().send_text(text)
+
+    async def send_bytes(self, data: bytes) -> None:
+        self._check()
+
+
+class _LateSidecar(_QueueSidecar):
+    """Answers request 1 with ``answer``; ``late`` is what it wrote after the
+    client left and before it saw the node's close. ``wakes``: the first of
+    those frames comes without a close (it is what tells the node that the
+    client left). ``hangs``: it never ends its side of the socket."""
+
+    def __init__(
+        self,
+        answer: list[dict[str, Any]],
+        late: list[Any],
+        wakes: bool = False,
+        hangs: bool = False,
+    ) -> None:
+        super().__init__([_ready("2"), _HEAD], [])
+        self.answer, self.late, self.hangs = answer, late, hangs
+        self.wakes = wakes
+
+    def _put(self, frame: Any) -> None:
+        self.queue.put_nowait(frame if isinstance(frame, bytes) else json.dumps(frame))  # type: ignore[arg-type]
+
+    async def _wake(self) -> None:
+        await asyncio.sleep(0.15)
+        self._put(self.late.pop(0))
+
+    async def send(self, data: Any) -> None:
+        kind = json.loads(data)["type"]
+        if kind == "request":
+            for f in self.answer:
+                self._put(f)
+        elif self.wakes:
+            self.waking = asyncio.ensure_future(self._wake())
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        if not self.closed:
+            self.closed = True
+            await asyncio.sleep(0.05)
+            for f in self.late:
+                self._put(f)
+            if not self.hangs:
+                self.queue.put_nowait(None)
+
+
+@pytest.mark.parametrize("notices", [True, False])
+@pytest.mark.parametrize(
+    "answer,late,calls",
+    [
+        # The provider got the whole request: its reservation is charged.
+        (
+            [_request_ok(1, "2")],
+            [_RECORD, _released(1)],
+            ["release:dep", "charge:rel-1"],
+        ),
+        # The client disclosed before it left: its usage is what it pays.
+        (
+            [_request_ok(1, "2"), _released(1)],
+            [_attest(1, "2"), _usage(1, "2")],
+            ["settle:rel-1", "release:dep"],
+        ),
+        # Nothing late: an abandoned request, as before.
+        ([_request_ok(1, "2")], [_RECORD], ["charge:dep", "release:rel-1"]),
+    ],
+)
+async def test_the_sidecars_frames_count_after_the_client_left(
+    monkeypatch: pytest.MonkeyPatch,
+    node_identity: tuple[str, str],
+    answer: list[dict[str, Any]],
+    late: list[Any],
+    calls: list[str],
+    notices: bool,
+) -> None:
+    """A send to a client that left fails; the frames the sidecar wrote before
+    it saw the node's close still decide the money, whichever pump noticed the
+    departure. Nothing more is sent, and each reservation is finalized once."""
+    ledger = _Ledger(monkeypatch, deposit=DEP)
+    state = cws.SessionState()
+    state.framing, state.sid = "2", SID
+    state.h2_deposit = await cws.reserve_deposit("sk-client-key", SIG)
+    client = _DepartingClient(notices)
+    sidecar = _LateSidecar(answer, list(late), wakes=not notices)
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(
+        cws._run_h2_session(client, sidecar, state, started),  # type: ignore[arg-type]
+        30,
+    )
+    assert ledger.calls == ["deposit", "reserve", *calls]
+    assert state.h2_client_gone and state.h2_fault is None
+    # The frame that failed, then only the connection's last frame and (after
+    # a settlement) the receipt are tried, on a socket that is gone.
+    assert client.sends_after_leaving <= 3
+    assert sidecar.closed
+
+
+@pytest.mark.parametrize("notices", [True, False])
+async def test_a_sidecar_that_never_closes_does_not_hold_a_departed_client(
+    monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str], notices: bool
+) -> None:
+    """The wait for the sidecar's last frames after the client left is the
+    one there always was (10 s, less when the connection's own limit comes
+    first), and what arrived within it counts."""
+    ledger = _Ledger(monkeypatch, deposit=DEP)
+    monkeypatch.setattr(cws, "SESSION_TIMEOUT_S", 3.0)
+    monkeypatch.setattr(cws, "POST_RELEASE_TIMEOUT_S", 3.0)
+    state = cws.SessionState()
+    state.framing, state.sid = "2", SID
+    state.h2_deposit = await cws.reserve_deposit("sk-client-key", SIG)
+    sidecar = _LateSidecar(
+        [_request_ok(1, "2")],
+        [_RECORD, _released(1)],
+        wakes=not notices,
+        hangs=True,
+    )
+    loop = asyncio.get_running_loop()
+    await asyncio.wait_for(
+        cws._run_h2_session(
+            _DepartingClient(notices),  # type: ignore[arg-type]
+            sidecar,
+            state,
+            loop.time(),
+        ),
+        60,
+    )
+    assert ledger.calls == ["deposit", "reserve", "release:dep", "charge:rel-1"]
+    await asyncio.sleep(0.1)  # the cancelled pump runs to its end
+    assert not [
+        t for t in asyncio.all_tasks() if "_sidecar_to_client" in repr(t.get_coro())
+    ]
 
 
 async def test_which_socket_ended_decides_between_unused_and_sidecar_failure(

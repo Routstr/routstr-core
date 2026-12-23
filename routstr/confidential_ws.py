@@ -1259,24 +1259,44 @@ async def _sidecar_to_client(
 ) -> None:
     """Relay the sidecar's frames to the client. ``close_client`` False leaves
     the client's socket open when the sidecar's ends (the session task
-    still has its last frames to send)."""
+    still has its last frames to send).
+
+    Once a send to the client fails, the client is gone: the sidecar's socket
+    is closed and nothing more is sent, but the frames the sidecar wrote
+    before it saw that close are still read, since they decide the money (a
+    ``body_released``: the provider has the request; a ``usage``: it was
+    disclosed). The session task bounds that wait."""
+    gone = False
+    closing: asyncio.Future[None] | None = None
     try:
         async for frame in upstream:
-            if isinstance(frame, bytes):
-                await websocket.send_bytes(frame)
+            outgoing: str | bytes | None = frame
+            if isinstance(frame, str):
+                outgoing = await _on_sidecar_text(frame, websocket, state)
+            if gone or outgoing is None:
                 continue
-            outgoing = await _on_sidecar_text(frame, websocket, state)
-            if outgoing is not None:
-                await websocket.send_text(outgoing)
+            try:
+                if isinstance(outgoing, bytes):
+                    await websocket.send_bytes(outgoing)
+                else:
+                    await websocket.send_text(outgoing)
+            except (WebSocketDisconnect, RuntimeError):
+                gone = True
+                state.h2_client_gone = True
+                state.h2_moved.set()
+                # Not awaited here: the close waits for the sidecar's side,
+                # whose frames this loop still has to read.
+                closing = asyncio.ensure_future(_close(upstream, 1000))
         # The sidecar's socket ended (not the client's).
-        state.h2_sidecar_gone = True
+        state.h2_sidecar_gone = not gone
     except websockets.ConnectionClosed:
         # Only the sidecar's socket raises this: it ended without a close.
-        state.h2_sidecar_gone = True
+        state.h2_sidecar_gone = not gone
     except (WebSocketDisconnect, RuntimeError):
-        # The client's socket ended: nothing more can be sent to it.
         pass
     finally:
+        if closing is not None and not closing.done():
+            closing.cancel()
         if close_client:
             await _close(websocket, 1000)
 
@@ -2526,6 +2546,10 @@ async def _run_h2_session(
                     break
                 if state.h2_terminal:
                     # The sidecar's last word: the session is over.
+                    break
+                if state.h2_client_gone:
+                    # A send to the client failed: the sidecar pump still
+                    # reads what the sidecar wrote before the close.
                     break
                 if state.h2_evicted and (
                     state.billing is None
