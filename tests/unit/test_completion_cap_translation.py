@@ -400,6 +400,19 @@ async def test_echoed_client_text_cannot_turn_the_translation_off(phrase: str) -
     assert "max_tokens" in _sent(provider, _body(max_completion_tokens=300))
 
 
+@pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
+async def test_client_quoting_the_rejection_still_recovers(field: str) -> None:
+    provider = _generic()
+    sent = _live(
+        provider,
+        lambda body: _reject(REJECTION) if "max_tokens" in body else Response("{}"),
+    )
+    messages = [{"role": "user", "content": f"What does this mean? {REJECTION}"}]
+    response = await _ask(provider, messages=messages, **{field: 300})
+    assert response.status_code == 200
+    assert [body.get("max_completion_tokens") for body in sent] == [None, 300]
+
+
 async def test_client_max_tokens_still_takes_the_plain_rename() -> None:
     provider = _generic()
     sent = _live(

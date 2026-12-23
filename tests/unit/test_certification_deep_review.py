@@ -292,12 +292,8 @@ async def test_corrected_field_and_budget_propagate_to_cache() -> None:
 
 
 @pytest.mark.asyncio
-async def test_openai_provider_shaped_field_is_recorded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_openai_provider_shaped_field_is_recorded() -> None:
     from routstr.upstream.openai import OpenAIUpstreamProvider
-
-    monkeypatch.setattr("routstr.upstream.openai.rejects_max_tokens", lambda _: True)
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
