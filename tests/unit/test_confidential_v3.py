@@ -3879,9 +3879,8 @@ async def test_an_unsettled_request_whose_charge_committed_before_its_error(
     )
     state.engaged, state.body_released = engaged, released
     async with state.lock:
-        outcome = await cws._finalize_unsettled(
-            state, failed_settlement=failed_settlement
-        )
+        state.h2_failed = "settlement_failed" if failed_settlement else None
+        outcome = await cws._finalize_unsettled(state)
     if not committed:
         assert outcome is None and not state.finalized
         assert state.h2_unsettled is None
@@ -3915,7 +3914,8 @@ async def test_a_failed_settlement_before_the_body_is_released_keeps_nothing(
         state.engaged, state.body_released = True, released
         ledger.calls.clear()
         async with state.lock:
-            await cws._finalize_unsettled(state, failed_settlement=True)
+            state.h2_failed = "settlement_failed"
+            await cws._finalize_unsettled(state)
         out = state.h2_unsettled
         assert out is not None and out["reason"] == "settlement_failed"
         if released:
@@ -3924,6 +3924,70 @@ async def test_a_failed_settlement_before_the_body_is_released_keeps_nothing(
         else:
             assert (out["outcome"], out["cost_msats"]) == ("released", 0)
             assert not any(c.startswith("fee:") for c in ledger.calls), ledger.calls
+
+
+@pytest.mark.parametrize("http", ["1.1", "2"])
+@pytest.mark.parametrize("stopping", [False, True])
+@pytest.mark.parametrize(
+    "attested,released,reason,charged",
+    [
+        (True, False, "settlement_failed", False),
+        (True, True, "settlement_failed", True),
+        (False, False, "unattested", False),
+        (False, True, "unattested", False),
+    ],
+)
+def test_a_failed_settlement_is_remembered_when_its_fallback_fails_too(
+    monkeypatch: pytest.MonkeyPatch,
+    node_identity: tuple[str, str],
+    http: str,
+    stopping: bool,
+    attested: bool,
+    released: bool,
+    reason: str,
+    charged: bool,
+) -> None:
+    """The node's database is away for the settlement and for what replaces
+    it, and back at the connection's end: the request is finalized there for
+    what happened to it, not as one the client left (nor as one the node's
+    stop ended)."""
+    ledger = _Ledger(monkeypatch, deposit=DEP, fees=FEES)
+    monkeypatch.setattr(cws, "SETTLE_RETRY_DELAYS", (0, 0))
+    # The settlement's three attempts and the fallback; or only the release.
+    failures = 4 if attested else 1
+
+    def away(write: Any) -> Any:
+        async def attempt(billing: Any, *a: Any) -> Any:
+            nonlocal failures
+            if billing.snapshot.release_id != "dep" and failures > 0:
+                failures -= 1
+                if failures == 0 and stopping:
+                    monkeypatch.setattr(cws, "node_stopping", lambda: True)
+                raise RuntimeError("the database is away")
+            return await write(billing, *a)
+
+        return attempt
+
+    for name in ("settle", "release", "charge_reservation", "charge_fee"):
+        monkeypatch.setattr(cws, name, away(getattr(cws, name)))
+    frames = [_request_ok(1, http)]
+    frames += [_released(1)] if released else []
+    frames += [_attest(1, http)] if attested else []
+    # A request the provider rejected settles before its body was released.
+    frames += [_usage(1, http) if released else _error_usage(400, 1, http)]
+    with _Conn(monkeypatch, lambda n: frames, http) as conn:
+        conn.open()
+        conn.send(_request(1))
+        last = conn.until("error")
+        assert conn.closed()
+    assert failures == 0
+    out = json.loads(last["request_outcome_json"])
+    cost = out["reserved_msats"] if charged else 0
+    assert (out["reason"], out["cost_msats"]) == (reason, cost)
+    assert out["outcome"] == ("charged" if charged else "released")
+    money = "charge:rel-1" if charged else "release:rel-1"
+    assert [c for c in ledger.calls if ":" in c] == ["release:dep", money]
+    assert _deposit(last)[0] == "released"
 
 
 async def test_a_h11_request_without_a_client_hello_is_evicted_and_released(

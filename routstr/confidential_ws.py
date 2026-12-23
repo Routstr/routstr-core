@@ -482,6 +482,10 @@ class SessionState:
         # sidecar's socket on its way out).
         self.h2_sidecar_gone = False
         self.h2_client_gone = False
+        # Why the node could not settle the request in flight
+        # (``settlement_failed``, ``unattested``): its reservation is
+        # finalized for that, also when only a later attempt succeeds.
+        self.h2_failed: str | None = None
         # The node's own stop ends the connection (§12.10 row 14).
         self.h2_stopping = False
         # The node's own last frame after a failure of its own (a settlement
@@ -1696,7 +1700,8 @@ async def _settle(
                 "confidential ws: settlement failed",
                 extra={"sid": _short(state.sid), "model": billing.model_id},
             )
-            outcome = await _finalize_unsettled(state, failed_settlement=True)
+            state.h2_failed = "settlement_failed"
+            outcome = await _finalize_unsettled(state)
             state.h2_node_failed = True
             _node_error(
                 state,
@@ -1797,25 +1802,12 @@ async def _settle(
 async def _refuse_unattested(websocket: WebSocket, state: SessionState) -> None:
     """A usage disclosed without an attestation: release the reservation in
     full and tell the client the request was not settled."""
-    billing = state.billing
-    outcome: str | None = None
     state.h2_node_failed = True
     async with state.lock:
-        if state.finalized or billing is None:
+        if state.finalized or state.billing is None:
             return
-        try:
-            balance = await release(billing)
-        except Exception:
-            logger.exception(
-                "confidential ws: could not release an unattested session",
-                extra={"sid": _short(state.sid)},
-            )
-        else:
-            state.finalized = True
-            outcome = "released"
-            state.h2_unsettled = _unsettled_outcome(
-                state, billing, 0, balance, "unattested"
-            )
+        state.h2_failed = "unattested"
+        outcome = await _finalize_unsettled(state)
     _node_error(
         state,
         502,
@@ -1843,31 +1835,33 @@ def _unsettled_outcome(
     }
 
 
-async def _finalize_unsettled(
-    state: SessionState, failed_settlement: bool = False
-) -> str | None:
+async def _finalize_unsettled(state: SessionState) -> str | None:
     """Charge (body released) or release the reservation; caller holds the
-    lock. Records the signed outcome for the last frame (``h2_unsettled``);
-    ``failed_settlement``: a settlement's billing write failed."""
+    lock. Records the signed outcome for the last frame (``h2_unsettled``).
+    When its own write fails too, the connection's end calls it again:
+    ``state.h2_failed`` still says why the request was not settled."""
     billing = state.billing
     if billing is None or state.finalized:
         return None
     # Decided before the write, so a write that commits and then raises is
     # recognised by the reservation row it leaves.
     cost, outcome = 0, "released"
-    if state.h2_stopping and not failed_settlement:
+    if state.h2_failed == "unattested":
+        # The node's failure: nothing of the request is kept.
+        reason = "unattested"
+    elif state.h2_stopping and state.h2_failed is None:
         # The node stops before a settlement began: nothing the client did,
         # so nothing is kept, though the provider may have the request.
         reason = "node_stopping"
     elif state.body_released:
         # The upstream got the complete request but no usage was settled.
         cost, outcome = billing.reserved_msats, "charged_reservation"
-        reason = "settlement_failed" if failed_settlement else "request_received"
-    elif failed_settlement:
+        reason = state.h2_failed or "request_received"
+    elif state.h2_failed is not None:
         # The settlement of a disclosed answer (an error head, a refusal)
         # before the body was released failed in the node's database:
         # the node's failure, so nothing of the request is kept.
-        reason = "settlement_failed"
+        reason = state.h2_failed
     elif state.h2_fault in _H2_SIDECAR_FAULTS.values():
         # The provider could not be reached or the sidecar failed while
         # the request was open: not the client's doing, nothing is kept.
@@ -2240,6 +2234,7 @@ async def _h2_request_refused(state: SessionState) -> None:
     state.body_released = False
     state.released_at = None
     state.finalized = False
+    state.h2_failed = None
     state.attestation_hash = ""
     state.h2_lifetime = None
     state.h2_n -= 1
@@ -2265,6 +2260,7 @@ def _h2_request_done(state: SessionState) -> None:
     state.released_at = None
     state.engaged = False
     state.finalized = False
+    state.h2_failed = None
     state.attestation_hash = ""
     state.h2_lifetime = None
     state.h2_settled += 1
@@ -2403,6 +2399,7 @@ async def _h2_reserve(msg: Any, state: SessionState) -> str:
         raise SetupError(500, "reservation failed") from exc
     state.billing = billing
     state.finalized = False
+    state.h2_failed = None
     state.body_released = False
     state.released_at = None
     state.engaged = False
