@@ -17,10 +17,19 @@ from routstr.wallet import _payout_mint_and_unit
 
 @pytest.fixture(autouse=True)
 def empty_cross_wallet_proofs() -> Iterator[None]:
-    """No other wallet holds proofs, so only this wallet's own bound applies."""
+    """No other wallet holds proofs and no platform fee is owed, so only this
+    wallet's own bound applies."""
     with (
         patch("routstr.wallet.get_cashu_keysets", AsyncMock(return_value=[])),
         patch("routstr.wallet.get_cashu_proofs", AsyncMock(return_value=[])),
+        patch(
+            "routstr.wallet.db.get_routstr_fee",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    accumulated_msats=0, payout_in_progress_msats=0
+                )
+            ),
+        ),
     ):
         yield
 

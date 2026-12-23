@@ -13,6 +13,7 @@ Covers two regressions from the auto-payout / primary-mint audit
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -38,10 +39,14 @@ def empty_cross_wallet_proofs() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def no_accrued_platform_fee() -> Iterator[None]:
-    """Nothing is reserved for the platform fee on the primary mint."""
+    """No platform fee is owed, so nothing is reserved for it."""
     with patch(
         "routstr.wallet.db.get_routstr_fee",
-        AsyncMock(return_value=MagicMock(accumulated_msats=0)),
+        AsyncMock(
+            return_value=SimpleNamespace(
+                accumulated_msats=0, payout_in_progress_msats=0
+            )
+        ),
     ):
         yield
 
