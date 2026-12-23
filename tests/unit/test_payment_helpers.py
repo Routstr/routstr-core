@@ -611,7 +611,10 @@ async def test_discounted_max_cost_body_max_output_tokens_fallback() -> None:
 
 
 async def test_discounted_max_cost_body_max_completion_tokens_fallback() -> None:
-    """Body ``max_completion_tokens`` is a cap only for an upstream that reads it."""
+    """Body ``max_completion_tokens`` is a cap once some upstream enforces it.
+
+    Ollama and DeepSeek read only ``max_tokens`` and are sent the cap as that.
+    """
     from routstr.payment.helpers import calculate_discounted_max_cost
     from routstr.upstream.deepseek import DeepSeekUpstreamProvider
     from routstr.upstream.gemini import GeminiUpstreamProvider
@@ -619,7 +622,7 @@ async def test_discounted_max_cost_body_max_completion_tokens_fallback() -> None
     from routstr.upstream.openai import OpenAIUpstreamProvider
 
     pricing = Mock()
-    pricing.prompt = 0.001
+    pricing.prompt = 0.0
     pricing.completion = 0.001
     pricing.max_prompt_cost = 0.0
     pricing.max_completion_cost = 100.0
@@ -629,7 +632,12 @@ async def test_discounted_max_cost_body_max_completion_tokens_fallback() -> None
     model_obj.top_provider = None
     model_obj.context_length = None
 
-    body = {"max_completion_tokens": 80_000}
+    model_obj.id = "test-model"
+
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_completion_tokens": 80_000,
+    }
 
     with (
         patch.object(settings, "fixed_pricing", False),
@@ -641,8 +649,8 @@ async def test_discounted_max_cost_body_max_completion_tokens_fallback() -> None
             # Gemini's OpenAI-compat surface applies the modern cap, so a
             # Gemini-routed request must not hold the full envelope.
             (GeminiUpstreamProvider(api_key="k"), 80_000),
-            (OllamaUpstreamProvider(), 100_000),
-            (DeepSeekUpstreamProvider(api_key="k"), 100_000),
+            (OllamaUpstreamProvider(), 80_000),
+            (DeepSeekUpstreamProvider(api_key="k"), 80_000),
             (None, 100_000),
         ):
             cost = await calculate_discounted_max_cost(

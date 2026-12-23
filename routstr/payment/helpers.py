@@ -51,8 +51,8 @@ logger = get_logger(__name__)
 # upstream drops a spelling its API does not have (OpenRouter ignores fields
 # it does not know), so a cap only bounds it when the upstream reads one.
 # On chat, ``max_completion_tokens`` counts only for an upstream that reads it
-# (``reads_max_completion_tokens``): Ollama, DeepSeek and others read only
-# ``max_tokens``.
+# (``reads_max_completion_tokens``) or gets it as ``max_tokens``
+# (``translates_completion_cap``): Ollama, DeepSeek and others read only that.
 _COMPLETION_CAP_FIELDS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 _ENDPOINT_CAP_FIELDS: dict[str, tuple[str, ...]] = {
     "chat/completions": ("max_tokens",),
@@ -60,6 +60,11 @@ _ENDPOINT_CAP_FIELDS: dict[str, tuple[str, ...]] = {
     "responses": ("max_output_tokens",),
     "messages": ("max_tokens",),
 }
+
+
+def is_valid_completion_cap(cap: object) -> bool:
+    """A positive 64-bit integer; no upstream takes a larger count."""
+    return type(cap) is int and 0 < cap < 2**63
 
 
 def check_token_balance(
@@ -265,7 +270,8 @@ async def calculate_discounted_max_cost(
 
     Completion discounts are trimmed from the largest declared cap among
     ``max_tokens``, ``max_completion_tokens`` and ``max_output_tokens``, when
-    ``upstream`` reads one of those sent on this endpoint.
+    ``upstream`` reads one of those sent on this endpoint or is sent it under
+    the name it reads.
     """
 
     def finish(required: int, adjusted: int | None = None) -> int:
@@ -370,14 +376,13 @@ async def calculate_discounted_max_cost(
     # value is a positive 64-bit integer (no upstream takes a larger count).
     endpoint = path.strip("/").removeprefix("v1/")
     read_fields = _ENDPOINT_CAP_FIELDS.get(endpoint, ())
-    if (
-        endpoint == "chat/completions"
-        and upstream is not None
-        and upstream.reads_max_completion_tokens
-    ):
-        read_fields += ("max_completion_tokens",)
+    translated = False
+    if endpoint == "chat/completions" and upstream is not None and model_obj:
+        translated = upstream.translates_completion_cap(body, model_obj)
+        if translated or upstream.reads_max_completion_tokens:
+            read_fields += ("max_completion_tokens",)
     caps = [body[f] for f in _COMPLETION_CAP_FIELDS if body.get(f) is not None]
-    valid = [cap for cap in caps if type(cap) is int and 0 < cap < 2**63]
+    valid = [cap for cap in caps if is_valid_completion_cap(cap)]
     read = any(body.get(f) is not None for f in read_fields)
     max_tokens_int = max(valid) if read and len(valid) == len(caps) else None
 
@@ -388,6 +393,21 @@ async def calculate_discounted_max_cost(
         )
         if estimated_completion_delta_sats > 0:
             delta = math.floor(estimated_completion_delta_sats * 1000)
+            if translated:
+                # Without a published output limit both discounts are taken off
+                # one shared context, so together they can remove more than the
+                # request may cost. Keep its worst case. Other caps still
+                # overlap: clients mirror that hold (see #815).
+                top_provider = model_obj.top_provider if model_obj else None
+                limit = top_provider.max_completion_tokens if top_provider else None
+                output = max_tokens_int
+                if limit and limit > 0:
+                    output = min(output, limit)
+                worst_case_sats = (
+                    prompt_tokens * model_pricing.prompt
+                    + output * model_pricing.completion
+                )
+                delta = max(0, min(delta, adjusted - math.ceil(worst_case_sats * 1000)))
             discounts["completion_delta_msats"] = delta
             adjusted = adjusted - delta
 

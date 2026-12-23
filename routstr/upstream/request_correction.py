@@ -74,6 +74,45 @@ _RENAMED_PARAM_RE = re.compile(
 )
 
 
+# The label ``rename_unsupported_param`` gives this rename, shared so undoing the
+# proxy's own ``max_tokens`` translation counts as the same, single fix.
+MAX_TOKENS_RENAME_LABEL = "max_tokens->max_completion_tokens"
+
+# Looser than ``_RENAMED_PARAM_RE`` ("Unsupported parameter: 'max_tokens'. Use
+# 'max_completion_tokens' instead."), but "use" is required: an error that only
+# mentions both names, such as a range error, does not say which one is read.
+_USE_MAX_COMPLETION_TOKENS_RE = re.compile(
+    r"\buse +[`'\"]?max_completion_tokens\b", re.IGNORECASE
+)
+
+# OpenAI's rejection as the entire message, which leaves no room for echoed text.
+_OPENAI_MAX_TOKENS_REJECTION_RE = re.compile(
+    r"\s*unsupported parameter: 'max_tokens'"
+    r"(?: is not supported with this model)?\. "
+    r"use 'max_completion_tokens' instead\.?\s*",
+    re.IGNORECASE,
+)
+
+
+def asks_for_max_completion_tokens(error_message: str, body: dict) -> bool:
+    """Whether the upstream rejected ``max_tokens`` for ``max_completion_tokens``.
+
+    The answer decides whether caps are still sent as ``max_tokens``, for every
+    caller of the model. Validation errors may echo the request, so wording the
+    client's ``body`` contains itself is no proof that the upstream said it,
+    unless the whole message is the known rejection.
+    """
+    if _OPENAI_MAX_TOKENS_REJECTION_RE.fullmatch(error_message):
+        return True
+    if not (
+        re.search(r"\bmax_tokens\b", error_message, re.IGNORECASE)
+        and _USE_MAX_COMPLETION_TOKENS_RE.search(error_message)
+    ):
+        return False
+    sent = json.dumps(body, ensure_ascii=False).replace("\\", "")
+    return not _USE_MAX_COMPLETION_TOKENS_RE.search(sent)
+
+
 # A corrector inspects the parsed request body and the upstream error message
 # and returns ``(new_body_dict, label)`` for a fix it can apply, or ``None`` to
 # decline. ``label`` identifies the fix so it is applied at most once per request.

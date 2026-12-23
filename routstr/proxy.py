@@ -73,7 +73,9 @@ from .upstream.model_paths import (
     public_provider_url,
 )
 from .upstream.request_correction import (
+    MAX_TOKENS_RENAME_LABEL,
     Correction,
+    asks_for_max_completion_tokens,
     correct_request,
     error_message_from_body,
     extract_error_message,
@@ -658,9 +660,26 @@ def _correct_rejected_request(
     upstream: BaseUpstreamProvider,
     model_id: str,
     path: str,
+    model_obj: Model,
 ) -> Correction | None:
     """Fix a param the upstream rejected so the same upstream can be retried."""
+    asks_for_modern_cap = asks_for_max_completion_tokens(
+        error_message, request_body_dict
+    )
+    if asks_for_modern_cap:
+        # Also when the client sent ``max_tokens``: the renamed body must not be
+        # translated back on the retry.
+        upstream.remember_max_tokens_rejection(model_obj)
     correction = correct_request(request_body, error_message, already_stripped)
+    if (
+        correction is None
+        and asks_for_modern_cap
+        and MAX_TOKENS_RENAME_LABEL not in already_stripped
+        and upstream.translates_completion_cap(request_body_dict, model_obj)
+    ):
+        # The rejected ``max_tokens`` was this proxy's translation, so the
+        # client's own body is the fix.
+        correction = Correction(request_body, MAX_TOKENS_RENAME_LABEL)
     if correction is None:
         return None
     # Same-provider recovery must not relax an explicit route.
@@ -1474,6 +1493,7 @@ async def _proxy(
                             upstream,
                             model_id,
                             path,
+                            model_obj,
                         )
                         if correction is not None:
                             request_body = correction.body
@@ -1542,6 +1562,7 @@ async def _proxy(
                         upstream,
                         model_id,
                         path,
+                        model_obj,
                     )
                     if correction is not None:
                         request_body = correction.body

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Enforce and credit `max_completion_tokens` on chat upstreams that read only
+  `max_tokens` (Together, generic, DeepSeek, Ollama and others). The cap used to
+  be forwarded under a name they may ignore, so the node held the model's whole
+  completion envelope. It is now sent as `max_tokens`, and the hold covers the
+  prompt plus the capped completion. OpenAI reasoning models keep the original
+  field, and a model that rejects `max_tokens` gets it back on a retry and from
+  then on.
 - Try the next eligible provider when an upstream returns HTTP 402. A caller's
   own insufficient balance still stops the request.
 - Bill long-context requests at the provider's long-context rate on direct
