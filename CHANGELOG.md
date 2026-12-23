@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Try the next eligible provider when an upstream returns HTTP 402. A caller's
+  own insufficient balance still stops the request.
 - Bill long-context requests at the provider's long-context rate on direct
   Anthropic, Gemini, OpenAI, Azure and xAI upstreams. Once total prompt tokens
   (`input + cache_read + cache_write`) cross a model's threshold (100k, 128k,
