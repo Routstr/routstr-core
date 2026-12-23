@@ -73,6 +73,7 @@ from .middleware import LoggingMiddleware, NoStoreMiddleware
 from .not_found import _NOT_FOUND_HTML, not_found_catch_all  # noqa: F401
 from .settings import Settings, SettingsService, bootstrap_secrets
 from .settings import settings as global_settings
+from .shutdown import watch_stop_signals
 from .sqlite_import import import_sqlite_on_startup
 from .version import __version__
 
@@ -125,6 +126,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     routstr_fee_task = None
     invoice_watcher_task = None
     x_cashu_recovery_task = None
+    stop_watching = None
 
     try:
         # cashu 0.21.x passes the `proxies` kwarg httpx removed in 0.28.
@@ -255,6 +257,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         routstr_fee_task = asyncio.create_task(periodic_routstr_fee_payout())
         invoice_watcher_task = asyncio.create_task(periodic_invoice_watcher())
         x_cashu_recovery_task = asyncio.create_task(periodic_x_cashu_recovery())
+        stop_watching = watch_stop_signals()
 
         yield
 
@@ -270,6 +273,8 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     finally:
         logger.info("Application shutdown initiated")
 
+        if stop_watching is not None:
+            stop_watching()
         if btc_price_task is not None:
             btc_price_task.cancel()
         if pricing_task is not None:

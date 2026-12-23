@@ -274,7 +274,7 @@ first matching row:
 | 1 | the setup was refused before the sidecar was dialed | never reserved | (the `error`) |
 | 2 | no session slot, the sidecar unreachable, or it refused the setup | released | `not_started` |
 | 3 | the sidecar reported `fault: "upstream"` (the provider unreachable, `h2` not selected, framing `"2"` withdrawn) | released | `provider_unreachable` |
-| 4 | the sidecar reported `fault: "node"`, or its socket ended without `error` or `closed` | released | `sidecar_failure` |
+| 4 | the sidecar reported `fault: "node"`, or its socket ended without `error` or `closed`; or the node itself was stopped (SIGTERM, SIGINT) before `body_released` | released | `sidecar_failure` |
 | 5 | the provider closed the open, idle connection before any request, with no `request` waiting for or in its reservation | released | `provider_closed` |
 | 6 | the node refused a request of this connection with a 5xx and accepted none after it, or a settlement's billing write failed | released | `node_failure` |
 | 7 | a request was written in full (`body_released`) and never settled | released (the reservation is charged) | `request_received` |
@@ -295,7 +295,10 @@ The connection's last frame then carries
 `deposit {sid, msat, outcome, reason, cost_msats, balance_msats, time}` with
 `deposit_json` (the signed bytes), `deposit_sig` and `sig_scheme`. A client
 that leaves is never read as a sidecar failure: row 4 needs the sidecar's
-socket to end while the client's is still there. If the node process dies,
+socket to end while the client's is still there. What the sidecar sent before
+it saw the node close its socket still counts (a `body_released`, a `usage`).
+A stop of the node closes the clients' sockets, so they rarely receive the
+last frame: the balance shows the release. If the node process dies,
 the reservation's lease lapses and the stale-reservation sweeper releases it.
 
 Example: session fee 3 sat, abandon fee 5 sat, deposit 7 sat. A connection

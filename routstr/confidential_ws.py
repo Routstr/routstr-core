@@ -126,6 +126,7 @@ from .confidential import (
 from .core import get_logger
 from .core.lifecycle import RequestLifetime, request_lifetime
 from .core.settings import settings
+from .core.shutdown import node_stopping
 
 logger = get_logger(__name__)
 
@@ -2675,6 +2676,18 @@ async def _run_h2_session(
             # the deposit before it ends would read the request as
             # abandoned or received.
             await asyncio.wait({settling}, timeout=SETTLE_GRACE_S)
+        if (
+            node_stopping()
+            and ended == "unused"
+            and state.h2_ready
+            and not state.body_released
+        ):
+            # The node is being stopped: its server closed the client's
+            # socket, which reads like a client that left. Row 4, as for a
+            # sidecar the node lost: the deposit and a request the provider
+            # does not have go back. (Not a connection the node had ended
+            # for another reason before.)
+            state.h2_fault = state.h2_fault or "sidecar_failure"
         deposit = await _h2_end_deposit(state, ended)
         # The connection's last frame: the node's own, else the sidecar's
         # (``error`` or ``closed``), with the deposit's outcome.
