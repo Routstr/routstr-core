@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Security: a top-up token from an untrusted mint could name a keyset id of a
+  trusted mint and release refund proofs already handed out, so a later refund
+  paid another user with spent ecash. Untrusted mints now get a throwaway wallet
+  with its own seed, deleted when the operation ends. What a refund to such a
+  mint needs is journaled in `cashu_swaps.mint_outputs` (new column) before the
+  payment, so it survives a crash. Refunds in progress during the upgrade finish
+  without giving the trusted wallet's seed to the foreign wallet. Unused fee
+  reserve of a top-up whose melt answer was lost is now recovered as well.
 - Enforce and credit `max_completion_tokens` on chat upstreams that read only
   `max_tokens` (Together, generic, DeepSeek, Ollama and others). The cap used to
   be forwarded under a name they may ignore, so the node held the model's whole

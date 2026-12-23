@@ -20,6 +20,7 @@ from sqlalchemy import (
     Date,
     Index,
     LargeBinary,
+    Text,
     UniqueConstraint,
     case,
     cast,
@@ -795,6 +796,11 @@ class CashuSwap(SQLModel, table=True):  # type: ignore
     change_token: str | None = Field(
         default=None,
         description="Unused inbound melt fee reserve returned on the source mint",
+    )
+    mint_outputs: str | None = Field(
+        default=None,
+        sa_type=Text,
+        description="Secrets of the outputs a foreign mint signs; cleared once used",
     )
     error: str | None = Field(default=None)
     claimed_at: int | None = Field(

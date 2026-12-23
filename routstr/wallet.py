@@ -2,6 +2,8 @@ import asyncio
 import fcntl
 import json
 import os
+import shutil
+import tempfile
 import time
 import typing
 from contextlib import asynccontextmanager
@@ -1587,6 +1589,42 @@ async def get_wallet(
                     )
                     _wallet_last_load[id] = time.monotonic()
         return _wallets[id]
+
+
+_FOREIGN_WALLET_PREFIX = "routstr-foreign-"
+# Far longer than any operation on a foreign mint may take.
+_FOREIGN_WALLET_ABANDONED_SECONDS = 3600
+
+
+def remove_abandoned_foreign_wallets() -> None:
+    """Delete throwaway wallets whose process was killed before it could."""
+    cutoff = time.time() - _FOREIGN_WALLET_ABANDONED_SECONDS
+    for path in Path(tempfile.gettempdir()).glob(f"{_FOREIGN_WALLET_PREFIX}*"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            continue
+
+
+@asynccontextmanager
+async def foreign_wallet(mint_url: str, unit: str) -> AsyncGenerator[Wallet, None]:
+    """Open a throwaway wallet for a mint the operator does not trust.
+
+    cashu keys proofs by secret and derivation counters by keyset id, with no
+    mint column, so on the trusted database a hostile mint could reuse a trusted
+    keyset id to release or delete trusted proofs. This wallet has its own
+    database and seed and both are deleted on exit. Anything a swap needs later
+    must be on its ``CashuSwap`` row.
+    """
+    with tempfile.TemporaryDirectory(
+        prefix=_FOREIGN_WALLET_PREFIX, ignore_cleanup_errors=True
+    ) as directory:
+        wallet = await Wallet.with_db(mint_url, db=directory, unit=unit)
+        try:
+            yield wallet
+        finally:
+            await wallet.db.engine.dispose()
 
 
 def get_proofs_per_mint_and_unit(
