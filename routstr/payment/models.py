@@ -499,7 +499,7 @@ def _build_model_from_row(
         if allows_pricing_tiers_backfill(provider_type)
         else None
     )
-    if pricing_tiers is None and discovered is not None:
+    if pricing_tiers is None and discovered is not None and discovered.pricing_tiers:
         pricing_tiers = rebase_pricing_tiers(
             discovered.pricing_tiers, discovered.pricing, parsed_pricing
         )
