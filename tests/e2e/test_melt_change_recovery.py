@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
+import sys
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -37,6 +39,7 @@ from sqlmodel import SQLModel
 from routstr import wallet as routstr_wallet
 from routstr.cashu_compat import install_cashu_httpx_shim
 from routstr.core.settings import settings
+from routstr.melt_change_sweep import recover_settled_melts
 from routstr.mint import MintRateGuard
 from routstr.payment.lnurl import MeltOutcomeAmbiguousError, raw_send_to_lnurl
 
@@ -218,3 +221,81 @@ async def test_change_is_recovered_when_payout_settles_after_melt_timeout() -> N
     assert await _reconcile_until_final(quote_id) == "paid"
     wallet = await routstr_wallet.get_wallet(MINT_URL, "sat", force_reload=True)
     assert await _spendable(wallet) == signed_change
+
+
+async def _dispatch_payout_and_die() -> None:
+    """Body of the child process: exit without cleanup while the mint pays."""
+    from routstr.core import db
+
+    async with db.engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    wallet = await routstr_wallet.get_wallet(MINT_URL, "sat")
+    quote = await wallet.request_mint(FUNDED)
+    await wallet.mint(FUNDED, quote_id=quote.quote, split=[FUNDED])
+
+    async def die_soon(quote_id: str, _bolt11: str) -> None:
+        Path("quote_id").write_text(quote_id)
+        asyncio.get_running_loop().call_later(1, os._exit, 9)
+
+    lnurl_data = {
+        "callback_url": "https://ln.test/cb",
+        "min_sendable": 1000,
+        "max_sendable": 10**12,
+    }
+    with (
+        patch(
+            "routstr.payment.lnurl.get_lnurl_data", AsyncMock(return_value=lnurl_data)
+        ),
+        patch("routstr.payment.lnurl.get_lnurl_invoice", _external_invoice),
+    ):
+        async with routstr_wallet.wallet_operation_guard():
+            await raw_send_to_lnurl(
+                wallet,
+                list(wallet.proofs),
+                "owner@ln.test",
+                "sat",
+                amount=PAYOUT,
+                on_melt_quote=die_soon,
+            )
+
+
+async def test_sweep_recovers_change_after_the_process_died_mid_melt(
+    tmp_path: Path,
+) -> None:
+    root = Path(__file__).resolve().parents[2]
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import asyncio, test_melt_change_recovery as t; "
+            "asyncio.run(t._dispatch_payout_and_die())",
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": f"{root}{os.pathsep}{root}/tests/e2e",
+            "DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path}/routstr.db",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == 9, child.stderr[-2000:]
+    quote_id = Path("quote_id").read_text()
+
+    for _ in range(20):
+        mint_quote = await _mint_melt_quote(quote_id)
+        if mint_quote["state"] == "PAID":
+            break
+        await asyncio.sleep(1)
+    signed_change = sum(int(item["amount"]) for item in mint_quote["change"])
+    assert signed_change > 0
+
+    # Nobody asks about this quote: the periodic sweep alone has to find it.
+    with patch("routstr.melt_change_sweep.MIN_RECORD_AGE_SECONDS", -1):
+        await recover_settled_melts()
+        await recover_settled_melts()
+
+    wallet = await routstr_wallet.get_wallet(MINT_URL, "sat", force_reload=True)
+    assert await _spendable(wallet) == signed_change
+    assert sum(proof.amount for proof in wallet.proofs) == signed_change
