@@ -35,18 +35,24 @@ PRICING_DIMENSIONS = ("speed", "inference_geo", "service_tier")
 BASELINE_VALUES = {
     "speed": {"standard"},
     "inference_geo": {"global", "not_available"},
-    "service_tier": {"auto", "default", "standard", "scale"},
+    "service_tier": {"auto", "default", "standard", "standard_only", "scale"},
 }
 
-# Published price floors: Anthropic fast mode 2x and US-only inference 1.1x;
-# priority service tier 2.5x (covering OpenAI up to 2.5x, Azure up to 2.5x,
-# Fireworks up to 2.0x, and Gemini 1.8x). The node is charged at least this
-# whenever the response reports the variant, so a missing, failed or lower
-# lookup must not bill below it.
+# OpenAI renamed the priority tier to "fast"; responses may report either.
+_SERVICE_TIER_ALIASES = {"fast": "priority"}
+
+# Published price floors: Anthropic fast mode 2x and US-only inference 1.1x.
+# The node is charged at least this whenever the response reports the variant,
+# so a missing, failed or lower lookup must not bill below it.
+#
+# ``service_tier`` differs per model (priority runs from 1.25x on Fireworks to
+# 2.5x on gpt-5.5), so its entries are only a floor for the reservation.
+# Settlement uses ``service_tier_multiplier``. Flex costs half or less of
+# standard, but is held and, without a known price, billed at the base rate.
 PUBLISHED_MULTIPLIERS: UsageMultipliers = {
     "speed": {"fast": 2.0},
     "inference_geo": {"us": 1.1},
-    "service_tier": {"priority": 2.5},
+    "service_tier": {"priority": 2.5, "flex": 1.0},
 }
 
 
@@ -71,10 +77,12 @@ def _is_valid_multiplier(rate: object) -> TypeGuard[int | float]:
     )
 
 
-def _normalize_dimension_value(value: object) -> str | None:
+def _normalize_dimension_value(value: object, field: str = "") -> str | None:
     if not isinstance(value, str):
         return None
     normalized = value.strip().lower()
+    if field == "service_tier":
+        normalized = _SERVICE_TIER_ALIASES.get(normalized, normalized)
     return normalized or None
 
 
@@ -82,7 +90,7 @@ def pricing_dimensions(usage_data: Mapping[str, object]) -> dict[str, str]:
     """Pick the price-relevant fields a response's usage reported."""
     dims: dict[str, str] = {}
     for field in PRICING_DIMENSIONS:
-        normalized = _normalize_dimension_value(usage_data.get(field))
+        normalized = _normalize_dimension_value(usage_data.get(field), field)
         if normalized is not None:
             dims[field] = normalized
     return dims
@@ -105,7 +113,9 @@ def response_pricing_dimensions(
 
     for envelope in (response_data, nested_response, nested_message):
         if isinstance(envelope, Mapping):
-            tier = _normalize_dimension_value(envelope.get("service_tier"))
+            tier = _normalize_dimension_value(
+                envelope.get("service_tier"), "service_tier"
+            )
             if tier is not None:
                 dims["service_tier"] = tier
 
@@ -125,7 +135,7 @@ def is_known_service_tier(
     multipliers: UsageMultipliers | None = None,
 ) -> bool:
     """True when ``value`` is a known baseline or priced ``service_tier``."""
-    normalized = _normalize_dimension_value(value)
+    normalized = _normalize_dimension_value(value, "service_tier")
     if normalized is None:
         return False
     if normalized in BASELINE_VALUES.get("service_tier", ()):
@@ -147,9 +157,9 @@ def sanitize_request_service_tier(
 ) -> bool:
     """Ensure forwarded requests never carry an unpriced ``service_tier``.
 
-    Baseline tiers (``auto``, ``default``, ``standard``, ``scale``) and priced
-    tiers (``priority`` or any model-configured tier with a valid multiplier)
-    are normalized to lowercase and forwarded. Any unknown, empty, or
+    Baseline tiers, ``flex`` and priced tiers (``priority``, its alias
+    ``fast``, or any model-configured tier with a valid multiplier) are
+    normalized and forwarded. Any unknown, empty, or
     non-string value is stripped so clients cannot trigger an unpriced
     upstream tier.
 
@@ -159,7 +169,7 @@ def sanitize_request_service_tier(
         return False
     raw = data["service_tier"]
     if is_known_service_tier(raw, multipliers):
-        normalized = _normalize_dimension_value(raw)
+        normalized = _normalize_dimension_value(raw, "service_tier")
         assert normalized is not None
         if raw != normalized:
             data["service_tier"] = normalized
@@ -190,7 +200,7 @@ def usage_multiplier(
         multipliers = {}
     factor = 1.0
     for field, value in dimensions.items():
-        normalized = _normalize_dimension_value(value)
+        normalized = _normalize_dimension_value(value, field)
         if normalized is None:
             continue
         if normalized in BASELINE_VALUES.get(field, ()):
@@ -215,3 +225,54 @@ def usage_multiplier(
             continue
         factor *= max(known)
     return factor
+
+
+def service_tier_multiplier(
+    multipliers: UsageMultipliers | None,
+    tier: str,
+    model_id: str = "",
+) -> float:
+    """What the served ``service_tier`` costs relative to the standard rate.
+
+    Order: the model's own multiplier, the model's tier rates in LiteLLM's cost
+    map, then the published default.
+    """
+    own = (multipliers or {}).get("service_tier", {}).get(tier)
+    if _is_valid_multiplier(own):
+        return float(own)
+    if tier == "priority" and "claude" in model_id.lower():
+        # Anthropic reports "priority" for prepaid committed capacity, which
+        # has no per-token surcharge.
+        return 1.0
+    if tier in ("priority", "flex"):
+        ratio = _litellm_tier_ratio(model_id, tier)
+        if ratio is not None:
+            return ratio
+    return usage_multiplier(None, {"service_tier": tier}, model_id)
+
+
+def _litellm_tier_ratio(model_id: str, tier: str) -> float | None:
+    """Largest tier-to-standard rate ratio LiteLLM lists for the model."""
+    from .models import litellm_cost_entry
+
+    entry = litellm_cost_entry(model_id) or {}
+    ratios = [
+        tier_rate / base_rate
+        for field in (
+            "input_cost_per_token",
+            "output_cost_per_token",
+            "cache_read_input_token_cost",
+        )
+        if _is_valid_multiplier(base_rate := entry.get(field))
+        and _is_valid_multiplier(tier_rate := entry.get(f"{field}_{tier}"))
+    ]
+    if not ratios:
+        return None
+    ratio = round(max(ratios), 6)
+    low, high = (
+        (1.0, PUBLISHED_MULTIPLIERS["service_tier"]["priority"])
+        if tier == "priority"
+        else (0.0, 1.0)
+    )
+    # The map has typos (gpt-5-nano priority at 50x); do not bill on those.
+    return ratio if low <= ratio <= high else None

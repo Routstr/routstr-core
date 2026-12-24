@@ -20,7 +20,11 @@ from .usage import (
     parse_token_count,
     usage_field_presence,
 )
-from .usage_multipliers import response_pricing_dimensions, usage_multiplier
+from .usage_multipliers import (
+    response_pricing_dimensions,
+    service_tier_multiplier,
+    usage_multiplier,
+)
 
 if TYPE_CHECKING:
     from .models import Model
@@ -713,11 +717,15 @@ def _get_pricing_rates(
         )
         source = "litellm"
 
-    multiplier = usage_multiplier(
-        model_obj.usage_multipliers if model_obj else None,
-        pricing_dimensions or {},
-        response_model,
-    )
+    dimensions = dict(pricing_dimensions or {})
+    service_tier = dimensions.pop("service_tier", None)
+    usage_multipliers = model_obj.usage_multipliers if model_obj else None
+    multiplier = usage_multiplier(usage_multipliers, dimensions, response_model)
+    if service_tier is not None:
+        served_model = model_obj and (model_obj.forwarded_model_id or model_obj.id)
+        multiplier *= service_tier_multiplier(
+            usage_multipliers, service_tier, served_model or response_model
+        )
     if multiplier != 1.0:
         mspp_1k, mspc_1k, mscr_1k, mscw_1k = (
             rate * multiplier for rate in (mspp_1k, mspc_1k, mscr_1k, mscw_1k)

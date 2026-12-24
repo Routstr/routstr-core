@@ -499,10 +499,12 @@ def _request_service_tier(
         return None
     raw = parsed.get("service_tier")
     multipliers = getattr(model_obj, "usage_multipliers", None)
-    if is_known_service_tier(raw, multipliers):
-        assert isinstance(raw, str)
-        return raw.strip().lower()
-    return None
+    if not is_known_service_tier(raw, multipliers):
+        return None
+    tier = pricing_dimensions(parsed).get("service_tier")
+    # An upstream that ignored ``flex`` charged the standard rate, so only a
+    # reported flex earns the discount.
+    return None if tier == "flex" else tier
 
 
 def _forwarded_request_dimensions(

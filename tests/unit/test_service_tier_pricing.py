@@ -25,14 +25,17 @@ from routstr.payment.usage_multipliers import (
     usage_multiplier,
 )
 from routstr.upstream.azure import AzureUpstreamProvider
-from routstr.upstream.base import BaseUpstreamProvider
+from routstr.upstream.base import (
+    BaseUpstreamProvider,
+    _billing_response_with_service_tier,
+)
 from routstr.upstream.fireworks import FireworksUpstreamProvider
 from routstr.upstream.gemini import GeminiUpstreamProvider
 from routstr.upstream.openai import OpenAIUpstreamProvider
 
 
 def _make_model(
-    model_id: str = "openai/gpt-5.4",
+    model_id: str = "openai/gpt-5.5",
     *,
     prompt: float = 0.001,
     completion: float = 0.002,
@@ -64,6 +67,7 @@ def _make_model(
             input_modalities=["text"],
             output_modalities=["text"],
             tokenizer="o200k_base",
+            instruct_type=None,
         ),
         pricing=pricing,
         sats_pricing=pricing,
@@ -88,7 +92,7 @@ def patched_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("tier", sorted(BASELINE_VALUES["service_tier"]))
 def test_baseline_service_tiers_have_unit_multiplier(tier: str) -> None:
-    assert tier in {"auto", "default", "standard", "scale"}
+    assert tier in {"auto", "default", "standard", "standard_only", "scale"}
     assert is_known_service_tier(tier) is True
     assert usage_multiplier(None, {"service_tier": tier}) == 1.0
 
@@ -124,8 +128,8 @@ def test_service_tier_composes_with_other_pricing_dimensions() -> None:
 
 
 @pytest.mark.parametrize("bad_rate", [0.0, -2.0, float("nan"), float("inf"), True])
-def test_invalid_model_multiplier_values_are_ignored(bad_rate: object) -> None:
-    multipliers = {"service_tier": {"custom": bad_rate}}  # type: ignore[dict-item]
+def test_invalid_model_multiplier_values_are_ignored(bad_rate: float) -> None:
+    multipliers = {"service_tier": {"custom": bad_rate}}
     assert is_known_service_tier("custom", multipliers) is False
     assert usage_multiplier(multipliers, {"service_tier": "custom"}, warn=False) == 1.0
 
@@ -182,7 +186,10 @@ def test_pricing_dimensions_trims_and_lowercases() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tier", ["auto", "default", "standard", "scale", "priority"])
+@pytest.mark.parametrize(
+    "tier",
+    ["auto", "default", "standard", "standard_only", "scale", "flex", "priority"],
+)
 def test_prepare_request_body_keeps_known_service_tiers(tier: str) -> None:
     provider = OpenAIUpstreamProvider(api_key="test-key")
     model = _make_model("openai/gpt-5.4")
@@ -222,7 +229,7 @@ def test_prepare_request_body_normalizes_mixed_case_priority() -> None:
 
 @pytest.mark.parametrize(
     "unknown_tier",
-    ["turbo", "dedicated", "enterprise", "flex", "", "   ", None, 123, {"id": "p"}],
+    ["turbo", "dedicated", "ultrafast", "", "   ", None, 123, {"id": "p"}],
 )
 @pytest.mark.parametrize(
     "provider",
@@ -255,7 +262,7 @@ def test_prepare_request_body_strips_unpriced_service_tier(
     assert "service_tier" not in data
 
 
-@pytest.mark.parametrize("unknown_tier", ["turbo", "flex", "", None, 42])
+@pytest.mark.parametrize("unknown_tier", ["turbo", "ultrafast", "", None, 42])
 def test_prepare_responses_request_body_strips_unpriced_service_tier(
     unknown_tier: object,
 ) -> None:
@@ -413,6 +420,103 @@ async def test_calculate_cost_prices_service_tier(
     result = await calculate_cost(response, max_cost=100_000, model_obj=model)
     assert isinstance(result, CostData)
     assert result.total_msats == expected_msats
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "tier", "expected_msats"),
+    [
+        # Priority costs a different multiple per model (LiteLLM cost map).
+        ("openai/gpt-5.5", "priority", 1250),
+        ("openai/gpt-5.4", "priority", 1000),
+        ("openai/gpt-4.1", "priority", 875),
+        # OpenAI renamed priority to fast; both spellings cost the same.
+        ("openai/gpt-5.4", "fast", 1000),
+        # An implausible cost-map entry falls back to the published multiplier.
+        ("openai/gpt-5-nano", "priority", 1250),
+        ("openai/unlisted-model", "priority", 1250),
+        ("openai/gpt-5.4", "flex", 260),
+        ("openai/unlisted-model", "flex", 500),
+        # Anthropic's Priority Tier is prepaid capacity, not a surcharge.
+        ("anthropic/claude-sonnet-4.5", "priority", 500),
+    ],
+)
+async def test_calculate_cost_uses_the_served_models_tier_price(
+    patched_pricing: None, model_id: str, tier: str, expected_msats: int
+) -> None:
+    model = _make_model(model_id)
+    result = await calculate_cost(
+        {
+            "model": model_id,
+            "service_tier": tier,
+            "usage": {"prompt_tokens": 300, "completion_tokens": 100},
+        },
+        max_cost=100_000,
+        model_obj=model,
+    )
+    assert isinstance(result, CostData)
+    assert result.total_msats == expected_msats
+
+
+@pytest.mark.asyncio
+async def test_calculate_cost_model_multiplier_beats_the_default(
+    patched_pricing: None,
+) -> None:
+    model = _make_model(usage_multipliers={"service_tier": {"priority": 1.5}})
+    result = await calculate_cost(
+        {
+            "model": model.id,
+            "service_tier": "priority",
+            "usage": {"prompt_tokens": 300, "completion_tokens": 100},
+        },
+        max_cost=100_000,
+        model_obj=model,
+    )
+    assert isinstance(result, CostData)
+    assert result.total_msats == 750
+
+
+@pytest.mark.asyncio
+async def test_reservation_covers_fast_and_never_discounts_flex(
+    patched_pricing: None,
+) -> None:
+    model = _make_model(usage_multipliers={"service_tier": {"flex": 0.5}})
+    holds = {
+        tier: await calculate_discounted_max_cost(
+            90_000,
+            {
+                "model": model.id,
+                "prompt": list(range(1_000)),
+                "max_tokens": 2_000,
+                "service_tier": tier,
+                "pad": "x" * (10 - len(tier)),
+            },
+            model,
+            path="v1/completions",
+        )
+        for tier in ("default", "flex", "fast", "priority")
+    }
+    assert holds["flex"] == holds["default"]
+    assert holds["fast"] == holds["priority"] == holds["default"] * 2.5
+
+
+def test_unreported_flex_is_not_discounted_but_unreported_priority_is_charged() -> None:
+    def tier_billed(requested: str) -> object:
+        return _billing_response_with_service_tier(
+            {"usage": {}},
+            request_body=json.dumps({"service_tier": requested}).encode(),
+        ).get("service_tier")
+
+    assert tier_billed("flex") is None
+    assert tier_billed("priority") == "priority"
+
+
+def test_fast_is_forwarded_as_priority() -> None:
+    body: dict[str, object] = {"service_tier": "fast"}
+    assert sanitize_request_service_tier(body) is True
+    assert body == {"service_tier": "priority"}
+    # Anthropic's ``speed`` is a different dimension and keeps its spelling.
+    assert pricing_dimensions({"speed": "fast"}) == {"speed": "fast"}
 
 
 @pytest.mark.asyncio

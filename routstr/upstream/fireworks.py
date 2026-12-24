@@ -11,6 +11,9 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _FIREWORKS_PREFIX = "fireworks/"
+# Fireworks lists priority at 1.25x or 1.5x standard depending on the model and
+# does not say which in its catalog, so bill the higher one.
+_PRIORITY_MULTIPLIER = 1.5
 _FIREWORKS_MODELS_PREFIX = "accounts/fireworks/models/"
 
 
@@ -141,6 +144,9 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
                     seen_model_ids.add(model.id)
                     slug = native_id.rsplit("/", 1)[-1]
                     model.alias_ids = [native_id, f"{_FIREWORKS_PREFIX}{slug}"]
+                    model.usage_multipliers = {
+                        "service_tier": {"priority": _PRIORITY_MULTIPLIER}
+                    }
                     found_models.append(model)
                 else:
                     not_found_models.append(native_id)
