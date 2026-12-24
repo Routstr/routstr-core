@@ -248,6 +248,7 @@ def create_model_mappings(
                         apply_provider_fee=True,
                         provider_fee=provider_fee,
                         provider_type=upstream.provider_type,
+                        discovered=model,
                     )
                 except Exception as exc:
                     # Stored pricing is JSON from whatever wrote the row, so

@@ -16,6 +16,7 @@ from .pricing_tiers import (
     PricingTier,
     allows_pricing_tiers_backfill,
     backfill_pricing_tiers,
+    rebase_pricing_tiers,
     scale_pricing_tiers,
 )
 from .rates import BILLABLE_PRICING_FIELDS, coerce_rate, is_usable_rate
@@ -454,8 +455,13 @@ def _build_model_from_row(
     provider_fee: float = 1.01,
     *,
     provider_type: str | None = None,
+    discovered: Model | None = None,
 ) -> Model:
-    """The deterministic USD view of a stored model row, before the sats conversion."""
+    """The deterministic USD view of a stored model row, before the sats conversion.
+
+    ``discovered`` is the provider's own listing of the model: a row has no
+    column for long-context tiers, so their steps come from there.
+    """
     architecture = json.loads(row.architecture)
     pricing = json.loads(row.pricing)
     per_request_limits = (
@@ -493,6 +499,10 @@ def _build_model_from_row(
         if allows_pricing_tiers_backfill(provider_type)
         else None
     )
+    if pricing_tiers is None and discovered is not None:
+        pricing_tiers = rebase_pricing_tiers(
+            discovered.pricing_tiers, discovered.pricing, parsed_pricing
+        )
 
     if apply_provider_fee:
         parsed_pricing = Pricing.parse_obj(
@@ -540,9 +550,14 @@ def _row_to_model(
     provider_fee: float = 1.01,
     *,
     provider_type: str | None = None,
+    discovered: Model | None = None,
 ) -> Model:
     model = _build_model_from_row(
-        row, apply_provider_fee, provider_fee, provider_type=provider_type
+        row,
+        apply_provider_fee,
+        provider_fee,
+        provider_type=provider_type,
+        discovered=discovered,
     )
 
     try:

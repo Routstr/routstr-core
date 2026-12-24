@@ -3,12 +3,15 @@ them, one up to it exactly as before."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from routstr.algorithm import create_model_mappings
+from routstr.core.db import ModelRow
 from routstr.core.settings import settings
 from routstr.payment.cost_calculation import CostData, calculate_cost
 from routstr.payment.models import Model, _update_model_sats_pricing
@@ -178,3 +181,69 @@ def test_a_rate_the_block_does_not_name_stays_the_base_one() -> None:
 def test_images_have_no_token_tiers() -> None:
     model = _parsed({"generation": {"usd": 0.1}, "extended": QWEN["extended"]}, "image")
     assert model.pricing_tiers is None
+
+
+def _overridden(
+    pricing: dict[str, Any], row_pricing: dict[str, float], fee: float = 1.0
+) -> Model:
+    """The model as the node serves it when an override row sets its price."""
+    provider = VeniceUpstreamProvider("k", provider_fee=fee)
+    provider.db_id = 1
+    provider._models_cache = [
+        provider._apply_provider_fee_to_model(_parsed(pricing)),
+    ]
+    row = ModelRow(
+        id="m",
+        name="m",
+        description="",
+        created=0,
+        context_length=1_000_000,
+        architecture=_parsed(pricing).architecture.json(),
+        pricing=json.dumps(row_pricing),
+        upstream_provider_id=1,
+        enabled=True,
+    )
+    with patch("routstr.payment.models.sats_usd_price", return_value=USD_PER_SAT):
+        _, _, unique = create_model_mappings(
+            upstreams=[provider],
+            overrides_by_key={("m", 1): (row, fee)},
+            disabled_model_keys=set(),
+        )
+    return unique["m"]
+
+
+HALF_QWEN = {
+    "prompt": 0.25 / 1_000_000,
+    "completion": 1.2 / 1_000_000,
+    "input_cache_read": 0.02 / 1_000_000,
+}
+
+
+@pytest.mark.parametrize("fee", [1.0, 1.37])
+async def test_an_override_price_steps_up_as_the_providers_does(fee: float) -> None:
+    model = _overridden(QWEN, HALF_QWEN, fee)
+    # 2.5, 12 and 0.2 msats a token, all three times as much past 256k.
+    cost = await _cost(model, 256_000, 1000, cached_tokens=1000)
+    assert cost == pytest.approx((255_000 * 2.5 + 1000 * 0.2 + 1000 * 12) * fee, abs=1)
+    cost = await _cost(model, 256_001, 1000, cached_tokens=1001)
+    assert cost == pytest.approx((255_000 * 7.5 + 1001 * 0.6 + 1000 * 36) * fee, abs=1)
+
+
+async def test_an_override_without_a_cache_rate_bills_the_tiers_input_rate() -> None:
+    row = {k: v for k, v in HALF_QWEN.items() if k != "input_cache_read"}
+    cost = await _cost(_overridden(QWEN, row), 300_000, 0, cached_tokens=300_000)
+    assert cost == pytest.approx(300_000 * 7.5, abs=1)
+
+
+@pytest.mark.parametrize("prompt", [0, 31_999, 256_000])
+async def test_an_override_costs_the_same_up_to_the_threshold(prompt: int) -> None:
+    flat = {k: v for k, v in QWEN.items() if k != "extended"}
+    for fee in (1.0, 1.01, 1.37):
+        tiered = _overridden(QWEN, HALF_QWEN, fee)
+        untiered = _overridden(flat, HALF_QWEN, fee)
+        assert tiered.pricing_tiers and untiered.pricing_tiers is None
+        assert tiered.sats_pricing == untiered.sats_pricing
+        details = {"cached_tokens": prompt // 3}
+        assert await _cost(tiered, prompt, 777, **details) == await _cost(
+            untiered, prompt, 777, **details
+        )

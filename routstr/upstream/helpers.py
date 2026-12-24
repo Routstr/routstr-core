@@ -128,6 +128,7 @@ async def get_all_models_with_overrides(
                     apply_provider_fee=True,
                     provider_fee=provider_fee,
                     provider_type=upstream.provider_type,
+                    discovered=model,
                 )
                 overridden.usage_multipliers = model.usage_multipliers
                 all_models[(model.id.lower(), provider_key)] = overridden
