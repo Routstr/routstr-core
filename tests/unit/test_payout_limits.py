@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
@@ -42,6 +43,14 @@ async def test_payout_limits_and_proof_refresh(
         patch(
             "routstr.wallet.db.user_liability_for_mint_and_unit",
             AsyncMock(return_value=liability),
+        ),
+        patch(
+            "routstr.wallet.db.get_routstr_fee",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    accumulated_msats=0, payout_in_progress_msats=0
+                )
+            ),
         ),
         patch("routstr.wallet.asyncio.sleep", sleep),
         patch("routstr.wallet.raw_send_to_lnurl", send),

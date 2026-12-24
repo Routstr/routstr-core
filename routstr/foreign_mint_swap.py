@@ -20,17 +20,46 @@ so a crash or timeout leaves a row the reconciler can finish or fail.
 """
 
 import asyncio
+import base64
 import fcntl
 import hashlib
+import json
 import os
 import re
+import secrets
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Awaitable, Callable
 
-from cashu.core.base import MeltQuote, MintQuote, Proof, Token, TokenV3, TokenV3Token
+from cashu.core.base import (
+    BlindedMessage,
+    BlindedSignature,
+    MeltQuote,
+    MintQuote,
+    MintQuoteState,
+    Proof,
+    Token,
+    TokenV3,
+    TokenV3Token,
+    WalletKeyset,
+)
+from cashu.core.crypto.secp import PrivateKey, PublicKey
+from cashu.core.helpers import calculate_number_of_blank_outputs
+from cashu.core.models import PostMeltQuoteResponse
+from cashu.core.nuts import nut20
+from cashu.wallet.crud import (
+    bump_secret_derivation,
+    get_bolt11_mint_quote,
+    get_bolt11_mint_quotes,
+    get_keysets,
+    get_proofs,
+    store_bolt11_mint_quote,
+    store_keyset,
+)
 from cashu.wallet.helpers import deserialize_token_from_string
+from cashu.wallet.utils import sanitize_url
+from cashu.wallet.v1_api import GET, LedgerAPI, async_set_httpx_client
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select, update
 
@@ -61,10 +90,12 @@ from .wallet import (
     _execute_bolt11_payment,
     _wallet_operation_depth,
     find_trusted_mint_with_funds,
+    foreign_wallet,
     get_proofs_per_mint_and_unit,
     get_supported_mint_units,
     get_wallet,
     preferred_trusted_mint,
+    remove_abandoned_foreign_wallets,
     resolve_trusted_source_mint,
     select_melt_inputs,
     wallet_operation_guard,
@@ -73,6 +104,8 @@ from .wallet import (
 logger = get_logger(__name__)
 
 RECONCILE_BATCH_LIMIT = 100
+# Slow mints must not keep new rows waiting behind a whole batch.
+RECONCILE_PASS_SECONDS = 60
 _UNITS = ("sat", "msat")
 
 _MINT_ERROR_CODE_RE = re.compile(r"\(Code: (\d+)\)")
@@ -125,12 +158,13 @@ def _assert_outside_wallet_guard(what: str) -> None:
 async def foreign_mint_lock(mint_url: str) -> AsyncGenerator[None, None]:
     """Serialize all work against one foreign mint across worker processes.
 
-    The foreign wallet's secret-derivation counter lives in the shared wallet
-    database, so two processes minting change on the same foreign mint would
-    collide. Bounded wait: a slot that does not free up within the foreign
-    budget is treated like an unreachable mint, not queued behind.
+    A request and the reconciler must not mint the same refund at once. Bounded
+    wait: a slot that does not free up within the foreign budget is treated like
+    an unreachable mint, not queued behind.
     """
     _assert_outside_wallet_guard("foreign_mint_lock")
+    if mint_cooldown_remaining(mint_url) > 0:
+        raise ForeignMintUnavailableError("Issuing mint is cooling down")
     digest = hashlib.sha256(mint_url.strip().lower().encode()).hexdigest()[:16]
     # Resolved at call time so tests that relocate the wallet lock move this too.
     path = (
@@ -262,6 +296,69 @@ async def _melt_change_token(
     return token, sum(proof.amount for proof in change)
 
 
+# The foreign mint chooses these values and they are stored per swap, so without
+# limits it could fill the database. 64 keys, the usual keyset, take 6 kB.
+_MAX_CHANGE_JOURNAL = 20_000
+_MAX_MINT_ID = 256
+_MAX_ERROR = 1_000
+
+
+def _check_quote_id(quote: MintQuote | MeltQuote) -> None:
+    if len(quote.quote) > _MAX_MINT_ID:
+        raise ForeignMintSwapError("Mint returned an oversized quote id")
+
+
+async def _change_journal(wallet: Wallet, fee_reserve: int) -> str | None:
+    """The outputs ``wallet.melt`` is about to send for unused fee reserve.
+
+    Its counter is not advanced, so the melt derives the same ones. They let the
+    reconciler return the change after this wallet and its seed are gone.
+    """
+    count = calculate_number_of_blank_outputs(fee_reserve)
+    output_secrets, rs, _ = await wallet.generate_n_secrets(count, skip_bump=True)
+    if not output_secrets:
+        return None
+    attempt = {
+        "keyset_id": wallet.keyset_id,
+        "outputs": [[0, s, r.to_hex()] for s, r in zip(output_secrets, rs)],
+    }
+    public_keys = wallet.keysets[wallet.keyset_id].public_keys
+    keys = {amount: key.format().hex() for amount, key in public_keys.items()}
+    journal = json.dumps({"attempts": [attempt], "public_keys": keys})
+    if len(journal) > _MAX_CHANGE_JOURNAL:
+        logger.warning(
+            "Foreign keyset too large to journal; change is not recoverable",
+            extra={"mint_url": wallet.url, "keys": len(keys)},
+        )
+        return None
+    return journal
+
+
+async def _recover_change(
+    swap: CashuSwap, wallet: Wallet, quote: PostMeltQuoteResponse
+) -> str | None:
+    """Unblind the change of a melt whose answer was lost, without the mint."""
+    if not quote.change or swap.mint_outputs is None:
+        return None
+    journal = json.loads(swap.mint_outputs)
+    attempt = journal["attempts"][0]
+    wallet.keysets[attempt["keyset_id"]] = WalletKeyset(
+        id=attempt["keyset_id"],
+        unit=swap.source_unit,
+        public_keys={
+            int(amount): PublicKey(bytes.fromhex(key))
+            for amount, key in journal["public_keys"].items()
+        },
+        mint_url=wallet.url,
+    )
+    _, output_secrets, rs = _blind(wallet, attempt)
+    change = await _unblind(wallet, quote.change, output_secrets, rs)
+    return TokenV3(
+        token=[TokenV3Token(mint=swap.source_mint, proofs=change)],
+        _unit=swap.source_unit,
+    ).serialize()
+
+
 # --- journal ----------------------------------------------------------------
 
 
@@ -273,6 +370,11 @@ async def _save(swap: CashuSwap) -> None:
 
 async def _update(swap: CashuSwap, **values: Any) -> None:
     values.setdefault("updated_at", int(time.time()))
+    if values.get("error"):
+        values["error"] = values["error"][:_MAX_ERROR]
+    if values.get("status") == "failed":
+        # Nothing was paid, so no output will ever be signed.
+        values.setdefault("mint_outputs", None)
     async with db.create_session() as session:
         await session.exec(  # type: ignore[call-overload]
             update(CashuSwap).where(col(CashuSwap.id) == swap.id).values(**values)
@@ -388,9 +490,35 @@ def _raise_for_prior_swap(prior: CashuSwap) -> None:
 # --- inbound: foreign token -> trusted mint -> API key credit -------------
 
 
+async def _fetch_foreign_keysets(wallet: Wallet, needed: set[str]) -> None:
+    """Load the active keysets and those in ``needed`` (full or short ids).
+
+    ``Wallet.load_mint_keysets`` makes one request per retired keyset, which an
+    empty throwaway wallet would repeat for every operation.
+    """
+    listed = {
+        keyset.id: keyset
+        for keyset in await wallet._get_keysets()
+        if len(keyset.id) <= _MAX_MINT_ID
+    }
+    loaded = {keyset.id: keyset for keyset in await wallet._get_keys()}
+    for keyset_id in listed:
+        if keyset_id not in loaded and keyset_id.startswith(tuple(needed)):
+            loaded[keyset_id] = await wallet._get_keyset(keyset_id)
+    for keyset_id, keyset in loaded.items():
+        if keyset_id not in listed or keyset.unit != wallet.unit:
+            continue
+        keyset.active = listed[keyset_id].active
+        keyset.input_fee_ppk = listed[keyset_id].input_fee_ppk or 0
+        await store_keyset(keyset=keyset, db=wallet.db)
+        wallet.keysets[keyset_id] = keyset
+
+
 async def _load_foreign_proofs(wallet: Wallet, token_obj: Token) -> list[Proof]:
     await run_foreign_mint_operation(
-        wallet.load_mint_keysets, mint_url=token_obj.mint, op_name="swap_load_keysets"
+        lambda: _fetch_foreign_keysets(wallet, {p.id for p in token_obj.proofs}),
+        mint_url=token_obj.mint,
+        op_name="swap_load_keysets",
     )
     try:
         await wallet.activate_keyset()
@@ -428,6 +556,7 @@ async def _quote_pair(
         mint_url=source_mint,
         op_name="swap_melt_quote",
     )
+    _check_quote_id(melt_quote)
     return mint_quote, melt_quote
 
 
@@ -512,7 +641,10 @@ async def swap_in_and_credit(
 
     source_amount = int(token_obj.amount)
     swap: CashuSwap
-    async with foreign_mint_lock(source_mint):
+    async with (
+        foreign_mint_lock(source_mint),
+        foreign_wallet(source_mint, source_unit) as source_wallet,
+    ):
         # The first check fails fast. This second check closes the in-process
         # race for requests that were already waiting on the per-mint lock;
         # the unique token hash below closes it across worker processes.
@@ -522,7 +654,6 @@ async def swap_in_and_credit(
                 return await _replay_prior_credit(prior, key)
             _raise_for_prior_swap(prior)
 
-        source_wallet = await get_wallet(source_mint, source_unit, load=False)
         proofs = await _load_foreign_proofs(source_wallet, token_obj)
         input_fees = source_wallet.get_fees_for_proofs(proofs)
         dest_wallet = await get_wallet(dest_mint, dest_unit, load_proofs=False)
@@ -574,6 +705,7 @@ async def swap_in_and_credit(
             input_fees=input_fees,
             mint_quote_id=mint_quote.quote,
             melt_quote_id=melt_quote.quote,
+            mint_outputs=await _change_journal(source_wallet, melt_quote.fee_reserve),
         )
         try:
             await _save(swap)
@@ -650,7 +782,13 @@ async def swap_in_and_credit(
             mint_url=source_mint,
             unit=source_unit,
         )
-        await _update(swap, status="melted", change_token=change_token, error=None)
+        await _update(
+            swap,
+            status="melted",
+            change_token=change_token,
+            mint_outputs=None,
+            error=None,
+        )
         if change_token:
             logger.info(
                 "Cross-mint swap stored melt change",
@@ -678,7 +816,6 @@ async def _mint_with_recovery(
     quote_id: str,
     *,
     mint_url: str,
-    foreign: bool,
 ) -> list[Proof]:
     """Mint for a paid quote; recover proofs the mint already signed once.
 
@@ -709,10 +846,6 @@ async def _mint_with_recovery(
         return await wallet.mint(amount, quote_id=quote_id)
 
     try:
-        if foreign:
-            return await run_foreign_mint_operation(
-                do_mint, mint_url=mint_url, op_name="swap_mint_foreign"
-            )
         return await run_mint_operation(
             do_mint,
             op_name="swap_mint_on_destination",
@@ -773,7 +906,6 @@ async def _finish_swap_in(
                     swap.destination_amount,
                     str(swap.mint_quote_id),
                     mint_url=swap.destination_mint,
-                    foreign=False,
                 )
             except TokenConsumedError as error:
                 await _update(swap, error=str(error))
@@ -810,7 +942,13 @@ async def _finish_swap_in(
                 async with db.create_session() as own_session:
                     own_key = await own_session.get(ApiKey, swap.api_key_hashed_key)
                     if own_key is None:
-                        await _update(swap, status="failed", error="api key missing")
+                        # Possibly paid, so keep the secrets for manual recovery.
+                        await _update(
+                            swap,
+                            status="failed",
+                            error="api key missing",
+                            mint_outputs=swap.mint_outputs,
+                        )
                         logger.critical(
                             "Swapped funds have no API key to credit",
                             extra={
@@ -897,10 +1035,12 @@ async def swap_out_for_refund(
     except BlockedDestinationError as error:
         raise ForeignMintSwapError(str(error)) from error
 
-    async with foreign_mint_lock(destination_mint):
-        dest_wallet = await get_wallet(destination_mint, unit, load=False)
+    async with (
+        foreign_mint_lock(destination_mint),
+        foreign_wallet(destination_mint, unit) as dest_wallet,
+    ):
         await run_foreign_mint_operation(
-            dest_wallet.load_mint_keysets,
+            lambda: _fetch_foreign_keysets(dest_wallet, set()),
             mint_url=destination_mint,
             op_name="refund_swap_load_keysets",
         )
@@ -926,6 +1066,7 @@ async def swap_out_for_refund(
                 mint_url=destination_mint,
                 op_name="refund_swap_request_mint",
             )
+            _check_quote_id(mint_quote)
             melt_quote = await run_mint_operation(
                 lambda: source_wallet.melt_quote(mint_quote.request),
                 op_name="refund_swap_melt_quote",
@@ -982,6 +1123,7 @@ async def swap_out_for_refund(
             input_fees=input_fees,
             mint_quote_id=mint_quote.quote,
             melt_quote_id=melt_quote.quote,
+            mint_outputs=_new_refund_journal(dest_wallet, net, mint_quote.privkey),
         )
         await _save(swap)
         await refund_module.record_quote(refund, melt_quote.quote, source_mint)
@@ -1044,20 +1186,301 @@ async def swap_out_for_refund(
     return settled
 
 
+# The foreign wallet is thrown away, so everything needed to mint the refund, or
+# to ask for its signatures again, is journaled before the Lightning payment.
+
+_LEGACY_RESTORE_OUTPUTS = 100
+_RESTORE_BATCH = 100
+# Each entry needs the mint to retire a keyset and still refuse the refund.
+_MAX_REFUND_ATTEMPTS = 10
+
+
+def _new_refund_attempt(wallet: Wallet, amount: int) -> dict[str, Any]:
+    """Outputs with random secrets: nothing the mint sees derives from a seed."""
+    return {
+        "keyset_id": wallet.keyset_id,
+        "outputs": [
+            [value, secrets.token_hex(32), PrivateKey().to_hex()]
+            for value in wallet.split_wallet_state(amount)
+        ],
+    }
+
+
+def _new_refund_journal(wallet: Wallet, amount: int, privkey: str | None) -> str:
+    return json.dumps(
+        {"privkey": privkey, "attempts": [_new_refund_attempt(wallet, amount)]}
+    )
+
+
+def _blind(
+    wallet: Wallet, attempt: dict[str, Any]
+) -> tuple[list[BlindedMessage], list[str], list[PrivateKey]]:
+    amounts, output_secrets, factors = zip(*attempt["outputs"])
+    outputs, rs = wallet._construct_outputs(
+        list(amounts),
+        list(output_secrets),
+        [PrivateKey(bytes.fromhex(factor)) for factor in factors],
+        keyset_id=attempt["keyset_id"],
+    )
+    return outputs, list(output_secrets), rs
+
+
+async def _unblind(
+    wallet: Wallet,
+    signatures: list[BlindedSignature],
+    output_secrets: list[str],
+    rs: list[PrivateKey],
+) -> list[Proof]:
+    # For an unknown keyset cashu would query the mint here, outside any timeout.
+    if any(signature.id not in wallet.keysets for signature in signatures):
+        raise ForeignMintSwapError("Mint signed with an unknown keyset")
+    return await wallet._construct_proofs(
+        signatures, output_secrets, rs, ["custom"] * len(signatures)
+    )
+
+
+async def _restore_refund(
+    wallet: Wallet, attempts: list[dict[str, Any]], swap: CashuSwap
+) -> list[Proof] | None:
+    """Fetch the signatures of an attempt whose answer was lost, if there was one."""
+    blinded = [_blind(wallet, attempt) for attempt in attempts]
+    pending = [output for outputs, _, _ in blinded for output in outputs]
+    by_output: dict[str, BlindedSignature] = {}
+    while pending:
+        # Mints limit how many outputs one request may carry.
+        batch, pending = pending[:_RESTORE_BATCH], pending[_RESTORE_BATCH:]
+        signed, signatures = await run_foreign_mint_operation(
+            lambda: LedgerAPI.restore_promises(wallet, batch),
+            mint_url=swap.destination_mint,
+            op_name="refund_swap_restore",
+        )
+        by_output.update(
+            (output.B_, signature) for output, signature in zip(signed, signatures)
+        )
+    for attempt, (outputs, output_secrets, rs) in reversed(
+        list(zip(attempts, blinded))
+    ):
+        found = [
+            (by_output[output.B_], secret, r)
+            for output, secret, r in zip(outputs, output_secrets, rs)
+            if output.B_ in by_output
+        ]
+        if sum(signature.amount for signature, _, _ in found) != (
+            swap.destination_amount
+        ):
+            continue
+        if attempt.get("legacy"):
+            # Another old refund to this mint must not find these outputs again.
+            trusted = await get_wallet(swap.source_mint, swap.source_unit)
+            await bump_secret_derivation(
+                db=trusted.db,
+                keyset_id=attempt["keyset_id"],
+                by=_LEGACY_RESTORE_OUTPUTS,
+            )
+        return await _unblind(
+            wallet,
+            [signature for signature, _, _ in found],
+            [secret for _, secret, _ in found],
+            [r for _, _, r in found],
+        )
+    return None
+
+
+def _quote_already_issued(error: BaseException) -> bool:
+    message = str(error).lower()
+    return "(code: 20002)" in message or "already issued" in message
+
+
+async def _mint_refund(swap: CashuSwap, wallet: Wallet) -> list[Proof]:
+    """Mint the paid quote; callers hold the mint's lock and a current ``swap``."""
+    journal = json.loads(str(swap.mint_outputs))
+    attempts = journal["attempts"]
+    quote_id = str(swap.mint_quote_id)
+    if journal["privkey"] and not await get_bolt11_mint_quote(
+        db=wallet.db, quote=quote_id
+    ):
+        # The signature fallback for older mints reads the key from here.
+        await store_bolt11_mint_quote(
+            db=wallet.db,
+            quote=MintQuote(
+                quote=quote_id,
+                method="bolt11",
+                request="",
+                checking_id="",
+                unit=swap.destination_unit,
+                amount=swap.destination_amount,
+                state=MintQuoteState.paid,
+                mint=wallet.url,
+                privkey=journal["privkey"],
+            ),
+        )
+
+    async def mint() -> list[Proof]:
+        outputs, output_secrets, rs = _blind(wallet, attempts[-1])
+        signature = (
+            nut20.sign_mint_quote(quote_id, outputs, journal["privkey"])
+            if journal["privkey"]
+            else None
+        )
+        # Not Wallet.mint: it would sign outputs that are not journaled.
+        signatures = await run_foreign_mint_operation(
+            lambda: LedgerAPI.mint(wallet, outputs, quote_id, signature),
+            mint_url=swap.destination_mint,
+            op_name="refund_swap_mint",
+        )
+        if (
+            len(signatures) != len(outputs)
+            or sum(signature.amount for signature in signatures)
+            != swap.destination_amount
+        ):
+            raise ForeignMintSwapError("Refund mint signed a different amount")
+        return await _unblind(wallet, signatures, output_secrets, rs)
+
+    try:
+        return await mint()
+    except (ForeignMintBusyError, ForeignMintUnavailableError):
+        raise
+    except Exception as error:
+        # Old outputs could be another refund's, so only when this quote is spent.
+        candidates = [
+            attempt
+            for attempt in attempts
+            if not attempt.get("legacy") or _quote_already_issued(error)
+        ]
+        keyset = wallet.keysets.get(attempts[-1]["keyset_id"])
+        retired = keyset is None or not keyset.active
+        try:
+            restored = await _restore_refund(wallet, candidates, swap)
+        except (ForeignMintBusyError, ForeignMintUnavailableError):
+            raise
+        except Exception as restore_error:
+            if not retired:
+                raise error from restore_error
+            restored = None  # the mint may not support restoring (NUT-09)
+        if restored is not None:
+            logger.warning(
+                "Refund outputs were already signed; restored them",
+                extra={"swap_id": swap.id, "mint_url": swap.destination_mint},
+            )
+            return restored
+        own_attempts = [a for a in attempts if not a.get("legacy")]
+        if (
+            not retired
+            or len(own_attempts) >= _MAX_REFUND_ATTEMPTS
+            or not any(keyset.active for keyset in wallet.keysets.values())
+        ):
+            raise
+        logger.warning(
+            "Refund keyset was retired before minting; using the active one",
+            extra={"swap_id": swap.id, "error": str(error)},
+        )
+        # A quote is issued once, so a new attempt cannot double an older one.
+        # Older attempts stay journaled in case the mint did sign one.
+        attempts.append(_new_refund_attempt(wallet, swap.destination_amount))
+        await _update(swap, mint_outputs=json.dumps(journal))
+        return await mint()
+
+
+def _derivation_index(keyset_id: str) -> int:
+    """The BIP32 child index cashu reduces a keyset id to (NUT-13)."""
+    try:
+        raw = bytes.fromhex(keyset_id)
+    except ValueError:
+        raw = base64.b64decode(keyset_id, altchars=b"-_")
+    return int.from_bytes(raw, "big") % (2**31 - 1)
+
+
+async def _legacy_keysets(swap: CashuSwap) -> list[WalletKeyset]:
+    """The refund mint's keysets in the shared database, where old refunds began.
+
+    Keysets that share a derivation path with another mint's are left out,
+    because their secrets could be those of trusted proofs.
+    """
+    trusted = await get_wallet(swap.source_mint, swap.source_unit)
+    mint_url = sanitize_url(swap.destination_mint)
+    keysets = await get_keysets(db=trusted.db, exclude_deleted=False)
+    other_indexes = {
+        _derivation_index(keyset.id)
+        for keyset in keysets
+        if keyset.mint_url != mint_url
+    }
+    return [
+        keyset
+        for keyset in keysets
+        if keyset.mint_url == mint_url
+        and _derivation_index(keyset.id) not in other_indexes
+    ]
+
+
+async def _load_legacy_refund(
+    swap: CashuSwap, dest_wallet: Wallet
+) -> list[Proof] | None:
+    """Journal a refund that a release without ``mint_outputs`` started.
+
+    Those releases minted with the trusted wallet's seed. The mint may already
+    have signed the next outputs of that seed, so they are journaled to be
+    restored; they are never offered for signing, and the seed never leaves the
+    trusted wallet. Returns the proofs if the old release had stored them before
+    it stopped.
+    """
+    trusted = await get_wallet(swap.source_mint, swap.source_unit)
+    old_keysets = [
+        keyset.id
+        for keyset in await _legacy_keysets(swap)
+        if keyset.id in dest_wallet.keysets
+    ]
+    quote_id = str(swap.mint_quote_id)
+    proofs = [
+        proof
+        for proof in await get_proofs(db=trusted.db, mint_id=quote_id)
+        if proof.id in old_keysets
+    ]
+    if proofs and sum(proof.amount for proof in proofs) == swap.destination_amount:
+        # They become the user's; the node must not spend them if it ever trusts
+        # this mint.
+        await trusted.set_reserved_for_send(proofs, reserved=True)
+        return proofs
+
+    # By mint as well: the quote id alone was chosen by the foreign mint.
+    quotes = await get_bolt11_mint_quotes(
+        db=trusted.db, mint=sanitize_url(swap.destination_mint)
+    )
+    quote = next((quote for quote in quotes if quote.quote == quote_id), None)
+    if quote is None:
+        raise SwapPendingError("The refund's mint quote is not in the wallet database")
+    attempts = []
+    for keyset_id in old_keysets:
+        counter = await bump_secret_derivation(
+            db=trusted.db, keyset_id=keyset_id, by=0, skip=True
+        )
+        old_secrets, rs, _ = await trusted.generate_secrets_from_to(
+            counter, counter + _LEGACY_RESTORE_OUTPUTS - 1, keyset_id
+        )
+        attempts.append(
+            {
+                "keyset_id": keyset_id,
+                "legacy": True,
+                "outputs": [[1, s, r.to_hex()] for s, r in zip(old_secrets, rs)],
+            }
+        )
+    attempts.append(_new_refund_attempt(dest_wallet, swap.destination_amount))
+    await _update(
+        swap, mint_outputs=json.dumps({"privkey": quote.privkey, "attempts": attempts})
+    )
+    return None
+
+
 async def _issue_refund_token(swap: CashuSwap, dest_wallet: Wallet) -> str:
     """Mint the paid quote on the user's mint and hand the proofs over as a token."""
-    new_proofs = await _mint_with_recovery(
-        dest_wallet,
-        swap.destination_amount,
-        str(swap.mint_quote_id),
-        mint_url=swap.destination_mint,
-        foreign=True,
-    )
+    proofs = None
+    if swap.mint_outputs is None:
+        proofs = await _load_legacy_refund(swap, dest_wallet)
+    if proofs is None:
+        proofs = await _mint_refund(swap, dest_wallet)
     token = await dest_wallet.serialize_proofs(
-        new_proofs, include_dleq=False, legacy=False, memo=None
+        proofs, include_dleq=False, legacy=False, memo=None
     )
-    await dest_wallet.set_reserved_for_send(new_proofs, reserved=True)
-    await _update(swap, status="issued", token=token, error=None)
+    await _update(swap, status="issued", token=token, mint_outputs=None, error=None)
     return token
 
 
@@ -1080,25 +1503,54 @@ async def _lease(swap_id: str, now: int, cutoff: int) -> bool:
         return bool(result.rowcount)
 
 
-async def _source_melt_state(swap: CashuSwap) -> str:
-    """Ask the foreign mint what became of an inbound swap's melt."""
-    async with foreign_mint_lock(swap.source_mint):
-        wallet = await get_wallet(swap.source_mint, swap.source_unit, load=False)
+@async_set_httpx_client  # type: ignore[misc]
+async def _fetch_melt_quote(wallet: Wallet, quote_id: str) -> PostMeltQuoteResponse:
+    """Like ``LedgerAPI.get_melt_quote``, which first loads keysets and mint info."""
+    response = await wallet._request(GET, f"melt/quote/bolt11/{quote_id}")
+    wallet.raise_on_error_request(response)
+    return PostMeltQuoteResponse.model_validate(response.json())
+
+
+async def _source_melt_state(swap: CashuSwap) -> tuple[str, str | None]:
+    """Ask the foreign mint what became of an inbound melt, and for its change."""
+    async with (
+        foreign_mint_lock(swap.source_mint),
+        foreign_wallet(swap.source_mint, swap.source_unit) as wallet,
+    ):
         quote = await run_foreign_mint_operation(
-            lambda: wallet.get_melt_quote(str(swap.melt_quote_id)),
+            lambda: _fetch_melt_quote(wallet, str(swap.melt_quote_id)),
             mint_url=swap.source_mint,
             op_name="swap_reconcile_melt_quote",
         )
-    return _state_name(quote) if quote is not None else "unknown"
+        state = _state_name(quote)
+        if state != "paid":
+            return state, None
+        try:
+            return state, await _recover_change(swap, wallet, quote)
+        except Exception as error:
+            # The credit must not wait for it; its outputs stay journaled.
+            logger.warning(
+                "Could not recover the change of an inbound swap",
+                extra={"swap_id": swap.id, "error": str(error)},
+            )
+            return state, None
 
 
 async def _reconcile_in(swap: CashuSwap, now: int) -> None:
     if swap.status in ("melting", "ambiguous"):
         if swap.updated_at > now - settings.refund_claim_timeout_seconds:
             return
-        state = await _source_melt_state(swap)
+        state, change_token = await _source_melt_state(swap)
         if state == "paid":
-            await _update(swap, status="melted", error=None)
+            if not await _transition_status(
+                swap,
+                swap.status,
+                "melted",
+                change_token=change_token,
+                mint_outputs=None if change_token else swap.mint_outputs,
+                error=None,
+            ):
+                return  # the request moved on while the mint was asked
         elif state == "unpaid":
             # The mint says it never paid, so the sender still holds the proofs.
             await _update(
@@ -1130,7 +1582,13 @@ async def _reconcile_out(swap: CashuSwap, now: int) -> None:
     async with db.create_session() as session:
         refund = await session.get(Refund, swap.refund_id)
     if refund is None:
-        await _update(swap, status="failed", error="refund claim missing")
+        # Possibly paid, so keep the secrets for manual recovery.
+        await _update(
+            swap,
+            status="failed",
+            error="refund claim missing",
+            mint_outputs=swap.mint_outputs,
+        )
         return
 
     if swap.status in ("melting", "ambiguous"):
@@ -1141,7 +1599,8 @@ async def _reconcile_out(swap: CashuSwap, now: int) -> None:
                 swap.source_mint, swap.source_unit, str(swap.melt_quote_id)
             )
         if state == "paid":
-            await _update(swap, status="melted", error=None)
+            if not await _transition_status(swap, swap.status, "melted", error=None):
+                return  # the request moved on while the mint was asked
         elif state == "unpaid":
             await _update(swap, status="failed", error="melt unpaid at the mint")
             async with db.create_session() as session:
@@ -1155,16 +1614,37 @@ async def _reconcile_out(swap: CashuSwap, now: int) -> None:
             return
 
     if swap.status == "melted":
-        async with foreign_mint_lock(swap.destination_mint):
-            dest_wallet = await get_wallet(
-                swap.destination_mint, swap.destination_unit, load=False
+        async with (
+            foreign_mint_lock(swap.destination_mint),
+            foreign_wallet(swap.destination_mint, swap.destination_unit) as dest_wallet,
+        ):
+            stored = await _load_swap(swap.id)
+            if stored is None or stored.status != "melted":
+                # The request finished while this waited for the lock.
+                return
+            # Another worker may have extended the journal since the batch was read.
+            swap.mint_outputs = stored.mint_outputs
+            attempts = (
+                json.loads(swap.mint_outputs)["attempts"] if swap.mint_outputs else []
             )
+            if not attempts or any(attempt.get("legacy") for attempt in attempts):
+                # Known keys: a mint may have retired too many to ask for in time.
+                for keyset in await _legacy_keysets(swap):
+                    keyset.active = False  # until the mint lists it as active
+                    dest_wallet.keysets[keyset.id] = keyset
+            needed = {attempt["keyset_id"] for attempt in attempts}
+            needed -= dest_wallet.keysets.keys()
             await run_foreign_mint_operation(
-                dest_wallet.load_mint_keysets,
+                lambda: _fetch_foreign_keysets(dest_wallet, needed),
                 mint_url=swap.destination_mint,
                 op_name="refund_swap_reconcile_keysets",
             )
-            await dest_wallet.activate_keyset()
+            try:
+                await dest_wallet.activate_keyset()
+            except Exception:
+                # Signatures already given can be restored without an active keyset.
+                if swap.mint_outputs is None:
+                    raise
             await _issue_refund_token(swap, dest_wallet)
 
     if swap.status == "issued":
@@ -1179,8 +1659,12 @@ async def _reconcile_out(swap: CashuSwap, now: int) -> None:
         await _update(swap, status="settled", error=None)
 
 
-async def reconcile_swaps_once() -> None:
-    """Finish or fail swap rows whose request died before a final state."""
+async def reconcile_swaps_once() -> bool:
+    """Finish or fail swap rows whose request died before a final state.
+
+    Returns whether the pass ran out of time before it reached every row.
+    """
+    await asyncio.to_thread(remove_abandoned_foreign_wallets)
     now = int(time.time())
     cutoff = now - settings.refund_claim_timeout_seconds
     async with db.create_session() as session:
@@ -1207,8 +1691,13 @@ async def reconcile_swaps_once() -> None:
         )
         stale = list(result.all())
 
+    deadline = time.monotonic() + RECONCILE_PASS_SECONDS
     for swap in stale:
-        if not await _lease(swap.id, now, cutoff):
+        if time.monotonic() > deadline:
+            # Rows not reached are first in the next pass, after any new ones.
+            return True
+        # Stamped per row: late rows of a slow pass must not look expired.
+        if not await _lease(swap.id, int(time.time()), cutoff):
             continue
         try:
             if swap.direction == "in":
@@ -1231,13 +1720,16 @@ async def reconcile_swaps_once() -> None:
             # which the batch orders by, so it rotates behind newer rows.
             if swap.status not in SWAP_OPEN_STATUSES:
                 await _update(swap, claimed_at=None, updated_at=swap.updated_at)
+    return False
 
 
 async def periodic_swap_reconcile() -> None:
+    more = False
     while True:
-        await asyncio.sleep(settings.swap_reconcile_interval_seconds)
+        await asyncio.sleep(1 if more else settings.swap_reconcile_interval_seconds)
+        more = False
         try:
-            await reconcile_swaps_once()
+            more = await reconcile_swaps_once()
         except asyncio.CancelledError:
             raise
         except Exception as error:

@@ -2,8 +2,32 @@
 
 ## Unreleased
 
+- Security: a top-up token from an untrusted mint could name a keyset id of a
+  trusted mint and release refund proofs already handed out, so a later refund
+  paid another user with spent ecash. Untrusted mints now get a throwaway wallet
+  with its own seed, deleted when the operation ends. What a refund to such a
+  mint needs is journaled in `cashu_swaps.mint_outputs` (new column) before the
+  payment, so it survives a crash. Refunds in progress during the upgrade finish
+  without giving the trusted wallet's seed to the foreign wallet. Unused fee
+  reserve of a top-up whose melt answer was lost is now recovered as well.
+- Enforce and credit `max_completion_tokens` on chat upstreams that read only
+  `max_tokens` (Together, generic, DeepSeek, Ollama and others). The cap used to
+  be forwarded under a name they may ignore, so the node held the model's whole
+  completion envelope. It is now sent as `max_tokens`, and the hold covers the
+  prompt plus the capped completion. OpenAI reasoning models keep the original
+  field, and a model that rejects `max_tokens` gets it back on a retry and from
+  then on.
 - Try the next eligible provider when an upstream returns HTTP 402. A caller's
   own insufficient balance still stops the request.
+- Reserve the whole platform fee still owed, accrued plus any payout awaiting
+  reconciliation, when sizing the operator payout, and count it against the
+  global owner bound for every mint, not only the primary mint's. A payout
+  from a secondary mint could otherwise shrink the global surplus the capped
+  fee payout draws on, and a fee melt restored as unpaid found its surplus
+  already paid out. The fee payout itself does not reserve its own amount. The
+  fee owed stays held until the primary mint's own surplus can pay it, and
+  while a fee melt awaits reconciliation the operator payout may be held back
+  by up to that amount.
 - Bill long-context requests at the provider's long-context rate on direct
   Anthropic, Gemini, OpenAI, Azure and xAI upstreams. Once total prompt tokens
   (`input + cache_read + cache_write`) cross a model's threshold (100k, 128k,

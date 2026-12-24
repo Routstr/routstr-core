@@ -1,23 +1,13 @@
 import json
 from typing import TYPE_CHECKING
 
-from litellm.llms.openai.chat.gpt_5_transformation import OpenAIGPT5Config
-from litellm.llms.openai.chat.o_series_transformation import OpenAIOSeriesConfig
-
 from ..payment.models import Model, async_fetch_openrouter_models
 from .base import BaseUpstreamProvider
+from .completion_cap import rejects_max_tokens
 from .image_catalog import attach_image_books, openai_image_book
 
 if TYPE_CHECKING:
     from ..core.db import UpstreamProviderRow
-
-_O_SERIES = OpenAIOSeriesConfig()
-
-
-def _rejects_max_tokens(model: str) -> bool:
-    return OpenAIGPT5Config.is_model_gpt_5_model(
-        model
-    ) or _O_SERIES.is_model_o_series_model(model)
 
 
 class OpenAIUpstreamProvider(BaseUpstreamProvider):
@@ -78,7 +68,7 @@ class OpenAIUpstreamProvider(BaseUpstreamProvider):
             and "messages" in data
             and "max_tokens" in data
             and "max_completion_tokens" not in data
-            and _rejects_max_tokens(self.transform_model_name(model_obj.id))
+            and rejects_max_tokens(self.transform_model_name(model_obj.id))
         ):
             data["max_completion_tokens"] = data.pop("max_tokens")
             return json.dumps(data).encode()

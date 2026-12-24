@@ -2,6 +2,7 @@
 leave a journal row for every Lightning leg they dispatch."""
 
 import asyncio
+import json
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -127,7 +128,10 @@ class _ForeignWallet:
             return_value=SimpleNamespace(state=MeltQuoteState.paid)
         )
         self.request_mint = AsyncMock(side_effect=self._request_mint)
-        self.mint = AsyncMock(side_effect=self._mint)
+        self.keyset_id = "k"
+        self.generate_n_secrets = AsyncMock(return_value=([], [], []))
+        self.split_wallet_state = Mock(side_effect=lambda amount: [amount])
+        self.mint_refund = AsyncMock(side_effect=self._mint_refund)
         self.serialize_proofs = AsyncMock(return_value="cashuBrefund")
         self.set_reserved_for_send = AsyncMock()
         self.load_proofs = AsyncMock()
@@ -164,11 +168,17 @@ class _ForeignWallet:
 
     async def _request_mint(self, amount: int, memo: str | None = None) -> Any:
         await self._observe()
-        return SimpleNamespace(quote=f"mint-{amount}", request=f"lnbc:{amount}")
+        return SimpleNamespace(
+            quote=f"mint-{amount}", request=f"lnbc:{amount}", privkey=f"key-{amount}"
+        )
 
-    async def _mint(self, amount: int, quote_id: str, split: Any = None) -> list[Any]:
+    async def _mint_refund(self, swap: CashuSwap, foreign_wallet: Any) -> list[Any]:
         await self._observe()
-        return [_proof(amount)]
+        assert foreign_wallet is self and swap.mint_outputs is not None
+        # The key of the quote that is paid, not of the first, larger one.
+        journal = json.loads(swap.mint_outputs)
+        assert journal["privkey"] == f"key-{swap.destination_amount}"
+        return [_proof(swap.destination_amount)]
 
 
 class _PrimaryWallet:
@@ -210,6 +220,10 @@ async def _swap_env(
     async def get_wallet(mint_url: str, unit: str = "sat", **kwargs: Any) -> Any:
         return wallets[mint_url]
 
+    @asynccontextmanager
+    async def foreign_wallet(mint_url: str, unit: str) -> AsyncGenerator[Any, None]:
+        yield wallets[mint_url]
+
     async def run_mint_operation(factory: Any, **kwargs: Any) -> Any:
         return await factory()
 
@@ -217,6 +231,12 @@ async def _swap_env(
         patch.object(fms, "deserialize_token_from_string", return_value=token),
         patch.object(fms, "assert_public_https_origin", AsyncMock()),
         patch.object(fms, "get_wallet", get_wallet),
+        patch.object(fms, "foreign_wallet", foreign_wallet),
+        patch.object(
+            fms, "_fetch_foreign_keysets", lambda w, needed: w.load_mint_keysets()
+        ),
+        patch.object(fms, "_fetch_melt_quote", lambda w, q: w.get_melt_quote(q)),
+        patch.object(fms, "_mint_refund", foreign.mint_refund),
         patch.object(
             fms,
             "get_supported_mint_units",
@@ -560,13 +580,19 @@ async def test_swap_in_melt_timeout_is_journaled_as_ambiguous(
     key = await _make_key(session)
     foreign = _ForeignWallet(melt_state="hang")
     primary = _PrimaryWallet()
+    change = AsyncMock(return_value="change outputs")
     async with _swap_env(foreign, primary, _token(1000)):
-        with pytest.raises(SwapPendingError):
+        with (
+            patch.object(fms, "_change_journal", change),
+            pytest.raises(SwapPendingError),
+        ):
             await fms.swap_in_and_credit("cashuAhang", key, session)
+    change.assert_awaited_once_with(foreign, foreign.fee_reserve)
     primary.mint.assert_not_awaited()
     (row,) = await _swap_rows(session)
     assert row.status == "ambiguous"
     assert row.melt_quote_id == "melt-994"
+    assert row.mint_outputs == "change outputs"
     await session.refresh(key)
     assert key.balance == 0
 
@@ -796,7 +822,6 @@ async def test_mint_recovery_reuses_proofs_tagged_with_quote() -> None:
         998,
         "mint-998",
         mint_url=PRIMARY,
-        foreign=False,
     )
 
     assert recovered == [proof]
@@ -1003,7 +1028,7 @@ async def test_refund_swaps_back_to_users_mint_net_of_fees(
     assert result["sats"] == "998"
     # 1000 sat refund, 2 sat fee reserve, 0 input fees -> 998 sat on the user's mint.
     assert [c.args[0] for c in foreign.request_mint.await_args_list] == [1000, 998]
-    foreign.mint.assert_awaited_once_with(998, quote_id="mint-998")
+    foreign.mint_refund.assert_awaited_once()
     assert execute.await_args is not None
     plan = execute.await_args.args[0]
     assert (plan.mint_url, plan.quote.quote) == (PRIMARY, "melt-998")
@@ -1099,7 +1124,7 @@ async def test_refund_swap_ambiguous_melt_withholds_balance(
             with pytest.raises(Exception) as exc_info:
                 await refund_module.execute(session, claim)
     assert getattr(exc_info.value, "status_code", None) == 502
-    foreign.mint.assert_not_awaited()
+    foreign.mint_refund.assert_not_awaited()
     refreshed = await _refund_row(session, claim.id)
     assert (refreshed.status, refreshed.quote_id) == ("ambiguous", "melt-998")
     (row,) = await _swap_rows(session, "out")
@@ -1207,7 +1232,7 @@ async def test_refund_swap_rejected_melt_restores_balance_now(
 
     assert getattr(exc_info.value, "status_code", None) == 503
     status.assert_awaited_once_with(PRIMARY, "sat", "melt-998")
-    foreign.mint.assert_not_awaited()
+    foreign.mint_refund.assert_not_awaited()
     (row,) = await _swap_rows(session, "out")
     assert row.status == "failed"
     await session.refresh(key)
@@ -1266,7 +1291,7 @@ async def test_refund_swap_reconciler_finishes_after_melt_paid(
         ):
             await fms.reconcile_swaps_once()
 
-    foreign.mint.assert_awaited_once_with(998, quote_id="mint-998")
+    foreign.mint_refund.assert_awaited_once()
     refreshed = await _refund_row(session, claim.id)
     assert (refreshed.status, refreshed.token) == ("paid", "cashuBrefund")
     (row,) = await _swap_rows(session, "out")
@@ -1293,7 +1318,7 @@ async def test_refund_swap_reconciler_releases_balance_when_unpaid(
         ):
             await fms.reconcile_swaps_once()
 
-    foreign.mint.assert_not_awaited()
+    foreign.mint_refund.assert_not_awaited()
     refreshed = await _refund_row(session, claim.id)
     assert refreshed.status == "failed"
     await session.refresh(key)
