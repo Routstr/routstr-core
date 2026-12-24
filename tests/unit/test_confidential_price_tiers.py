@@ -32,7 +32,7 @@ VECTORS = json.loads(
 ONE = VECTORS["entries"]["one"]
 
 
-def _by_name(cases: list[dict[str, Any]]) -> Any:
+def _by_name(cases: list[dict[str, Any]]) -> pytest.MarkDecorator:
     return pytest.mark.parametrize("case", cases, ids=[c["name"] for c in cases])
 
 
@@ -94,7 +94,7 @@ def _offered(monkeypatch: pytest.MonkeyPatch, row: Any, listed: Any = None) -> N
     monkeypatch.setattr(settings, "fixed_pricing", False)
 
 
-def _rates(in_rate: float, out: float) -> dict[str, float]:
+def _rates(in_rate: float, out: float) -> dict[str, Any]:
     """An entry of a row without cache rates, msat per 1000 tokens."""
     return {
         "in": pytest.approx(in_rate),

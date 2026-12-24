@@ -68,7 +68,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from dataclasses import field as dc_field
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -377,7 +377,7 @@ def refuse_fixed_pricing() -> None:
     raise FixedPricingRefused(FIXED_PRICING_REFUSAL)
 
 
-def _is_int(value: Any) -> bool:
+def _is_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
