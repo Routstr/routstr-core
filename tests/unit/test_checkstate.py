@@ -1,15 +1,23 @@
 import asyncio
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 from cashu.core.base import Proof, ProofSpentState
+from cashu.wallet.crud import (
+    get_proofs,
+    invalidate_proof,
+    store_proof,
+    update_proof,
+)
 
 from routstr import checkstate
 from routstr.checkstate import _learned_sizes, filter_unspent_proofs
 from routstr.mint import MintRateGuard, fail_fast_mint_operations
+from routstr.wallet import Wallet
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +56,6 @@ def wallet(check: Callable[[list[Proof]], object]) -> Mock:
     return Mock(
         url="https://mint.test",
         check_proof_state=AsyncMock(side_effect=check),
-        set_reserved_for_send=AsyncMock(),
     )
 
 
@@ -126,7 +133,7 @@ async def test_singleton_failure_is_bounded_and_does_not_poison_cache() -> None:
         1,
     ]
     assert not _learned_sizes
-    w.set_reserved_for_send.assert_not_awaited()
+    w.db.connect.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -139,7 +146,7 @@ async def test_request_budget_counts_successes_and_failures() -> None:
     ):
         await filter_unspent_proofs(proofs(3), w)
     assert w.check_proof_state.await_count == 2
-    w.set_reserved_for_send.assert_not_awaited()
+    w.db.connect.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -172,20 +179,110 @@ async def test_invalid_response_fails_closed(malformation: str) -> None:
     w = wallet(check)
     with pytest.raises(ValueError, match="Invalid proof-state"):
         await filter_unspent_proofs(proofs(3), w)
-    w.set_reserved_for_send.assert_not_awaited()
+    w.db.connect.assert_not_called()
+
+
+async def _stored_wallet(directory: Path, count: int) -> tuple[Wallet, list[Proof]]:
+    """A wallet holding ``count`` unreserved proofs in a real wallet database."""
+    w = await Wallet.with_db("https://mint.test", db=str(directory), unit="sat")
+    stored = [
+        Proof(id="ks", amount=1, C=f"C{i}", secret=f"secret-{i}", mint_id="quote")
+        for i in range(count)
+    ]
+    async with w.db.connect() as conn:
+        for proof in stored:
+            await store_proof(proof, db=w.db, conn=conn)
+    w.proofs = list(stored)
+    return w, stored
+
+
+def _report_states(w: Wallet, states: dict[str, ProofSpentState]) -> None:
+    async def check(batch: list[Proof]) -> SimpleNamespace:
+        return SimpleNamespace(
+            states=[
+                SimpleNamespace(
+                    Y=p.Y, state=states.get(p.secret, ProofSpentState.unspent)
+                )
+                for p in batch
+            ]
+        )
+
+    w.check_proof_state = check  # type: ignore[method-assign, assignment]
 
 
 @pytest.mark.asyncio
-async def test_only_unspent_proofs_are_spendable() -> None:
-    ps = proofs(3)
-    states = [ProofSpentState.unspent, ProofSpentState.pending, ProofSpentState.spent]
-    w = wallet(
-        lambda batch: SimpleNamespace(
-            states=[SimpleNamespace(Y=p.Y, state=s) for p, s in zip(batch, states)]
-        )
+async def test_scan_removes_spent_and_leaves_pending_alone(tmp_path: Path) -> None:
+    w, ps = await _stored_wallet(tmp_path, 3)
+    _report_states(
+        w,
+        {
+            ps[1].secret: ProofSpentState.pending,
+            ps[2].secret: ProofSpentState.spent,
+        },
     )
-    assert await filter_unspent_proofs(ps, w) == ps[:1]
-    w.set_reserved_for_send.assert_awaited_once_with(ps[2:], reserved=True)
+    # Another process tagged the row after this wallet's snapshot was taken.
+    await update_proof(ps[2], melt_id="melt", db=w.db)
+
+    # A repeated scan of the same stale snapshot changes nothing further.
+    for _ in range(2):
+        assert await filter_unspent_proofs(ps, w) == ps[:1]
+        rows = await get_proofs(db=w.db)
+        assert [(p.secret, bool(p.reserved)) for p in rows] == [
+            (ps[0].secret, False),
+            (ps[1].secret, False),
+        ]
+        assert w.proofs == ps[:2]
+        (used,) = await get_proofs(db=w.db, table="proofs_used")
+        assert (used.secret, used.C, used.id, used.amount) == (
+            ps[2].secret,
+            ps[2].C,
+            "ks",
+            1,
+        )
+        assert (used.mint_id, used.melt_id) == ("quote", "melt")
+
+
+@pytest.mark.asyncio
+async def test_spent_proof_already_in_the_used_table_is_still_removed(
+    tmp_path: Path,
+) -> None:
+    w, ps = await _stored_wallet(tmp_path, 2)
+    await invalidate_proof(ps[0], db=w.db)
+    await store_proof(ps[0], db=w.db)  # as restoring from the seed does
+    _report_states(w, {ps[0].secret: ProofSpentState.spent})
+
+    assert await filter_unspent_proofs(ps, w) == ps[1:]
+    assert [p.secret for p in await get_proofs(db=w.db)] == [ps[1].secret]
+    assert len(await get_proofs(db=w.db, table="proofs_used")) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_removal_rolls_back_its_batch_and_can_be_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(checkstate, "_SPENT_DELETE_BATCH", 2)
+    w, ps = await _stored_wallet(tmp_path, 6)
+    _report_states(w, {p.secret: ProofSpentState.spent for p in ps[:5]})
+    async with w.db.connect() as conn:
+        await conn.execute(
+            """
+            CREATE TRIGGER refuse BEFORE DELETE ON proofs
+            WHEN OLD.secret = 'secret-3' BEGIN SELECT RAISE(ABORT, 'refused'); END
+            """
+        )
+
+    with pytest.raises(Exception, match="refused"):
+        await filter_unspent_proofs(ps, w)
+    # The first batch is committed, the second neither deleted nor recorded.
+    assert [p.secret for p in await get_proofs(db=w.db)] == [p.secret for p in ps[2:]]
+    assert len(await get_proofs(db=w.db, table="proofs_used")) == 2
+    assert w.proofs == ps[2:]
+
+    async with w.db.connect() as conn:
+        await conn.execute("DROP TRIGGER refuse")
+    assert await filter_unspent_proofs(ps, w) == ps[5:]
+    assert w.proofs == ps[5:]
+    assert len(await get_proofs(db=w.db, table="proofs_used")) == 5
 
 
 @pytest.mark.asyncio

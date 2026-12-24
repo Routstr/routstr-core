@@ -26,6 +26,7 @@ from sqlmodel import col, select, update
 
 from .cashu_compat import install_cashu_httpx_shim
 from .checkstate import filter_unspent_proofs
+from .coinselect import select_coins
 from .core import db, get_logger
 from .core.settings import settings
 from .deposits import Deposit
@@ -181,7 +182,32 @@ _mint_metadata_load_locks: dict[str, asyncio.Lock] = {}
 
 
 class Wallet(_CashuWallet):
-    """Cashu adapter that preserves HTTP 429 for Routstr's mint policy."""
+    """Cashu adapter for Routstr's mint policy and for wallets with many coins."""
+
+    def coinselect(
+        self,
+        proofs: list[Proof],
+        amount_to_send: int | float,
+        *,
+        include_fees: bool = False,
+    ) -> list[Proof]:
+        """Select what cashu selects, without blocking the loop on many coins.
+
+        A selection the mint would refuse as too long raises ``RecursionError``,
+        as cashu's per-coin recursion does at about the same size.
+        """
+        selected = select_coins(
+            proofs,
+            amount_to_send,
+            input_fee_ppk=(
+                (lambda proof: self.get_fees_for_proofs_ppk([proof]))
+                if include_fees
+                else None
+            ),
+        )
+        if len(selected) > cashu_settings.mint_max_request_length:
+            raise RecursionError(f"Coin selection needs {len(selected)} inputs")
+        return selected
 
     async def set_reserved_for_melt(
         self, proofs: list[Proof], reserved: bool, quote_id: str | None
@@ -825,8 +851,8 @@ async def _send_locked(
             proofs, amount, set_reserved=False, include_fees=False
         )
     except RecursionError:
-        # cashu's coinselect recurses once per coin it picks, so a large send
-        # from thousands of small coins overflows the stack before any swap.
+        # Covering the amount this way takes more inputs than a mint accepts;
+        # swapping the largest coins may still fit.
         send_proofs = _largest_proofs_first(wallet, proofs, amount)
         if sum(proof.amount for proof in send_proofs) != amount:
             _, send_proofs = await wallet.split(send_proofs, amount)
