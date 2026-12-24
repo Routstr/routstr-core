@@ -72,6 +72,8 @@ class FakeMint:
     ``melt_reply`` chooses what the wallet sees of a melt request:
 
     * ``"lost"``: the invoice is paid, but the response never arrives.
+    * ``"dropped"``: likewise, with the server closing the connection. httpx does
+      not class that as a network error, so callers see a plain failure.
     * ``"pending"``: the mint answers pending; ``settle`` or ``fail`` ends it.
     """
 
@@ -172,6 +174,9 @@ class FakeMint:
         if self.melt_reply == "lost":
             self.settle(quote["quote"])
             raise httpx.ReadError("connection closed before the melt response")
+        if self.melt_reply == "dropped":
+            self.settle(quote["quote"])
+            raise httpx.RemoteProtocolError("server disconnected")
         return httpx.Response(200, json=quote)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -599,4 +604,20 @@ async def test_sweep_drops_only_old_unpaid_records() -> None:
 
         await _age_records(UNPAID_RECORD_TTL_SECONDS)
         await recover_settled_melts()
+        assert await _records() == []
+
+
+async def test_sweep_recovers_change_of_a_paid_melt_that_looked_like_a_failure() -> (
+    None
+):
+    mint = FakeMint(melt_reply="dropped")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        with pytest.raises(Exception, match="server disconnected"):
+            await _pay_owner(wallet, PAYOUT)
+        await _age_records(MIN_RECORD_AGE_SECONDS + 1)
+
+    async with node_process(mint):
+        await recover_settled_melts()
+        assert await _honoured(mint) == CHANGE
         assert await _records() == []
