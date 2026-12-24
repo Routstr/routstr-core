@@ -29,9 +29,15 @@ from cashu.core.split import amount_split
 from cashu.wallet.crud import bump_secret_derivation
 from cashu.wallet.wallet import Wallet
 from sqlalchemy.ext.asyncio import create_async_engine
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, select
 
 from routstr import wallet as routstr_wallet
+from routstr.core.db import MeltChangeOutputs, create_session
+from routstr.melt_change_sweep import (
+    MIN_RECORD_AGE_SECONDS,
+    UNPAID_RECORD_TTL_SECONDS,
+    recover_settled_melts,
+)
 from routstr.mint import MintRateGuard
 from routstr.payment.lnurl import MeltOutcomeAmbiguousError, raw_send_to_lnurl
 
@@ -83,6 +89,8 @@ class FakeMint:
         self.signatures: dict[str, dict[str, Any]] = {}
         self.spent: set[str] = set()
         self.pending: set[str] = set()
+        self.rate_limited_melts = 0
+        self.restore_down = False
 
     def issue(self, amount: int) -> Proof:
         secret = os.urandom(16).hex()
@@ -198,8 +206,13 @@ class FakeMint:
         if path.startswith("/v1/melt/quote/bolt11/"):
             return httpx.Response(200, json=self.quotes[path.rsplit("/", 1)[-1]])
         if path == "/v1/melt/bolt11":
+            if self.rate_limited_melts:
+                self.rate_limited_melts -= 1
+                return httpx.Response(429, text="slow down", request=request)
             return self._melt(body)
         if path == "/v1/restore":
+            if self.restore_down:
+                raise httpx.ConnectError("mint is down")
             signed = [o for o in body["outputs"] if o["B_"] in self.signatures]
             return httpx.Response(
                 200,
@@ -394,10 +407,6 @@ async def test_change_is_recovered_by_a_reconcile_after_restart() -> None:
 
 
 async def test_recovery_interrupted_before_its_record_is_dropped_adds_nothing() -> None:
-    from sqlmodel import select
-
-    from routstr.core.db import MeltChangeOutputs, create_session
-
     mint = FakeMint(melt_reply="pending")
     async with node_process(mint) as wallet:
         await _fund(wallet, mint, [1024])
@@ -466,3 +475,128 @@ async def test_bolt11_payment_change_is_recovered_by_a_reconcile() -> None:
         # The unused part of the fee reserve comes back.
         assert await _spendable(mint) == FEE_RESERVE - LIGHTNING_FEE
         assert await _stored_total() == FEE_RESERVE - LIGHTNING_FEE
+
+
+async def _honoured(mint: FakeMint) -> int:
+    wallet = await routstr_wallet.get_wallet(MINT_URL, "sat", force_reload=True)
+    return sum(proof.amount for proof in wallet.proofs if mint.honours(proof))
+
+
+async def _records() -> list[MeltChangeOutputs]:
+    async with create_session() as session:
+        return list((await session.exec(select(MeltChangeOutputs))).all())
+
+
+async def _age_records(seconds: int) -> None:
+    async with create_session() as session:
+        for record in (await session.exec(select(MeltChangeOutputs))).all():
+            record.created_at -= seconds
+            session.add(record)
+        await session.commit()
+
+
+async def test_change_is_recovered_when_the_melt_was_retried_after_a_429() -> None:
+    """Each melt call derives new blank outputs; only the last ones are signed."""
+    mint = FakeMint(melt_reply="lost")
+    mint.rate_limited_melts = 1
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        with patch.object(MintRateGuard, "apply_rate_limit_cooldown", return_value=0.0):
+            _, paid = await _pay_owner(wallet, PAYOUT)
+        assert paid == INVOICE * 1000
+    async with node_process(mint):
+        assert await _spendable(mint) == CHANGE
+
+
+async def test_failed_record_dispatches_nothing_and_releases_the_inputs() -> None:
+    mint = FakeMint(melt_reply="lost")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        with (
+            patch(
+                "routstr.payment.lnurl.record_melt_change_outputs",
+                AsyncMock(side_effect=RuntimeError("database is locked")),
+            ),
+            pytest.raises(RuntimeError, match="database is locked"),
+        ):
+            await _pay_owner(wallet, PAYOUT)
+        assert mint.melts == {}
+        assert await _spendable(mint) == 1024
+
+
+async def test_change_survives_an_early_unpaid_answer() -> None:
+    """A mint can report a dispatched quote unpaid before it is paid."""
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        mint.quotes[quote_id]["state"] = "UNPAID"
+        status = await routstr_wallet.check_bolt11_payment_status(
+            MINT_URL, "sat", quote_id
+        )
+        assert status == "unpaid"
+
+        mint.settle(quote_id)
+        status = await routstr_wallet.check_bolt11_payment_status(
+            MINT_URL, "sat", quote_id
+        )
+        assert status == "paid"
+        assert await _honoured(mint) == CHANGE
+
+
+async def test_sweep_retries_a_recovery_that_failed_after_the_payment() -> None:
+    """The caller saw ``paid`` and never asks about this quote again."""
+    mint = FakeMint(melt_reply="lost")
+    mint.restore_down = True
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        _, paid = await _pay_owner(wallet, PAYOUT)
+        assert paid == INVOICE * 1000
+        await _age_records(MIN_RECORD_AGE_SECONDS + 1)
+
+    async with node_process(mint):
+        assert await _honoured(mint) == 0
+        await recover_settled_melts()
+        assert len(await _records()) == 1
+
+    mint.restore_down = False
+    async with node_process(mint):
+        await recover_settled_melts()
+        assert await _spendable(mint) == CHANGE
+        assert await _stored_total() == CHANGE
+        assert await _records() == []
+
+        await recover_settled_melts()
+        assert await _stored_total() == CHANGE
+
+
+async def test_sweep_waits_for_a_pending_melt() -> None:
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        await _age_records(UNPAID_RECORD_TTL_SECONDS + 1)
+
+        await recover_settled_melts()
+        assert len(await _records()) == 1
+        assert await _spendable(mint) == 0
+
+        mint.settle(quote_id)
+        await recover_settled_melts()
+        assert await _spendable(mint) == CHANGE
+
+
+async def test_sweep_drops_only_old_unpaid_records() -> None:
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        mint.fail(quote_id)
+
+        await _age_records(MIN_RECORD_AGE_SECONDS + 1)
+        await recover_settled_melts()
+        assert len(await _records()) == 1
+
+        await _age_records(UNPAID_RECORD_TTL_SECONDS)
+        await recover_settled_melts()
+        assert await _records() == []

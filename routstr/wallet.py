@@ -1354,9 +1354,8 @@ async def _check_bolt11_payment_status_locked(
         return "unknown"
     state = str(getattr(quote, "state", "")).lower().rsplit(".", 1)[-1]
     if state == "paid":
+        # The record outlives "unpaid": a mint can still pay after saying so.
         await recover_melt_change(wallet, quote_id)
-    elif state == "unpaid":
-        await forget_melt_change_outputs(wallet, quote_id)
     if state in ("paid", "unpaid", "pending"):
         return state
     return "unknown"

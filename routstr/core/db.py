@@ -1299,6 +1299,7 @@ class MeltChangeOutputs(SQLModel, table=True):  # type: ignore
     __tablename__ = "melt_change_outputs"
     mint_url: str = Field(primary_key=True)
     quote_id: str = Field(primary_key=True)
+    unit: str = Field()
     keyset_id: str = Field()
     counter: int = Field(sa_type=BigInteger)
     count: int = Field()

@@ -651,20 +651,30 @@ async def _pay_invoice(
     quoted_amount = int(melt_quote_resp.amount)
     # Cashu uses this argument only to size blank outputs, not set mint fees.
     change_budget = sum(proof.amount for proof in proofs) - quoted_amount
-    # cashu builds the change only when wallet.melt itself returns paid.
-    await record_melt_change_outputs(wallet, melt_quote_resp.quote, change_budget)
     await wallet.set_reserved_for_send(proofs, reserved=True)
+
+    async def melt_with_recorded_change() -> Any:
+        # cashu builds the change only when wallet.melt itself returns paid.
+        # Recorded per attempt: every wallet.melt call derives new blank outputs.
+        try:
+            await record_melt_change_outputs(
+                wallet, melt_quote_resp.quote, change_budget
+            )
+        except Exception:
+            await wallet.set_reserved_for_send(proofs, reserved=False)
+            raise
+        return await _with_reserved_inputs(
+            wallet.melt(
+                proofs=proofs,
+                invoice=bolt11_invoice,
+                fee_reserve_sat=change_budget,
+                quote_id=melt_quote_resp.quote,
+            )
+        )
 
     try:
         melt_response = await run_mint_operation(
-            lambda: _with_reserved_inputs(
-                wallet.melt(
-                    proofs=proofs,
-                    invoice=bolt11_invoice,
-                    fee_reserve_sat=change_budget,
-                    quote_id=melt_quote_resp.quote,
-                ),
-            ),
+            melt_with_recorded_change,
             op_name="lnurl_melt",
             mint_url=str(wallet.url),
             retry_timeouts=False,

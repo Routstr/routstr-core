@@ -45,6 +45,7 @@ async def record_melt_change_outputs(
             MeltChangeOutputs(
                 mint_url=str(wallet.url),
                 quote_id=quote_id,
+                unit=wallet.unit.name,
                 keyset_id=wallet.keyset_id,
                 counter=counter,
                 count=count,
@@ -79,7 +80,7 @@ async def recover_melt_change(wallet: Wallet, quote_id: str) -> int:
     the wallet already holds are skipped and the record is dropped once done.
     The keyset counter is never touched. Never raises, because the payment is
     settled whatever happens here; on failure the record stays for the next
-    attempt.
+    attempt, which ``melt_change_sweep`` makes if the caller does not.
     """
     try:
         return await _recover_melt_change(wallet, quote_id)

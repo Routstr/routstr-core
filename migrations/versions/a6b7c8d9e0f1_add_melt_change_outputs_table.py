@@ -27,6 +27,7 @@ def upgrade() -> None:
         "melt_change_outputs",
         sa.Column("mint_url", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
         sa.Column("quote_id", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+        sa.Column("unit", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
         sa.Column("keyset_id", sqlmodel.sql.sqltypes.AutoString(), nullable=False),
         sa.Column("counter", sa.BigInteger(), nullable=False),
         sa.Column("count", sa.Integer(), nullable=False),
