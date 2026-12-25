@@ -1700,7 +1700,11 @@ async def reconcile_swaps_once() -> bool:
         if not await _lease(swap.id, int(time.time()), cutoff):
             continue
         try:
-            if swap.direction == "in":
+            if swap.direction in ("deposit", "x-cashu"):
+                from .deposits import reconcile_deposit
+
+                await reconcile_deposit(swap.id)
+            elif swap.direction == "in":
                 await _reconcile_in(swap, now)
             else:
                 await _reconcile_out(swap, now)

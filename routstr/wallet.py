@@ -28,6 +28,7 @@ from .cashu_compat import install_cashu_httpx_shim
 from .checkstate import filter_unspent_proofs
 from .core import db, get_logger
 from .core.settings import settings
+from .deposits import Deposit
 from .mint import (
     MINT_TRANSPORT_EXCEPTIONS,
     MintError,
@@ -541,7 +542,7 @@ async def _load_and_resolve_token_proofs(
 
 
 async def _redeem_same_mint(
-    wallet: Wallet, token_obj: Token
+    wallet: Wallet, token_obj: Token, deposit: Deposit | None = None
 ) -> tuple[int, str, str]:  # amount, unit, mint_url
     """Redeem proofs at their own issuing mint (no cross-mint swap).
 
@@ -579,6 +580,15 @@ async def _redeem_same_mint(
 
     wallet.verify_proofs_dleq(proofs)
     input_fees = wallet.get_fees_for_proofs(proofs)
+    if deposit is not None:
+        amount = await deposit.redeem(
+            wallet,
+            proofs,
+            resolve_trusted_source_mint(token_obj.mint) or str(wallet.url),
+            token_obj.unit,
+            input_fees,
+        )
+        return amount, token_obj.unit, token_obj.mint
     try:
         await run_mint_operation(
             lambda: wallet.split(proofs=proofs, amount=0, include_fees=True),
@@ -615,10 +625,12 @@ async def _redeem_same_mint(
 async def recieve_token(
     token: str,
     destination_unit: str | None = None,
+    *,
+    deposit: Deposit | None = None,
 ) -> tuple[int, str, str]:  # amount, unit, mint_url
     """Redeem a token on its own (trusted) mint while serializing proof mutation."""
     async with wallet_operation_guard():
-        return await _recieve_token_locked(token, destination_unit)
+        return await _recieve_token_locked(token, destination_unit, deposit=deposit)
 
 
 def _normalized_mint_url(mint_url: str) -> str:
@@ -664,6 +676,8 @@ def is_trusted_source_mint(mint_url: str) -> bool:
 async def _recieve_token_locked(
     token: str,
     destination_unit: str | None = None,
+    *,
+    deposit: Deposit | None = None,
 ) -> tuple[int, str, str]:
     """Redeem on the issuing mint; only trusted mints are accepted, never swapped."""
     token_obj = deserialize_token_from_string(token)
@@ -687,7 +701,7 @@ async def _recieve_token_locked(
             "cross_mint_fallback_on_connection_failure": False,
         },
     )
-    amount, unit, _ = await _redeem_same_mint(wallet, token_obj)
+    amount, unit, _ = await _redeem_same_mint(wallet, token_obj, deposit)
     return amount, unit, mint_url
 
 
@@ -1391,8 +1405,10 @@ async def _credit_balance_locked(
     )
 
     try:
+        deposit = Deposit(cashu_token, key=key)
         amount, unit, mint_url = await recieve_token(
             cashu_token,
+            deposit=deposit,
             destination_unit=key.refund_currency
             if isinstance(key.refund_currency, str)
             else None,
@@ -1408,6 +1424,7 @@ async def _credit_balance_locked(
             unit=unit,
             mint_url=mint_url,
             token=cashu_token,
+            deposit_id=deposit.swap_id,
         )
     except Exception as e:
         classification = classify_redemption_error(e)
@@ -1444,6 +1461,7 @@ async def _apply_credit_locked(
     token: str,
     refund_mint_url: str | None = None,
     swap_id: str | None = None,
+    deposit_id: str | None = None,
 ) -> int:
     """Atomically credit a redeemed amount and record its ledger row.
 
@@ -1490,6 +1508,9 @@ async def _apply_credit_locked(
                 "Token redeemed but the API key disappeared before the "
                 "credit could be recorded"
             )
+
+        if deposit_id is not None:
+            await db.claim_deposit(session, deposit_id, "deposit")
 
         if swap_id is not None:
             claimed = await session.exec(  # type: ignore[call-overload]

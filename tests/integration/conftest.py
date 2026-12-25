@@ -216,6 +216,7 @@ class TestmintWallet:
         token: str,
         destination_mint: str | None = None,
         destination_unit: str | None = None,
+        deposit: Any = None,
     ) -> Tuple[int, str, str]:
         """Redeem a Cashu token - compatible with wallet.recieve_token."""
         if not self.wallet:

@@ -388,7 +388,7 @@ async def test_recieve_token_redeems_on_issuing_mint_never_swaps() -> None:
         result = await recieve_token("cashuAtoken", destination_unit="sat")
 
     assert result == (99, "sat", source)
-    redeem.assert_awaited_once_with(source_wallet, token)
+    redeem.assert_awaited_once_with(source_wallet, token, None)
 
 
 @pytest.mark.asyncio
@@ -1046,7 +1046,13 @@ async def test_credit_balance_redeems_on_token_mint_not_key_mint() -> None:
     with patch("routstr.wallet.recieve_token", receive):
         await credit_balance("cashuAtoken", mock_key, mock_session)
 
-    receive.assert_awaited_once_with("cashuAtoken", destination_unit="sat")
+    assert receive.await_args is not None
+    assert receive.await_args.kwargs["deposit"].key is mock_key
+    receive.assert_awaited_once_with(
+        "cashuAtoken",
+        destination_unit="sat",
+        deposit=receive.await_args.kwargs["deposit"],
+    )
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ cashu updates proofs by secret and derivation counters by keyset id, with no
 mint column, so these tests run the real library and real blind signatures.
 """
 
+import asyncio
 import json
 import os
 import tempfile
@@ -1004,3 +1005,87 @@ async def test_reconciler_does_not_reopen_a_swap_that_settled_meanwhile(
     await fms._reconcile_in(stale, stale.updated_at + 10_000)
     assert (await _stored(inbound)).status == "credited"
     finish.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "recipient", ["existing", "bearer", "x-cashu", "before_credit"]
+)
+async def test_same_mint_interruption_restores_one_receipt(
+    mint: FakeMint, monkeypatch: pytest.MonkeyPatch, recipient: str
+) -> None:
+    from cashu.core.base import TokenV3, TokenV3Token
+    from sqlmodel import select
+
+    from routstr.deposits import Deposit
+
+    trusted = await _trusted_wallet()
+    await trusted.load_keysets_from_db()
+    await trusted.activate_keyset()
+    mint.keysets = [TRUSTED_KEYS]
+    monkeypatch.setattr(wallet, "get_wallet", AsyncMock(return_value=trusted))
+    monkeypatch.setattr(trusted, "load_mint_keysets", AsyncMock())
+    proof = _handed_out()
+    proof.secret = "incoming"
+    token = TokenV3(
+        token=[TokenV3Token(mint=TRUSTED, proofs=[proof])], _unit="sat"
+    ).serialize()
+
+    async def split(
+        _: Any, inputs: list[Proof], outputs: list[BlindedMessage]
+    ) -> list[BlindedSignature]:
+        assert inputs[0].secret == "incoming"
+        async with db.create_session() as session:
+            row = (await session.exec(select(CashuSwap))).one()
+            assert row.status == "redeeming" and row.mint_outputs
+        mint.signed = {o.B_: mint.sign(o) for o in outputs}
+        if recipient == "before_credit":
+            return list(mint.signed.values())
+        raise TimeoutError("lost")
+
+    monkeypatch.setattr(LedgerAPI, "split", split)
+    async with db.create_session() as session:
+        key = db.ApiKey(
+            hashed_key="buyer", refund_mint_url=TRUSTED, refund_currency="sat"
+        )
+        if recipient != "x-cashu":
+            session.add(key)
+            if recipient != "bearer":
+                await session.commit()
+        if recipient == "before_credit":
+            with monkeypatch.context() as stopped:
+                stopped.setattr(
+                    wallet,
+                    "_apply_credit_locked",
+                    AsyncMock(side_effect=asyncio.CancelledError),
+                )
+                with pytest.raises(asyncio.CancelledError):
+                    await wallet.credit_balance(token, key, session)
+            assert await db.total_user_liability(session) == 4000
+            assert (
+                await db.user_liability_for_mint_and_unit(session, TRUSTED, "sat")
+                == 4000
+            )
+        else:
+            with pytest.raises(wallet.TokenConsumedError):
+                if recipient == "x-cashu":
+                    await wallet.recieve_token(
+                        token, deposit=Deposit(token, request_id="r")
+                    )
+                else:
+                    await wallet.credit_balance(token, key, session)
+        await session.rollback()
+
+    MintRateGuard._guards.clear()
+    await trusted.generate_n_secrets(2)
+    await fms.reconcile_swaps_once()
+    await fms.reconcile_swaps_once()
+    assert mint.seen == (set() if recipient == "before_credit" else set(mint.signed))
+    async with db.create_session() as session:
+        tx = (await session.exec(select(db.CashuTransaction))).one()
+        assert tx.amount == 4 and tx.token == token
+        if recipient == "x-cashu":
+            assert tx.request_id == "r" and tx.settlement == "pending"
+        else:
+            buyer = await session.get(db.ApiKey, "buyer")
+            assert buyer is not None and buyer.balance == 4000
+        assert await db.total_user_liability(session) == 4000

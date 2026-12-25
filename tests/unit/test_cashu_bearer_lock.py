@@ -222,7 +222,7 @@ async def test_new_key_holds_no_write_lock_during_redemption(
         await other_session.commit()
 
     async def receive_while_other_writes(
-        token: str, destination_unit: str | None = None
+        token: str, destination_unit: str | None = None, **kwargs: object
     ) -> tuple[int, str, str]:
         async with AsyncSession(other) as other_session:
             await other_session.exec(

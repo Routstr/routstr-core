@@ -436,6 +436,11 @@ async def prune_dead_api_keys(session: AsyncSession, min_age_seconds: int) -> in
         .where(~settleable_invoice)
         # refunds holds a non-null FK to the key.
         .where(~has_refund_claim)
+        .where(
+            ~select(CashuSwap.id)
+            .where(col(CashuSwap.api_key_hashed_key) == col(ApiKey.hashed_key))
+            .exists()
+        )
     )
 
     # Unlink transactions rather than cascade-deleting them, so the financial
@@ -742,13 +747,23 @@ class Refund(SQLModel, table=True):  # type: ignore
     )
 
 
-# Swap rows the reconciler still owns: the melt was dispatched and its outcome
+# Swap rows the reconciler still owns: the outcome of redemption
 # or follow-up (mint, credit, token issue) is not final.
-SWAP_OPEN_STATUSES = ("melting", "ambiguous", "melted", "minted", "issued")
+SWAP_OPEN_STATUSES = (
+    "redeeming",
+    "signed",
+    "melting",
+    "ambiguous",
+    "melted",
+    "minted",
+    "issued",
+)
 
 
 class CashuSwap(SQLModel, table=True):  # type: ignore
-    """Journal of one cross-mint swap, written before any Lightning payment.
+    """Journal of a swap, written before dispatch.
+
+    Signed deposits are a liability until the receipt or key credit commits.
 
     ``in`` swaps melt a token from a mint the operator does not trust into the
     preferred trusted mint and credit an API key. ``out`` swaps melt owner
@@ -760,12 +775,13 @@ class CashuSwap(SQLModel, table=True):  # type: ignore
     __tablename__ = "cashu_swaps"
 
     id: str = Field(primary_key=True, default_factory=lambda: uuid.uuid4().hex)
-    direction: str = Field(description="in (token -> primary) or out (refund)")
+    direction: str = Field(description="in, out, deposit or x-cashu")
     status: str = Field(
         default="melting",
         index=True,
         description=(
-            "melting, ambiguous, melted, minted, credited, issued, settled, failed"
+            "redeeming, signed, melting, ambiguous, melted, minted, credited, "
+            "issued, settled, failed"
         ),
     )
     api_key_hashed_key: str | None = Field(
@@ -814,6 +830,19 @@ class CashuSwap(SQLModel, table=True):  # type: ignore
     )
 
 
+async def claim_deposit(session: AsyncSession, deposit_id: str, direction: str) -> None:
+    """The caller must commit the receipt in this transaction."""
+    result = await session.exec(  # type: ignore[call-overload]
+        delete(CashuSwap).where(
+            col(CashuSwap.id) == deposit_id,
+            col(CashuSwap.direction) == direction,
+            col(CashuSwap.status) == "signed",
+        )
+    )
+    if result.rowcount != 1:
+        raise RuntimeError("Deposit already claimed or missing")
+
+
 async def store_cashu_transaction(
     token: str,
     amount: int,
@@ -828,6 +857,7 @@ async def store_cashu_transaction(
     transaction_id: str | None = None,
     log_failure: bool = True,
     settlement: str | None = None,
+    deposit_id: str | None = None,
 ) -> bool:
     try:
         async with create_session() as session:
@@ -853,6 +883,8 @@ async def store_cashu_transaction(
                 ),
             )
             session.add(tx)
+            if deposit_id is not None:
+                await claim_deposit(session, deposit_id, "x-cashu")
             await session.commit()
     except Exception:
         if log_failure:
@@ -883,6 +915,7 @@ async def store_cashu_transaction_with_retry(
     api_key_hashed_key: str | None = None,
     max_attempts: int = 3,
     settlement: str | None = None,
+    deposit_id: str | None = None,
 ) -> bool:
     """Retry a critical Cashu transaction write with bounded backoff."""
     transaction_id = hashlib.sha256(f"{typ}\0{token}".encode()).hexdigest()
@@ -903,6 +936,7 @@ async def store_cashu_transaction_with_retry(
                 transaction_id=transaction_id,
                 log_failure=False,
                 settlement=settlement,
+                deposit_id=deposit_id,
             )
         except IntegrityError as error:
             try:
@@ -1631,10 +1665,22 @@ def _unsettled_x_cashu_msats(*filters: Any) -> Any:
     )
 
 
+def _signed_deposits_msats(*filters: Any) -> Any:
+    amount = col(CashuSwap.destination_amount)
+    msats = case(
+        (col(CashuSwap.destination_unit) == "msat", amount), else_=amount * 1000
+    )
+    return (
+        select(func.coalesce(func.sum(msats), 0))
+        .where(col(CashuSwap.status) == "signed", *filters)
+        .scalar_subquery()
+    )
+
+
 async def total_user_liability(db_session: AsyncSession) -> int:
     """Return all outstanding user funds in millisatoshis.
 
-    Key balances, unresolved refunds and unsettled X-Cashu payments are summed
+    Key balances, unresolved refunds, deposits and unsettled X-Cashu payments are summed
     in one statement so a claim opened between two reads cannot be missed by
     both.
     """
@@ -1645,7 +1691,12 @@ async def total_user_liability(db_session: AsyncSession) -> int:
         .scalar_subquery()
     )
     result = await db_session.exec(
-        select(key_balances + unresolved_refunds + _unsettled_x_cashu_msats())
+        select(
+            key_balances
+            + unresolved_refunds
+            + _unsettled_x_cashu_msats()
+            + _signed_deposits_msats()
+        )
     )
     return int(result.one() or 0)
 
@@ -1678,6 +1729,10 @@ async def user_liability_for_mint_and_unit(
         select(
             key_balances
             + unresolved_refunds
+            + _signed_deposits_msats(
+                col(CashuSwap.destination_mint) == mint_url,
+                col(CashuSwap.destination_unit) == unit,
+            )
             + _unsettled_x_cashu_msats(
                 col(CashuTransaction.mint_url) == mint_url,
                 col(CashuTransaction.unit) == unit,
