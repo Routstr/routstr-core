@@ -865,6 +865,10 @@ async def store_cashu_transaction(
     return True
 
 
+def cashu_transaction_id(typ: str, token: str) -> str:
+    return hashlib.sha256(f"{typ}\0{token}".encode()).hexdigest()
+
+
 async def _cashu_transaction_exists(transaction_id: str) -> bool:
     async with create_session() as session:
         return await session.get(CashuTransaction, transaction_id) is not None
@@ -885,7 +889,7 @@ async def store_cashu_transaction_with_retry(
     settlement: str | None = None,
 ) -> bool:
     """Retry a critical Cashu transaction write with bounded backoff."""
-    transaction_id = hashlib.sha256(f"{typ}\0{token}".encode()).hexdigest()
+    transaction_id = cashu_transaction_id(typ, token)
     last_error: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         try:

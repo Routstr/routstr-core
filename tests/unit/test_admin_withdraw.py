@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -33,7 +34,11 @@ async def test_withdraw_uses_effective_mint_and_records_outgoing_transaction(
 
     assert result == {"token": token, "mint_url": effective_mint}
     send_token.assert_awaited_once_with(
-        75, "sat", effective_mint, fallback_on_owner_shortfall=True
+        75,
+        "sat",
+        effective_mint,
+        fallback_on_owner_shortfall=True,
+        admin_withdrawal=True,
     )
     store_transaction.assert_awaited_once_with(
         token=token,
@@ -64,8 +69,11 @@ async def test_withdraw_propagates_audit_storage_failure(
     )
     monkeypatch.setattr(admin.settings, "primary_mint", mint)
 
+    recover = AsyncMock()
+    monkeypatch.setattr(admin, "reconcile_admin_withdrawals", recover)
     with pytest.raises(RuntimeError, match="database unavailable"):
         await admin.withdraw(Mock(), admin.WithdrawRequest(amount=75))
+    recover.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -100,6 +108,8 @@ async def test_withdraw_falls_back_past_customer_backed_mint(
         serialize_proofs=AsyncMock(return_value=token),
         set_reserved_for_send=AsyncMock(),
     )
+    reserve = AsyncMock()
+    monkeypatch.setattr(wallet_module, "_reserve_admin_token", reserve)
     customer_wallet = Mock(serialize_proofs=AsyncMock())
     get_wallet = AsyncMock(side_effect=[customer_wallet, wallet])
     store_transaction = AsyncMock(return_value=True)
@@ -132,7 +142,7 @@ async def test_withdraw_falls_back_past_customer_backed_mint(
     assert all(call.kwargs["force_reload"] for call in get_wallet.await_args_list)
     customer_wallet.serialize_proofs.assert_not_awaited()
     wallet.split.assert_not_awaited()
-    wallet.set_reserved_for_send.assert_awaited_once_with(proofs, reserved=True)
+    reserve.assert_awaited_once_with(wallet, proofs, token)
     store_transaction.assert_awaited_once_with(
         token=token,
         amount=75,
@@ -178,3 +188,46 @@ async def test_withdraw_reports_too_many_small_coins_as_400(
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == message
+
+
+@pytest.mark.asyncio
+async def test_restart_releases_only_unpublished_admin_proofs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cashu.core.base import Proof
+    from cashu.wallet.crud import get_proofs, store_proof
+
+    from routstr.core import db
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(wallet_module, "_wallets", {})
+    monkeypatch.setattr(wallet_module, "_wallet_load_locks", {})
+    monkeypatch.setattr(wallet_module, "_WALLET_OPERATION_LOCK", tmp_path / "lock")
+    monkeypatch.setattr(admin.settings, "primary_mint", "https://mint.example")
+    wallet = await wallet_module.get_wallet(
+        admin.settings.primary_mint, "sat", load=False
+    )
+    for name in ("committed", "aborted", "ordinary"):
+        proof = Proof(id="00" * 8, amount=1, secret=name, C="02" + "11" * 32)
+        await store_proof(proof, db=wallet.db)
+        if name == "ordinary":
+            await wallet.set_reserved_for_send([proof], reserved=True)
+        else:
+            await wallet_module._reserve_admin_token(wallet, [proof], name)
+    wallet_module._wallets.clear()
+
+    async def reserved() -> set[str]:
+        return {p.secret for p in await get_proofs(db=wallet.db) if p.reserved}
+
+    check = AsyncMock(side_effect=OSError("database offline"))
+    monkeypatch.setattr(db, "_cashu_transaction_exists", check)
+    with pytest.raises(OSError):
+        await wallet_module.reconcile_admin_withdrawals()
+    assert await reserved() == {"committed", "aborted", "ordinary"}
+
+    check.side_effect = lambda tx_id: tx_id == db.cashu_transaction_id(
+        "out", "committed"
+    )
+    await wallet_module.reconcile_admin_withdrawals()
+    await wallet_module.reconcile_admin_withdrawals()
+    assert await reserved() == {"committed", "ordinary"}

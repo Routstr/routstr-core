@@ -19,6 +19,7 @@ from cashu.core.mint_info import MintInfo as _CashuMintInfo
 from cashu.core.settings import settings as cashu_settings
 from cashu.wallet.crud import get_keysets as get_cashu_keysets
 from cashu.wallet.crud import get_proofs as get_cashu_proofs
+from cashu.wallet.crud import update_proof
 from cashu.wallet.helpers import deserialize_token_from_string
 from cashu.wallet.wallet import Wallet as _CashuWallet
 from pydantic_core import PydanticUndefined
@@ -783,7 +784,50 @@ async def _send_locked(
     return amount, await _reserve_send_token(wallet, send_proofs)
 
 
-async def _reserve_send_token(wallet: Wallet, proofs: list[Proof]) -> str:
+_ADMIN_SEND = "admin-pending:"
+
+
+async def _reserve_admin_token(wallet: Wallet, proofs: list[Proof], token: str) -> None:
+    # Ordinary sends may already be in someone else’s hands.
+    send_id = _ADMIN_SEND + db.cashu_transaction_id("out", token)
+    async with wallet.db.connect() as conn:
+        for proof in proofs:
+            await update_proof(proof, reserved=True, send_id=send_id, conn=conn)
+    for proof in proofs:
+        proof.reserved = True
+        proof.send_id = send_id
+
+
+async def reconcile_admin_withdrawals() -> None:
+    async with wallet_operation_guard():
+        # Trusted wallets share the proofs DB. No keyset or mint load is needed.
+        wallet = await get_wallet(settings.primary_mint, "sat", load=False)
+        rows = await wallet.db.fetchall(
+            "SELECT DISTINCT send_id FROM proofs WHERE reserved AND melt_id IS NULL "
+            "AND send_id LIKE :prefix",
+            {"prefix": _ADMIN_SEND + "%"},
+        )
+        for row in rows:
+            send_id = str(row["send_id"])
+            tx_id = send_id.removeprefix(_ADMIN_SEND)
+            recorded = await db._cashu_transaction_exists(tx_id)
+            # Only a committed audit permits returning the bearer token.
+            await wallet.db.execute(
+                "UPDATE proofs SET reserved = :recorded, send_id = :final "
+                "WHERE send_id = :pending AND reserved AND melt_id IS NULL",
+                {
+                    "recorded": recorded,
+                    "final": tx_id if recorded else None,
+                    "pending": send_id,
+                },
+            )
+        if rows:
+            _wallet_last_load.clear()
+
+
+async def _reserve_send_token(
+    wallet: Wallet, proofs: list[Proof], *, admin_withdrawal: bool = False
+) -> str:
     try:
         token = await wallet.serialize_proofs(
             proofs, include_dleq=False, legacy=False, memo=None
@@ -791,7 +835,10 @@ async def _reserve_send_token(wallet: Wallet, proofs: list[Proof]) -> str:
     except Exception:
         await wallet.set_reserved_for_send(proofs, reserved=False)
         raise
-    await wallet.set_reserved_for_send(proofs, reserved=True)
+    if admin_withdrawal:
+        await _reserve_admin_token(wallet, proofs, token)
+    else:
+        await wallet.set_reserved_for_send(proofs, reserved=True)
     return token
 
 
@@ -810,6 +857,7 @@ async def send_token_from_owner_locked(
     mint_url: str | None = None,
     *,
     fallback_on_owner_shortfall: bool = False,
+    admin_withdrawal: bool = False,
 ) -> str:
     """Select and reserve an owner-funded token under the caller's wallet lock."""
     selection_error: ValueError | None = None
@@ -849,7 +897,9 @@ async def send_token_from_owner_locked(
                     break
                 continue
             _, send_proofs = await wallet.split(send_proofs, amount)
-        return await _reserve_send_token(wallet, send_proofs)
+        return await _reserve_send_token(
+            wallet, send_proofs, admin_withdrawal=admin_withdrawal
+        )
     if selection_error is not None:
         raise selection_error
     raise InsufficientOwnerCashuBalance("Insufficient withdrawable owner balance")
@@ -2562,6 +2612,11 @@ async def refund_sweep_once() -> None:
 
 async def periodic_refund_sweep() -> None:
     while True:
+        try:
+            if _WALLET_OPERATION_LOCK.parent.exists():
+                await reconcile_admin_withdrawals()
+        except Exception:
+            logger.exception("Could not reconcile pending admin withdrawals")
         await asyncio.sleep(60 * 60)  # every hour
         try:
             await refund_sweep_once()
