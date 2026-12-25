@@ -1631,10 +1631,26 @@ def _unsettled_x_cashu_msats(*filters: Any) -> Any:
     )
 
 
+def _inbound_swap_liability_msats(*filters: Any) -> Any:
+    amount = col(CashuSwap.destination_amount)
+    msats = case(
+        (col(CashuSwap.destination_unit) == "msat", amount), else_=amount * 1000
+    )
+    return (
+        select(func.coalesce(func.sum(msats), 0))
+        .where(
+            col(CashuSwap.direction) == "in",
+            col(CashuSwap.status).in_(("melted", "minted")),
+            *filters,
+        )
+        .scalar_subquery()
+    )
+
+
 async def total_user_liability(db_session: AsyncSession) -> int:
     """Return all outstanding user funds in millisatoshis.
 
-    Key balances, unresolved refunds and unsettled X-Cashu payments are summed
+    Key balances, unresolved refunds, inbound swaps and unsettled X-Cashu payments are summed
     in one statement so a claim opened between two reads cannot be missed by
     both.
     """
@@ -1645,7 +1661,12 @@ async def total_user_liability(db_session: AsyncSession) -> int:
         .scalar_subquery()
     )
     result = await db_session.exec(
-        select(key_balances + unresolved_refunds + _unsettled_x_cashu_msats())
+        select(
+            key_balances
+            + unresolved_refunds
+            + _unsettled_x_cashu_msats()
+            + _inbound_swap_liability_msats()
+        )
     )
     return int(result.one() or 0)
 
@@ -1678,6 +1699,10 @@ async def user_liability_for_mint_and_unit(
         select(
             key_balances
             + unresolved_refunds
+            + _inbound_swap_liability_msats(
+                col(CashuSwap.destination_mint) == mint_url,
+                col(CashuSwap.destination_unit) == unit,
+            )
             + _unsettled_x_cashu_msats(
                 col(CashuTransaction.mint_url) == mint_url,
                 col(CashuTransaction.unit) == unit,

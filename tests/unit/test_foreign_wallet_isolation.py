@@ -1004,3 +1004,56 @@ async def test_reconciler_does_not_reopen_a_swap_that_settled_meanwhile(
     await fms._reconcile_in(stale, stale.updated_at + 10_000)
     assert (await _stored(inbound)).status == "credited"
     finish.assert_not_awaited()
+
+
+async def test_inbound_mint_recovers_only_its_reserved_range(
+    mint: FakeMint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted = await _trusted_wallet()
+    await trusted.load_keysets_from_db()
+    await trusted.activate_keyset()
+    await _store_quote(trusted, TRUSTED, "")
+    mint.keysets = [TRUSTED_KEYS]
+    mint.lose_answer = True
+    async with db.create_session() as session:
+        session.add(db.ApiKey(hashed_key="buyer", balance=0))
+        await session.commit()
+    swap = CashuSwap(
+        direction="in",
+        status="melted",
+        api_key_hashed_key="buyer",
+        source_mint=FOREIGN,
+        source_unit="sat",
+        source_amount=12,
+        destination_mint=TRUSTED,
+        destination_unit="sat",
+        destination_amount=AMOUNT,
+        token="cashuAforeign",
+        mint_quote_id=QUOTE,
+    )
+    await fms._save(swap)
+    with pytest.raises(wallet.SwapPendingError):
+        await fms._finish_swap_in(swap)
+    assert mint.issued
+    async with db.create_session() as session:
+        assert await db.total_user_liability(session) == AMOUNT * 1000
+        assert (
+            await db.user_liability_for_mint_and_unit(session, TRUSTED, "sat")
+            == AMOUNT * 1000
+        )
+    signed = set(mint.signed)
+    secrets, rs, _ = await trusted.generate_n_secrets(3)
+    unrelated, _ = trusted._construct_outputs([1, 2, 8], secrets, rs)
+    assert signed.isdisjoint(o.B_ for o in unrelated)
+    _, counter = await _trusted_state(trusted)
+    monkeypatch.setattr(
+        trusted, "get_spent_proofs_check_states_batched", AsyncMock(return_value=[])
+    )
+    await fms._finish_swap_in(await _stored(swap))
+    assert mint.seen == signed
+    assert (await _trusted_state(trusted))[1] == counter
+    assert (await _stored(swap)).status == "credited"
+    async with db.create_session() as session:
+        buyer = await session.get(db.ApiKey, "buyer")
+        assert buyer is not None and buyer.balance == AMOUNT * 1000
+        assert await db.total_user_liability(session) == AMOUNT * 1000

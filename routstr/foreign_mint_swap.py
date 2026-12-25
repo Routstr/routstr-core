@@ -48,6 +48,7 @@ from cashu.core.crypto.secp import PrivateKey, PublicKey
 from cashu.core.helpers import calculate_number_of_blank_outputs
 from cashu.core.models import PostMeltQuoteResponse
 from cashu.core.nuts import nut20
+from cashu.core.split import amount_split
 from cashu.wallet.crud import (
     bump_secret_derivation,
     get_bolt11_mint_quote,
@@ -56,6 +57,8 @@ from cashu.wallet.crud import (
     get_proofs,
     store_bolt11_mint_quote,
     store_keyset,
+    update_bolt11_mint_quote,
+    update_proof,
 )
 from cashu.wallet.helpers import deserialize_token_from_string
 from cashu.wallet.utils import sanitize_url
@@ -810,79 +813,106 @@ async def swap_in_and_credit(
     )
 
 
-async def _mint_with_recovery(
-    wallet: Wallet,
-    amount: int,
-    quote_id: str,
-    *,
-    mint_url: str,
-) -> list[Proof]:
-    """Mint for a paid quote; recover proofs the mint already signed once.
-
-    An earlier attempt may have signed outputs at the mint but died before the
-    local derivation counter advanced. Restoring the keyset recovers those
-    proofs instead of crediting money the wallet does not hold.
-    """
+async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
+    """Mint for a paid quote; recover proofs the mint already signed once."""
+    quote_id = str(swap.mint_quote_id)
+    amount = swap.destination_amount
     await wallet.load_proofs(reload=True)
-
-    def proofs_for_quote() -> list[Proof]:
-        proofs = [
-            proof
-            for proof in wallet.proofs
-            if getattr(proof, "mint_id", None) == quote_id
-        ]
-        return proofs if sum(proof.amount for proof in proofs) == amount else []
-
     # A prior attempt may have completed remotely and in the wallet DB before
     # the swap journal commit. Cashu records the quote id on every minted proof,
     # which is the idempotency key we need to resume without minting or crediting
     # a different set of proofs.
-    existing = proofs_for_quote()
-    if existing:
-        return existing
-    before = wallet.available_balance.amount
+    if sum(p.amount for p in wallet.proofs if p.mint_id == quote_id) == amount:
+        return
 
-    async def do_mint() -> list[Proof]:
-        return await wallet.mint(amount, quote_id=quote_id)
+    journal = json.loads(swap.mint_outputs or "{}")
+    amounts = amount_split(amount)
+    if "destination" not in journal:
+        keyset = wallet.keyset_id
+        counter = await bump_secret_derivation(
+            db=wallet.db, keyset_id=keyset, by=len(amounts)
+        )
+        # Preserve any unresolved source change in the same journal.
+        journal["destination"] = [keyset, counter, len(amounts)]
+        await _update(swap, mint_outputs=json.dumps(journal))
 
+    keyset, counter, count = journal["destination"]
+    if count != len(amounts):
+        raise SwapPendingError("Inconsistent destination output range")
+    secrets_, rs, paths = await wallet.generate_secrets_from_to(
+        counter, counter + count - 1, keyset_id=keyset
+    )
+    outputs, rs = wallet._construct_outputs(amounts, secrets_, rs, keyset_id=keyset)
+    quote = await get_bolt11_mint_quote(db=wallet.db, quote=quote_id)
+    signature = (
+        nut20.sign_mint_quote(quote_id, outputs, quote.privkey)
+        if quote and quote.privkey
+        else None
+    )
     try:
-        return await run_mint_operation(
-            do_mint,
+        promises = await run_mint_operation(
+            lambda: LedgerAPI.mint(wallet, outputs, quote_id, signature),
             op_name="swap_mint_on_destination",
-            mint_url=mint_url,
+            mint_url=swap.destination_mint,
             retry_timeouts=False,
         )
     except Exception as error:
         text = str(error).lower()
-        if "11003" not in text and "outputs already signed" not in text:
+        if not (
+            _quote_already_issued(error)
+            or "11003" in text
+            or "outputs already signed" in text
+        ):
             raise
-        logger.warning(
-            "Swap mint outputs already signed; recovering orphaned proofs",
-            extra={"mint_url": mint_url, "quote_id": quote_id, "amount": amount},
+        found, restored = await run_mint_operation(
+            lambda: LedgerAPI.restore_promises(wallet, outputs),
+            op_name="swap_restore_destination",
+            mint_url=swap.destination_mint,
+            retry_timeouts=False,
         )
-        for keyset_id in list(wallet.keysets):
-            await wallet.restore_tokens_for_keyset(keyset_id, to=1, batch=25)
-        await wallet.load_proofs(reload=True)
-        recovered_for_quote = proofs_for_quote()
-        if recovered_for_quote:
-            return recovered_for_quote
-        gained = wallet.available_balance.amount - before
-        if gained < amount:
-            raise TokenConsumedError(
-                f"Swap recovery restored {gained} of {amount}; manual reconciliation required"
-            ) from error
-        recovered = [p for p in wallet.proofs if not p.reserved]
-        try:
-            # offline: never ask the mint to split here, the budget is spent.
-            picked, _ = await wallet.select_to_send(
-                recovered, amount, set_reserved=False, offline=True
-            )
-        except Exception as selection_error:
-            raise TokenConsumedError(
-                "Swap recovery restored proofs but none match the swapped amount; "
-                "manual reconciliation required"
-            ) from selection_error
-        return picked
+        by_output = {o.B_: p for o, p in zip(found, restored)}
+        if any(o.B_ not in by_output for o in outputs):
+            raise SwapPendingError("Incomplete destination restore") from error
+        promises = [by_output[o.B_] for o in outputs]
+
+    if len(promises) != count or any(
+        p.id != keyset or p.amount != a for p, a in zip(promises, amounts)
+    ):
+        raise SwapPendingError("Unexpected destination signatures")
+
+    # A worker may have stored or spent the proofs before the journal commit.
+    stored = {p.secret: p for p in wallet.proofs}
+    missing = []
+    async with wallet.db.connect() as conn:
+        for i, secret in enumerate(secrets_):
+            if secret not in stored and not await conn.fetchone(
+                "SELECT 1 FROM proofs_used WHERE secret = :secret", {"secret": secret}
+            ):
+                missing.append(i)
+    if missing:
+        proofs = await wallet._construct_proofs(
+            [promises[i] for i in missing],
+            [secrets_[i] for i in missing],
+            [rs[i] for i in missing],
+            [paths[i] for i in missing],
+        )
+        stored.update((p.secret, p) for p in proofs)
+    async with wallet.db.connect() as conn:
+        now = int(time.time())
+        await update_bolt11_mint_quote(
+            db=wallet.db,
+            quote=quote_id,
+            state=MintQuoteState.issued,
+            amount_paid=amount,
+            amount_issued=amount,
+            paid_time=now,
+            updated_at=now,
+            conn=conn,
+        )
+        for secret in secrets_:
+            if secret in stored:
+                await update_proof(stored[secret], mint_id=quote_id, conn=conn)
+                stored[secret].mint_id = quote_id
 
 
 async def _finish_swap_in(
@@ -899,17 +929,18 @@ async def _finish_swap_in(
 
     async with wallet_operation_guard():
         if swap.status == "melted":
+            # Another worker may have minted while we waited for the lock.
+            current = await _load_swap(swap.id)
+            if current is None:
+                raise SwapPendingError("Swap journal missing")
+            if current.status == "credited":
+                return credited_msats()
+            swap.status = current.status
+            swap.mint_outputs = current.mint_outputs
+        if swap.status == "melted":
             dest_wallet = await get_wallet(swap.destination_mint, swap.destination_unit)
             try:
-                await _mint_with_recovery(
-                    dest_wallet,
-                    swap.destination_amount,
-                    str(swap.mint_quote_id),
-                    mint_url=swap.destination_mint,
-                )
-            except TokenConsumedError as error:
-                await _update(swap, error=str(error))
-                raise
+                await _mint_with_recovery(dest_wallet, swap)
             except Exception as error:
                 # Invoice is paid; the quote stays mintable. Leave the row for
                 # the reconciler rather than losing track of settled money.
