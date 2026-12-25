@@ -390,3 +390,24 @@ async def test_raw_send_to_lnurl_succeeds_on_explicit_paid_response() -> None:
     assert paid > 0
     wallet.melt.assert_awaited_once()
     wallet.get_melt_quote.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [502, 504])
+async def test_gateway_error_keeps_inputs_until_the_quote_settles(status: int) -> None:
+    wallet, proofs = _wallet()
+    request = httpx.Request("POST", f"{wallet.url}/v1/melt/bolt11")
+    wallet.melt.side_effect = httpx.HTTPStatusError(
+        "gateway error",
+        request=request,
+        response=httpx.Response(status, request=request),
+    )
+    wallet.get_melt_quote = AsyncMock(side_effect=httpx.ReadTimeout("offline"))
+    data, invoice = _lnurl_patches()
+    with data, invoice, pytest.raises(MeltOutcomeAmbiguousError):
+        await raw_send_to_lnurl(wallet, proofs, "owner@ln.tld", "sat", amount=1000)
+    wallet.melt.assert_awaited_once()
+    wallet.set_reserved_for_melt.assert_awaited_once_with(
+        proofs, reserved=True, quote_id="q"
+    )
+    wallet.set_reserved_for_send.assert_awaited_once_with(proofs, reserved=True)

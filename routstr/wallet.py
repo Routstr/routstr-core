@@ -43,6 +43,7 @@ from .mint import (
 from .payment.lnurl import (
     InvoiceRateLimitedError,
     MeltUnpaidError,
+    protected_melt,
     raw_send_to_lnurl,
     wait_for_invoice_request_spacing,
 )
@@ -180,6 +181,14 @@ _mint_metadata_load_locks: dict[str, asyncio.Lock] = {}
 
 class Wallet(_CashuWallet):
     """Cashu adapter that preserves HTTP 429 for Routstr's mint policy."""
+
+    async def set_reserved_for_melt(
+        self, proofs: list[Proof], reserved: bool, quote_id: str | None
+    ) -> None:
+        if not reserved and protected_melt.get():
+            # Only the LNURL caller can distinguish a definitive rejection.
+            return
+        await super().set_reserved_for_melt(proofs, reserved, quote_id)
 
     @staticmethod
     def raise_on_error_request(resp: httpx.Response) -> None:
