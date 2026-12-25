@@ -365,6 +365,13 @@ async def calculate_discounted_max_cost(
             delta = math.floor(estimated_prompt_delta_sats * 1000)
             discounts["prompt_delta_msats"] = delta
             adjusted = adjusted - delta
+        elif estimated_prompt_delta_sats < 0 and batched_prompt_count(body, path) > 1:
+            # The prompt ceiling bounds one prompt by the context window, but a
+            # batch sends every prompt separately and the upstream bills them
+            # all. Hold the whole estimate so the batch cannot overrun it.
+            delta = math.floor(estimated_prompt_delta_sats * 1000)
+            discounts["prompt_delta_msats"] = delta
+            adjusted = adjusted - delta
 
     # Completion caps arrive under several names: ``max_tokens`` (legacy
     # chat), ``max_completion_tokens`` (modern chat) and ``max_output_tokens``
@@ -524,13 +531,29 @@ def legacy_completion_prompt_count(body: dict, path: str) -> int:
     if canonical_path != "completions":
         return 1
 
-    prompt = body.get("prompt")
+    return _prompt_batch_size(body.get("prompt"))
+
+
+def _prompt_batch_size(prompt: object) -> int:
+    """Items in a prompt array: a flat token-ID array is one prompt."""
     if not isinstance(prompt, list) or not prompt:
         return 1
     if all(isinstance(token, int) and not isinstance(token, bool) for token in prompt):
         return 1
     if all(isinstance(item, (str, list)) for item in prompt):
         return len(prompt)
+    return 1
+
+
+def batched_prompt_count(body: dict, path: str) -> int:
+    """Prompts a request sends separately: legacy /completions ``prompt`` or
+    /embeddings ``input`` arrays. Each fits the context window on its own, so
+    together they can exceed the single-prompt ceiling."""
+    endpoint = path.strip("/").removeprefix("v1/")
+    if endpoint == "completions":
+        return _prompt_batch_size(body.get("prompt"))
+    if endpoint == "embeddings":
+        return _prompt_batch_size(body.get("input"))
     return 1
 
 
