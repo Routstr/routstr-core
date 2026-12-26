@@ -3930,9 +3930,8 @@ async def test_the_pump_does_not_read_the_next_request_as_a_failed_settlement(
     monkeypatch.setattr(cws, "_settle", settle)
     errors: list[Any] = []
     monkeypatch.setattr(cws, "_node_error", lambda *a: errors.append(a))
-    await cws._on_sidecar_text(
-        json.dumps({"type": "usage", "sid": SID, "n": 1}), None, state
-    )  # type: ignore[arg-type]
+    usage = json.dumps({"type": "usage", "sid": SID, "n": 1})
+    await cws._on_sidecar_text(usage, None, state)  # type: ignore[arg-type]
     assert errors == []
 
 
