@@ -1164,3 +1164,120 @@ async def test_only_an_unspent_deposit_token_is_released(
     stored = await row()
     assert stored.status == ("failed" if usable else "redeeming")
     assert (stored.token_hash is None) is usable
+
+
+async def test_inbound_mint_recovers_only_its_reserved_range(
+    mint: FakeMint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted = await _trusted_wallet()
+    await trusted.load_keysets_from_db()
+    await trusted.activate_keyset()
+    await _store_quote(trusted, TRUSTED, "")
+    mint.keysets = [TRUSTED_KEYS]
+    mint.lose_answer = True
+    async with db.create_session() as session:
+        session.add(db.ApiKey(hashed_key="buyer", balance=0))
+        await session.commit()
+    swap = CashuSwap(
+        direction="in",
+        status="melted",
+        api_key_hashed_key="buyer",
+        source_mint=FOREIGN,
+        source_unit="sat",
+        source_amount=12,
+        destination_mint=TRUSTED,
+        destination_unit="sat",
+        destination_amount=AMOUNT,
+        token="cashuAforeign",
+        mint_quote_id=QUOTE,
+    )
+    await fms._save(swap)
+    with pytest.raises(wallet.SwapPendingError):
+        await fms._finish_swap_in(swap)
+    assert mint.issued
+    async with db.create_session() as session:
+        assert await db.total_user_liability(session) == AMOUNT * 1000
+        assert (
+            await db.user_liability_for_mint_and_unit(session, TRUSTED, "sat")
+            == AMOUNT * 1000
+        )
+    signed = set(mint.signed)
+    secrets, rs, _ = await trusted.generate_n_secrets(3)
+    unrelated, _ = trusted._construct_outputs([1, 2, 8], secrets, rs)
+    assert signed.isdisjoint(o.B_ for o in unrelated)
+    _, counter = await _trusted_state(trusted)
+    monkeypatch.setattr(
+        trusted, "get_spent_proofs_check_states_batched", AsyncMock(return_value=[])
+    )
+    await fms._finish_swap_in(await _stored(swap))
+    assert mint.seen == signed
+    assert (await _trusted_state(trusted))[1] == counter
+    assert (await _stored(swap)).status == "credited"
+    async with db.create_session() as session:
+        buyer = await session.get(db.ApiKey, "buyer")
+        assert buyer is not None and buyer.balance == AMOUNT * 1000
+        assert await db.total_user_liability(session) == AMOUNT * 1000
+
+
+@pytest.mark.parametrize("answer_lost", [False, True])
+async def test_inbound_mint_survives_a_retired_keyset(
+    mint: FakeMint, monkeypatch: pytest.MonkeyPatch, answer_lost: bool
+) -> None:
+    trusted = await _trusted_wallet()
+    await trusted.load_keysets_from_db()
+    await trusted.activate_keyset()
+    await _store_quote(trusted, TRUSTED, "")
+    old, new = Keyset("trusted-seed"), Keyset("rotated-seed")
+    mint.keysets = [old, new]
+
+    async def load_mint(**_: Any) -> None:
+        for keyset in mint.keysets:
+            trusted.keysets[keyset.id] = keyset.for_wallet(TRUSTED)
+        await store_keyset(new.for_wallet(TRUSTED), db=trusted.db)
+        await trusted.activate_keyset()
+
+    monkeypatch.setattr(trusted, "load_mint", load_mint)
+    monkeypatch.setattr(
+        trusted, "get_spent_proofs_check_states_batched", AsyncMock(return_value=[])
+    )
+    async with db.create_session() as session:
+        session.add(db.ApiKey(hashed_key="buyer", balance=0))
+        await session.commit()
+    swap = CashuSwap(
+        direction="in",
+        status="melted",
+        api_key_hashed_key="buyer",
+        source_mint=FOREIGN,
+        source_unit="sat",
+        source_amount=12,
+        destination_mint=TRUSTED,
+        destination_unit="sat",
+        destination_amount=AMOUNT,
+        token="cashuAforeign",
+        mint_quote_id=QUOTE,
+    )
+    await fms._save(swap)
+    if answer_lost:
+        mint.lose_answer = True
+        with pytest.raises(wallet.SwapPendingError):
+            await fms._finish_swap_in(swap)
+        mint_ = LedgerAPI.mint
+
+        # This mint checks the keyset before it checks the quote.
+        async def keyset_first(self: Any, outputs: Any, *args: Any) -> Any:
+            if outputs[0].id == old.id:
+                raise Exception("Mint Error: keyset is inactive (Code: 12002)")
+            return await mint_(self, outputs, *args)
+
+        monkeypatch.setattr(LedgerAPI, "mint", keyset_first)
+    old.active = False
+
+    await fms._finish_swap_in(await _stored(swap))
+
+    assert (await _stored(swap)).status == "credited"
+    minted = [p for p in await get_proofs(db=trusted.db) if p.mint_id == QUOTE]
+    assert sum(p.amount for p in minted) == AMOUNT
+    assert {p.id for p in minted} == {old.id if answer_lost else new.id}
+    async with db.create_session() as session:
+        buyer = await session.get(db.ApiKey, "buyer")
+        assert buyer is not None and buyer.balance == AMOUNT * 1000

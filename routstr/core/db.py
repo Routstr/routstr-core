@@ -1669,14 +1669,21 @@ def _unsettled_x_cashu_msats(*filters: Any) -> Any:
     )
 
 
-def _signed_deposits_msats(*filters: Any) -> Any:
+def _inbound_swap_liability_msats(*filters: Any) -> Any:
     amount = col(CashuSwap.destination_amount)
     msats = case(
         (col(CashuSwap.destination_unit) == "msat", amount), else_=amount * 1000
     )
     return (
         select(func.coalesce(func.sum(msats), 0))
-        .where(col(CashuSwap.status) == "signed", *filters)
+        .where(
+            (col(CashuSwap.status) == "signed")
+            | (
+                (col(CashuSwap.direction) == "in")
+                & col(CashuSwap.status).in_(("melted", "minted"))
+            ),
+            *filters,
+        )
         .scalar_subquery()
     )
 
@@ -1684,9 +1691,9 @@ def _signed_deposits_msats(*filters: Any) -> Any:
 async def total_user_liability(db_session: AsyncSession) -> int:
     """Return all outstanding user funds in millisatoshis.
 
-    Key balances, unresolved refunds, deposits and unsettled X-Cashu payments are summed
-    in one statement so a claim opened between two reads cannot be missed by
-    both.
+    Key balances, unresolved refunds, deposits, inbound swaps and unsettled
+    X-Cashu payments are summed in one statement so a claim opened between two
+    reads cannot be missed by both.
     """
     key_balances = select(func.coalesce(func.sum(ApiKey.balance), 0)).scalar_subquery()
     unresolved_refunds = (
@@ -1699,7 +1706,7 @@ async def total_user_liability(db_session: AsyncSession) -> int:
             key_balances
             + unresolved_refunds
             + _unsettled_x_cashu_msats()
-            + _signed_deposits_msats()
+            + _inbound_swap_liability_msats()
         )
     )
     return int(result.one() or 0)
@@ -1733,7 +1740,7 @@ async def user_liability_for_mint_and_unit(
         select(
             key_balances
             + unresolved_refunds
-            + _signed_deposits_msats(
+            + _inbound_swap_liability_msats(
                 col(CashuSwap.destination_mint) == mint_url,
                 col(CashuSwap.destination_unit) == unit,
             )

@@ -239,6 +239,13 @@ async def _swap_env(
         patch.object(fms, "_mint_refund", foreign.mint_refund),
         patch.object(
             fms,
+            "_mint_with_recovery",
+            lambda w, swap: w.mint(
+                swap.destination_amount, quote_id=swap.mint_quote_id
+            ),
+        ),
+        patch.object(
+            fms,
             "get_supported_mint_units",
             AsyncMock(return_value=supported_units or ["sat"]),
         ),
@@ -817,14 +824,20 @@ async def test_mint_recovery_reuses_proofs_tagged_with_quote() -> None:
         mint=mint,
     )
 
-    recovered = await fms._mint_with_recovery(
+    await fms._mint_with_recovery(
         fake_wallet,
-        998,
-        "mint-998",
-        mint_url=PRIMARY,
+        CashuSwap(
+            direction="in",
+            destination_amount=998,
+            mint_quote_id="mint-998",
+            source_mint=FOREIGN,
+            source_unit="sat",
+            source_amount=1000,
+            destination_mint=PRIMARY,
+            destination_unit="sat",
+        ),
     )
 
-    assert recovered == [proof]
     mint.assert_not_awaited()
 
 
