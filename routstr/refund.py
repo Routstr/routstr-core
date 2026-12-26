@@ -29,6 +29,7 @@ from .payment.lnurl import (
     LNURLError,
     MeltOutcomeAmbiguousError,
     MeltUnpaidError,
+    _with_reserved_inputs,
     get_lnurl_data,
 )
 from .wallet import (
@@ -669,15 +670,16 @@ async def _reconcile(refund: Refund, now: int) -> None:
                 )
         return
 
-    status = await check_bolt11_payment_status(
-        refund.mint_url, refund.unit, refund.quote_id
-    )
+    # Cashu can release inputs inside the status check on UNPAID.
+    recent = refund.updated_at > now - settings.refund_claim_timeout_seconds
+    poll = check_bolt11_payment_status(refund.mint_url, refund.unit, refund.quote_id)
+    status = await _with_reserved_inputs(poll) if recent else await poll
     if status == "paid":
         async with create_session() as session:
             await settle(session, refund)
     elif status == "unpaid":
         # A fresh melt can report unpaid briefly; trust it only after a timeout.
-        if refund.updated_at > now - settings.refund_claim_timeout_seconds:
+        if recent:
             logger.info(
                 "refund unpaid at the mint but too recent to release; waiting",
                 extra={"refund_id": refund.id, "updated_at": refund.updated_at},

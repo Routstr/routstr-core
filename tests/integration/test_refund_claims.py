@@ -414,20 +414,32 @@ async def test_reconcile_waits_before_trusting_recent_unpaid(
 ) -> None:
     """A just-dispatched melt can report unpaid before it turns pending, so an
     unpaid quote is only final once the claim has been quiet for a timeout."""
+    from cashu.wallet.wallet import Wallet as CashuWallet
+
+    adapter = object.__new__(wallet.Wallet)
+
+    async def unpaid(*args: object) -> str:
+        await adapter.set_reserved_for_melt([], reserved=False, quote_id=None)
+        return "unpaid"
+
     claim = await _open_ambiguous(integration_session, "quote-123")
-    with patch(
-        "routstr.refund.check_bolt11_payment_status", AsyncMock(return_value="unpaid")
+    with (
+        patch("routstr.refund.check_bolt11_payment_status", unpaid),
+        patch.object(CashuWallet, "set_reserved_for_melt") as release,
     ):
         await refund.reconcile_once()
+        release.assert_not_awaited()
     row = await _load_refund(integration_session, claim.id)
     assert row.status == "ambiguous"
     assert (await _load_key(integration_session)).balance == 0
 
     await _age_claim(integration_session, claim.id, 600)
-    with patch(
-        "routstr.refund.check_bolt11_payment_status", AsyncMock(return_value="unpaid")
+    with (
+        patch("routstr.refund.check_bolt11_payment_status", unpaid),
+        patch.object(CashuWallet, "set_reserved_for_melt") as release,
     ):
         await refund.reconcile_once()
+        release.assert_awaited_once()
     row = await _load_refund(integration_session, claim.id)
     assert row.status == "failed"
     assert (await _load_key(integration_session)).balance == BALANCE_MSATS

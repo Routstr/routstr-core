@@ -7,6 +7,7 @@ import math
 import socket
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any, TypedDict
 
 import httpx
@@ -17,7 +18,6 @@ from cashu.wallet.wallet import Proof, Wallet
 from ..cashu_compat import install_cashu_httpx_shim, install_cashu_mint_compat
 from ..mint import (
     is_mint_rate_limited,
-    is_mint_transport_error,
     run_mint_operation,
 )
 
@@ -31,6 +31,18 @@ try:
 except ModuleNotFoundError:  # pragma: no cover – allow runtime miss
     bech32_decode = None  # type: ignore
     convertbits = None  # type: ignore
+
+
+# Neither a lost POST response nor an early UNPAID poll rules out payment.
+protected_melt: ContextVar[bool] = ContextVar("protected_melt", default=False)
+
+
+async def _with_reserved_inputs(operation: Awaitable[Any]) -> Any:
+    token = protected_melt.set(True)
+    try:
+        return await operation
+    finally:
+        protected_melt.reset(token)
 
 
 class LNURLData(TypedDict):
@@ -534,11 +546,13 @@ async def raw_send_to_lnurl(
 
     try:
         melt_response = await run_mint_operation(
-            lambda: wallet.melt(
-                proofs=proofs,
-                invoice=bolt11_invoice,
-                fee_reserve_sat=change_budget,
-                quote_id=melt_quote_resp.quote,
+            lambda: _with_reserved_inputs(
+                wallet.melt(
+                    proofs=proofs,
+                    invoice=bolt11_invoice,
+                    fee_reserve_sat=change_budget,
+                    quote_id=melt_quote_resp.quote,
+                ),
             ),
             op_name="lnurl_melt",
             mint_url=str(wallet.url),
@@ -549,10 +563,15 @@ async def raw_send_to_lnurl(
             # Cooldown failures happen before dispatch, and HTTP 429 means the
             # mint rejected the request. Neither outcome may keep proofs
             # reserved as though a Lightning payment could still settle.
+            await wallet.set_reserved_for_melt(proofs, reserved=False, quote_id=None)
             await wallet.set_reserved_for_send(proofs, reserved=False)
             raise
-        if not is_mint_transport_error(error):
-            raise
+        if str(error) == "could not pay invoice." and error.__context__ is None:
+            # Cashu raises this exact error for a direct UNPAID response.
+            await wallet.set_reserved_for_melt(proofs, reserved=False, quote_id=None)
+            raise MeltUnpaidError(
+                "Cashu mint confirmed that the melt was unpaid"
+            ) from error
         # Cashu clears reservations on transport errors despite an unknown outcome.
         try:
             await wallet.set_reserved_for_melt(
@@ -577,7 +596,9 @@ async def raw_send_to_lnurl(
 
     try:
         quote = await run_mint_operation(
-            lambda: wallet.get_melt_quote(melt_quote_resp.quote),
+            lambda: _with_reserved_inputs(
+                wallet.get_melt_quote(melt_quote_resp.quote)
+            ),
             op_name="reconcile_lnurl_melt_quote",
             mint_url=str(wallet.url),
             retry_timeouts=False,
