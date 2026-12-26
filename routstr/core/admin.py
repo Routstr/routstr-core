@@ -29,6 +29,7 @@ from ..proxy import get_candidates, refresh_model_maps, reinitialize_upstreams
 from ..wallet import (
     InsufficientOwnerCashuBalance,
     get_cached_balances,
+    reconcile_admin_withdrawals,
     send_token_from_owner_locked,
     token_mint_url,
     wallet_operation_guard,
@@ -559,30 +560,44 @@ async def withdraw(
     if withdraw_request.unit not in ("sat", "msat"):
         raise HTTPException(status_code=400, detail="Unsupported Cashu unit")
 
-    try:
-        async with wallet_operation_guard():
+    async with wallet_operation_guard():
+        try:
             token = await send_token_from_owner_locked(
                 withdraw_request.amount,
                 withdraw_request.unit,
                 effective_mint,
                 fallback_on_owner_shortfall=True,
+                admin_withdrawal=True,
             )
-    except InsufficientOwnerCashuBalance as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except ValueError as error:
-        if str(error).startswith("Too many small coins"):
+        except InsufficientOwnerCashuBalance as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        raise
-    actual_mint = token_mint_url(token, effective_mint)
-    await store_cashu_transaction(
-        token=token,
-        amount=withdraw_request.amount,
-        unit=withdraw_request.unit,
-        mint_url=actual_mint,
-        typ="out",
-        collected=False,
-        source="admin",
-    )
+        except ValueError as error:
+            if str(error).startswith("Too many small coins"):
+                raise HTTPException(status_code=400, detail=str(error)) from error
+            raise
+        actual_mint = token_mint_url(token, effective_mint)
+        try:
+            await store_cashu_transaction(
+                token=token,
+                amount=withdraw_request.amount,
+                unit=withdraw_request.unit,
+                mint_url=actual_mint,
+                typ="out",
+                collected=False,
+                source="admin",
+            )
+        except (Exception, asyncio.CancelledError):
+            try:
+                await reconcile_admin_withdrawals()
+            except Exception as cleanup_error:
+                logger.critical(
+                    "Withdrawal reservation retained for reconciliation",
+                    extra={
+                        "mint_url": actual_mint,
+                        "error_type": type(cleanup_error).__name__,
+                    },
+                )
+            raise
     return {"token": token, "mint_url": actual_mint}
 
 
