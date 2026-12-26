@@ -616,10 +616,15 @@ async def pay_for_request(
     *,
     model: str | None = None,
     pricing: dict | None = None,
+    exact: bool = False,
 ) -> ReservationSnapshot:
-    """Reserve funds and return the durable identity for this request."""
-    # Ensure cost_per_request is at least the minimum allowed request cost
-    cost_per_request = max(cost_per_request, settings.min_request_msat)
+    """Reserve funds and return the durable identity for this request.
+
+    ``exact`` reserves the amount as given: a price the client was quoted,
+    which the whole reservation may be charged for."""
+    if not exact:
+        # Ensure cost_per_request is at least the minimum allowed request cost
+        cost_per_request = max(cost_per_request, settings.min_request_msat)
 
     billing_key = key
 
@@ -992,6 +997,10 @@ def _start_reservation_heartbeat(snapshot: ReservationSnapshot) -> None:
 
     lifetime = request_lifetime.get()
     deadline = asyncio.get_running_loop().time() + settings.max_request_lifetime_seconds
+    if lifetime is not None:
+        # A request whose owner set a longer lifetime than the HTTP default
+        # (a confidential session) keeps its lease for that whole lifetime.
+        deadline = max(deadline, lifetime.deadline)
 
     async def beat() -> None:
         try:

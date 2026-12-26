@@ -86,7 +86,7 @@ async def get_all_models_with_overrides(
     """
     from sqlmodel import select
 
-    from ..payment.models import _row_to_model
+    from ..payment.models import _row_to_model, carry_discovered_billing
 
     async with create_session() as session:
         result = await session.exec(select(ModelRow).where(ModelRow.enabled))
@@ -128,8 +128,9 @@ async def get_all_models_with_overrides(
                     apply_provider_fee=True,
                     provider_fee=provider_fee,
                     provider_type=upstream.provider_type,
+                    discovered=model,
                 )
-                overridden.usage_multipliers = model.usage_multipliers
+                carry_discovered_billing(overridden, model)
                 all_models[(model.id.lower(), provider_key)] = overridden
             elif model.enabled:
                 all_models[(model.id.lower(), provider_key)] = model

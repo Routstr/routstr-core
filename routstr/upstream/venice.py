@@ -18,6 +18,8 @@ from ..payment.image_pricing import (
     resolution_label,
 )
 from ..payment.models import Architecture, Model, Pricing, Reasoning, TopProvider
+from ..payment.pricing_tiers import PricingTier
+from ..payment.rates import is_usable_rate
 from . import messages_dispatch
 from .base import BaseUpstreamProvider
 from .reasoning_effort import EFFORT_RANK, apply_reasoning_effort
@@ -292,6 +294,63 @@ def _labels(values: Any, case: Callable[[str], str]) -> list[str]:
     if not isinstance(values, list):
         return []
     return [case(str(value)) for value in values]
+
+
+def _long_context_tiers(
+    raw: Any, base: Pricing, model_id: str
+) -> list[PricingTier] | None:
+    """Venice's ``extended`` rates as whole-request pricing tiers.
+
+    Once a prompt has more than ``context_token_threshold`` tokens, Venice
+    bills the entire request at the ``extended`` rates. A rate the block does
+    not name stays the base one. A malformed block is ignored with a warning:
+    the model is then sold at its base rates.
+    """
+    extended = raw.get("extended") if isinstance(raw, dict) else None
+    if extended is None:
+        return None
+
+    def rate(name: str, base_rate: float) -> float:
+        if extended.get(name) is None:
+            return base_rate
+        usd = _usd(extended[name])
+        if usd is None or not is_usable_rate(usd):
+            raise ValueError(f"unusable rate {name!r}")
+        return usd / _USD_PER_MILLION
+
+    try:
+        if not isinstance(extended, dict):
+            raise ValueError("not an object")
+        threshold = extended.get("context_token_threshold")
+        if (
+            not isinstance(threshold, int)
+            or isinstance(threshold, bool)
+            or threshold <= 0
+        ):
+            raise ValueError("no usable context_token_threshold")
+        above = PricingTier(
+            up_to_tokens=None,
+            prompt=rate("input", base.prompt),
+            completion=rate("output", base.completion),
+            input_cache_read=rate("cache_input", base.input_cache_read),
+            input_cache_write=rate("cache_write", base.input_cache_write),
+        )
+    except ValueError as e:
+        logger.warning(
+            "Ignoring malformed Venice long-context pricing",
+            extra={"model_id": model_id, "error": str(e)},
+        )
+        return None
+    return [
+        PricingTier(
+            up_to_tokens=threshold,
+            prompt=base.prompt,
+            completion=base.completion,
+            input_cache_read=base.input_cache_read,
+            input_cache_write=base.input_cache_write,
+        ),
+        above,
+    ]
 
 
 _EFFORT_RANK_INDEX = {effort: index for index, effort in enumerate(EFFORT_RANK)}
@@ -676,6 +735,9 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
                 instruct_type=None,
             ),
             pricing=pricing,
+            pricing_tiers=None
+            if model_type in _IMAGE_TYPES
+            else _long_context_tiers(spec.get("pricing"), pricing, str(model_id)),
             image_pricing=image_pricing,
             top_provider=TopProvider(
                 context_length=int(context_length) if context_length else None,
@@ -701,8 +763,8 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
                 image_output=per_image,
             )
 
-        # The ``extended`` tier some models charge past a context threshold is
-        # ignored: billing it would overcharge every request staying under it.
+        # The ``extended`` rates of prompts past a threshold are the model's
+        # pricing tiers (``_long_context_tiers``), not part of these.
         input_usd = _usd(raw.get("input"))
         output_usd = _usd(raw.get("output"))
         # Embeddings produce no completion tokens, so only they may omit an
