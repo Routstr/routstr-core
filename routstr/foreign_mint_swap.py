@@ -813,6 +813,15 @@ async def swap_in_and_credit(
     )
 
 
+async def _reserve_destination(
+    wallet: Wallet, swap: CashuSwap, journal: dict[str, Any], count: int
+) -> None:
+    keyset = wallet.keyset_id
+    counter = await bump_secret_derivation(db=wallet.db, keyset_id=keyset, by=count)
+    journal["destination"].append([keyset, counter])
+    await _update(swap, mint_outputs=json.dumps(journal))
+
+
 async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
     """Mint for a paid quote; recover proofs the mint already signed once."""
     quote_id = str(swap.mint_quote_id)
@@ -827,22 +836,20 @@ async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
 
     journal = json.loads(swap.mint_outputs or "{}")
     amounts = amount_split(amount)
-    if "destination" not in journal:
-        keyset = wallet.keyset_id
-        counter = await bump_secret_derivation(
-            db=wallet.db, keyset_id=keyset, by=len(amounts)
-        )
-        # Preserve any unresolved source change in the same journal.
-        journal["destination"] = [keyset, counter, len(amounts)]
-        await _update(swap, mint_outputs=json.dumps(journal))
+    count = len(amounts)
+    # Preserve any unresolved source change in the same journal.
+    ranges = journal.setdefault("destination", [])
+    if not ranges:
+        await _reserve_destination(wallet, swap, journal, count)
 
-    keyset, counter, count = journal["destination"]
-    if count != len(amounts):
-        raise SwapPendingError("Inconsistent destination output range")
-    secrets_, rs, paths = await wallet.generate_secrets_from_to(
-        counter, counter + count - 1, keyset_id=keyset
-    )
-    outputs, rs = wallet._construct_outputs(amounts, secrets_, rs, keyset_id=keyset)
+    async def derive(keyset: str, counter: int) -> tuple[Any, ...]:
+        secrets_, rs, paths = await wallet.generate_secrets_from_to(
+            counter, counter + count - 1, keyset_id=keyset
+        )
+        outputs, rs = wallet._construct_outputs(amounts, secrets_, rs, keyset_id=keyset)
+        return keyset, secrets_, rs, paths, outputs
+
+    keyset, secrets_, rs, paths, outputs = await derive(*ranges[-1])
     quote = await get_bolt11_mint_quote(db=wallet.db, quote=quote_id)
     signature = (
         nut20.sign_mint_quote(quote_id, outputs, quote.privkey)
@@ -858,22 +865,40 @@ async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
         )
     except Exception as error:
         text = str(error).lower()
+        if ("(code: 12001)" in text or "(code: 12002)" in text) and len(
+            ranges
+        ) < _MAX_REFUND_ATTEMPTS:
+            await run_mint_operation(
+                lambda: wallet.load_mint(force_refresh=True),
+                op_name="swap_refresh_keysets",
+                mint_url=swap.destination_mint,
+            )
+            if wallet.keyset_id == keyset:
+                raise
+            # A quote is issued once, so a new range cannot double an older one.
+            # Older ranges stay journaled in case the mint did sign one.
+            await _reserve_destination(wallet, swap, journal, count)
+            return await _mint_with_recovery(wallet, swap)
         if not (
             _quote_already_issued(error)
             or "11003" in text
             or "outputs already signed" in text
         ):
             raise
-        found, restored = await run_mint_operation(
-            lambda: LedgerAPI.restore_promises(wallet, outputs),
-            op_name="swap_restore_destination",
-            mint_url=swap.destination_mint,
-            retry_timeouts=False,
-        )
-        by_output = {o.B_: p for o, p in zip(found, restored)}
-        if any(o.B_ not in by_output for o in outputs):
+        for reserved in reversed(ranges):
+            keyset, secrets_, rs, paths, outputs = await derive(*reserved)
+            found, restored = await run_mint_operation(
+                lambda: LedgerAPI.restore_promises(wallet, outputs),
+                op_name="swap_restore_destination",
+                mint_url=swap.destination_mint,
+                retry_timeouts=False,
+            )
+            by_output = {o.B_: p for o, p in zip(found, restored)}
+            if all(o.B_ in by_output for o in outputs):
+                promises = [by_output[o.B_] for o in outputs]
+                break
+        else:
             raise SwapPendingError("Incomplete destination restore") from error
-        promises = [by_output[o.B_] for o in outputs]
 
     if len(promises) != count or any(
         p.id != keyset or p.amount != a for p, a in zip(promises, amounts)
