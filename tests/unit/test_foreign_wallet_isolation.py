@@ -1089,3 +1089,78 @@ async def test_same_mint_interruption_restores_one_receipt(
             buyer = await session.get(db.ApiKey, "buyer")
             assert buyer is not None and buyer.balance == 4000
         assert await db.total_user_liability(session) == 4000
+
+
+@pytest.mark.parametrize(
+    "code, state, usable",
+    [
+        (10001, None, True),
+        (11002, None, True),
+        (12002, None, True),
+        (11003, None, False),
+        (None, "UNSPENT", True),
+        (None, "PENDING", False),
+        (None, "SPENT", False),
+    ],
+)
+async def test_only_an_unspent_deposit_token_is_released(
+    mint: FakeMint,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int | None,
+    state: str | None,
+    usable: bool,
+) -> None:
+    from cashu.core.base import ProofSpentState, ProofState, TokenV3, TokenV3Token
+    from cashu.core.models import PostCheckStateResponse
+    from sqlmodel import select
+
+    from routstr.mint import MintError
+
+    trusted = await _trusted_wallet()
+    await trusted.load_keysets_from_db()
+    await trusted.activate_keyset()
+    monkeypatch.setattr(wallet, "get_wallet", AsyncMock(return_value=trusted))
+    monkeypatch.setattr(trusted, "load_mint_keysets", AsyncMock())
+    proof = _handed_out()
+    proof.secret = "incoming"
+    token = TokenV3(
+        token=[TokenV3Token(mint=TRUSTED, proofs=[proof])], _unit="sat"
+    ).serialize()
+
+    async def split(*_: Any) -> None:
+        if state:
+            raise TimeoutError("lost")
+        raise MintError("refused", code)
+
+    async def check(_: Any, proofs: list[Proof]) -> PostCheckStateResponse:
+        return PostCheckStateResponse(
+            states=[ProofState(Y=p.Y, state=ProofSpentState(state)) for p in proofs]
+        )
+
+    monkeypatch.setattr(LedgerAPI, "split", split)
+    monkeypatch.setattr(LedgerAPI, "check_proof_state", check)
+
+    async with db.create_session() as session:
+        key = db.ApiKey(hashed_key="buyer")
+        session.add(key)
+        await session.commit()
+        with pytest.raises(Exception) as raised:
+            await wallet.credit_balance(token, key, session)
+    assert isinstance(raised.value, wallet.TokenConsumedError) is not (
+        usable and state is None
+    )
+
+    async def row() -> CashuSwap:
+        async with db.create_session() as session:
+            return (await session.exec(select(CashuSwap))).one()
+
+    if state:
+        MintRateGuard._guards.clear()
+        await fms.reconcile_swaps_once()
+        # The split could still be on its way to the mint.
+        assert (await row()).status == "redeeming"
+        await fms._update(await row(), created_at=0, claimed_at=None)
+        await fms.reconcile_swaps_once()
+    stored = await row()
+    assert stored.status == ("failed" if usable else "redeeming")
+    assert (stored.token_hash is None) is usable

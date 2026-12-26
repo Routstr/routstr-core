@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from cashu.core.base import BlindedSignature, Proof
+from cashu.core.base import BlindedSignature, Proof, ProofSpentState
 from cashu.wallet.crud import bump_secret_derivation
 from cashu.wallet.helpers import deserialize_token_from_string
 from cashu.wallet.v1_api import LedgerAPI
@@ -13,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import instance_state
 
 from .core import db
+from .core.settings import settings
 from .mint import MintError, is_mint_rate_limited, run_mint_operation
 from .topup_status import normalize_token
 
@@ -32,7 +34,7 @@ class Deposit:
     async def redeem(
         self, wallet: Wallet, proofs: list[Proof], mint: str, unit: str, fees: int
     ) -> int:
-        from .foreign_mint_swap import _save, _transition_status
+        from .foreign_mint_swap import _save
         from .wallet import SourceMintConnectionError, TokenConsumedError
 
         gross = sum(p.amount for p in proofs)
@@ -82,21 +84,12 @@ class Deposit:
         try:
             await _receive(wallet, swap, journal, proofs)
         except Exception as error:
-            rejected = isinstance(error, MintError) and error.code in (11001, 11005)
             if swap.status == "redeeming" and (
-                rejected
+                _rejected(error)
                 or isinstance(error, httpx.ConnectError)
                 or is_mint_rate_limited(error)
             ):
-                if await _transition_status(
-                    swap,
-                    "redeeming",
-                    "failed",
-                    token_hash=None,
-                    mint_outputs=None,
-                    token=None,
-                    api_key_hashed_key=None,
-                ):
+                if await _close(swap):
                     if isinstance(error, httpx.ConnectError):
                         raise SourceMintConnectionError(
                             "Issuing Cashu mint is unreachable"
@@ -104,6 +97,51 @@ class Deposit:
                     raise
             raise TokenConsumedError("Deposit awaiting reconciliation") from error
         return swap.destination_amount
+
+
+def _rejected(error: Exception) -> bool:
+    """Whether the mint refused the proofs, the transaction or the keyset.
+
+    Codes that say our outputs are signed or pending are not a refusal, and
+    neither is an error without a known code.
+    """
+    return (
+        isinstance(error, MintError)
+        and isinstance(error.code, int)
+        and 10000 <= error.code < 13000
+        and error.code not in (10002, 11003, 11004)
+    )
+
+
+async def _close(swap: db.CashuSwap) -> bool:
+    """Forget a deposit that spent nothing, so its token can be used again."""
+    from .foreign_mint_swap import _transition_status
+
+    return await _transition_status(
+        swap,
+        "redeeming",
+        "failed",
+        token_hash=None,
+        mint_outputs=None,
+        token=None,
+        api_key_hashed_key=None,
+    )
+
+
+async def _never_spent(wallet: Wallet, swap: db.CashuSwap) -> bool:
+    """Whether the split did not happen and can no longer be on its way."""
+    if swap.created_at > time.time() - settings.refund_claim_timeout_seconds:
+        return False
+    proofs = deserialize_token_from_string(str(swap.token)).proofs
+    response = await run_mint_operation(
+        lambda: wallet.check_proof_state(proofs),
+        op_name="deposit_check_state",
+        mint_url=swap.source_mint,
+        retry_timeouts=False,
+    )
+    return len(response.states) == len(proofs) and all(
+        state.state == ProofSpentState.unspent for state in response.states
+    )
 
 
 async def _receive(
@@ -178,7 +216,12 @@ async def _receive(
 
 async def reconcile_deposit(swap_id: str) -> None:
     from .foreign_mint_swap import _load_swap
-    from .wallet import _apply_credit_locked, get_wallet, wallet_operation_guard
+    from .wallet import (
+        TokenConsumedError,
+        _apply_credit_locked,
+        get_wallet,
+        wallet_operation_guard,
+    )
 
     async with wallet_operation_guard():
         swap = await _load_swap(swap_id)
@@ -187,7 +230,13 @@ async def reconcile_deposit(swap_id: str) -> None:
         journal = json.loads(str(swap.mint_outputs))
         wallet = await get_wallet(swap.source_mint, swap.source_unit, load=False)
         await wallet.load_keysets_from_db()
-        await _receive(wallet, swap, journal)
+        try:
+            await _receive(wallet, swap, journal)
+        except TokenConsumedError:
+            if swap.status != "redeeming" or not await _never_spent(wallet, swap):
+                raise
+            await _close(swap)
+            return
         if swap.direction == "x-cashu":
             await db.store_cashu_transaction_with_retry(
                 token=str(swap.token),
