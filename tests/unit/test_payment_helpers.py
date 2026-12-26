@@ -189,6 +189,59 @@ def test_estimate_prompt_tokens_counts_every_string_in_the_body() -> None:
     assert estimate_prompt_tokens({"prompt": [[1, 2], [3, 4, 5]]}) >= 5
 
 
+def test_a_picture_counts_by_its_pixels_only_where_a_model_sees_it() -> None:
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    from routstr.payment.helpers import estimate_prompt_tokens
+
+    buffer = BytesIO()
+    Image.effect_noise((256, 256), 90).save(buffer, format="PNG")
+    data = base64.b64encode(buffer.getvalue()).decode()
+    url = f"data:image/png;base64,{data}"
+    chat = {"type": "image_url", "image_url": {"url": url}}
+    responses = {"type": "input_image", "image_url": url}
+    source = {"type": "base64", "media_type": "image/png", "data": data}
+    messages = {"type": "image", "source": source}
+    screenshot = {"type": "computer_screenshot", "image_url": url}
+
+    for body in (
+        {"messages": [{"role": "user", "content": [chat]}]},
+        {"input": [{"role": "user", "content": [responses]}]},
+        {"input": [{"type": "function_call_output", "output": [responses]}]},
+        {"input": [{"type": "computer_call_output", "output": screenshot}]},
+        {"messages": [{"role": "user", "content": [messages]}]},
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "content": [messages]}],
+                }
+            ]
+        },
+    ):
+        # 8x8 patches of 32px, 1.2 tokens each, and a few words around it.
+        assert 77 <= estimate_prompt_tokens(body) < 150, body.keys()
+
+    broken = {"type": "image_url", "image_url": {"url": url.replace("iVBOR", "word/")}}
+    call = {"type": "tool_use", "name": "f", "input": {"content": [messages]}}
+    text = {**messages, "source": {**source, "media_type": "text/plain"}}
+    text_url = {**responses, "image_url": url.replace("image/png", "text/plain")}
+    for hidden in (
+        {"tools": [messages]},
+        {"system": [messages]},
+        {"messages": [{"role": "user", "content": [{"type": "text", "text": url}]}]},
+        {"messages": [{"role": "user", "content": [{**chat, "text": url}]}]},
+        {"messages": [{"role": "user", "content": [broken]}]},
+        {"messages": [{"role": "assistant", "content": [call]}]},
+        {"messages": [{"role": "user", "content": [text]}]},
+        {"input": [{"role": "user", "content": [text_url]}]},
+    ):
+        assert estimate_prompt_tokens(hidden) >= len(data) // 3
+
+
 async def test_discount_counts_legacy_token_id_prompt() -> None:
     from routstr.payment.helpers import calculate_discounted_max_cost
 
@@ -406,7 +459,7 @@ async def test_discounted_max_cost_counts_responses_input_images() -> None:
     with (
         patch.object(settings, "fixed_pricing", False),
         patch.object(settings, "tolerance_percentage", 0),
-        patch.object(settings, "min_request_msat", 1000),
+        patch.object(settings, "min_request_msat", 1),
     ):
         cost_no_image = await calculate_discounted_max_cost(
             100_000, no_image, model_obj

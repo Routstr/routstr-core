@@ -5,6 +5,7 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from io import BytesIO
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, Iterator
 
 import httpx
@@ -562,8 +563,7 @@ def _sum_string_chars(node: Any) -> int:
     Nothing is excluded. Keys count because JSON-schema property names are
     forwarded to the provider, and no exclusion rule can be trusted here: every
     part of the body is caller-controlled, so any carve-out (by key name or by
-    value shape) is a place to hide prompt weight for free. Inline image data is
-    therefore counted as text too, which only makes the discount smaller.
+    value shape) is a place to hide prompt weight for free.
     """
     if isinstance(node, str):
         return len(node)
@@ -584,15 +584,65 @@ def _count_prompt_token_ids(node: Any) -> int:
     return 0
 
 
+_PICTURE_PARTS = ("image_url", "input_image", "image", "computer_screenshot")
+# Each one is opened, before the key is checked. More of them count as text.
+_MAX_MEASURED_PICTURES = 1000
+
+
+def _inline_pictures(content: Any) -> Iterator[str]:
+    """Yield the picture data in chat, Messages and Responses content.
+
+    Only from where providers read a picture, and only if it is declared as one.
+    In a tool call or a tool definition, or declared as a document, the same data
+    reaches the model as text.
+    """
+    for part in content if isinstance(content, list) else [content]:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") in _PICTURE_PARTS:
+            source = part.get("image_url") or part.get("source")
+            if isinstance(source, dict):
+                data = source.get("url") or source.get("data")
+                declared = source.get("url") or source.get("media_type")
+            else:
+                data = declared = source
+            if isinstance(data, str) and str(declared).startswith(
+                ("data:image/", "image/")
+            ):
+                yield data
+        else:
+            yield from _inline_pictures(part.get("content"))
+            yield from _inline_pictures(part.get("output"))
+
+
+def _picture_tokens(data: str) -> int:
+    """Tokens of a base64 picture at full size, or as text if it is no picture."""
+    try:
+        picture = Image.open(
+            BytesIO(base64.b64decode(data[data.find(",") + 1 :])),
+            formats=("PNG", "JPEG", "GIF", "WEBP"),
+        )
+        return _calculate_original_image_tokens(*picture.size)
+    except Exception:
+        return len(data) // 3
+
+
 def estimate_prompt_tokens(body: dict) -> int:
     """Conservatively estimate prompt tokens for the whole provider-bound body.
 
     Every string counts, as do token IDs in legacy ``prompt`` and embeddings
     ``input`` arrays, so no forwarded field can hide prompt weight and shrink
-    its reservation.
+    its reservation. Only a picture counts by its pixels, not by its data.
     """
+    pictures = chain(
+        _inline_pictures(body.get("messages")), _inline_pictures(body.get("input"))
+    )
     return (
         _sum_string_chars(body) // 3
+        + sum(
+            _picture_tokens(data) - len(data) // 3
+            for data in islice(pictures, _MAX_MEASURED_PICTURES)
+        )
         + _count_prompt_token_ids(body.get("prompt"))
         + _count_prompt_token_ids(body.get("input"))
     )
