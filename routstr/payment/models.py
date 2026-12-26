@@ -544,6 +544,23 @@ def _build_model_from_row(
     return model
 
 
+def carry_discovered_billing(overridden: Model, discovered: Model) -> None:
+    """What a stored row cannot say about how the provider bills a model,
+    taken from the discovered one: the multipliers of its variants, the request
+    parameters it accepts, and every component it prices beyond the row's own.
+    A row replaces the price the node charges, not what the provider bills."""
+    overridden.usage_multipliers = discovered.usage_multipliers
+    overridden.supported_parameters = discovered.supported_parameters
+    keys = set(overridden.extra_pricing_keys or [])
+    keys.update(discovered.extra_pricing_keys or [])
+    for name in ("image", "image_output", "web_search", "internal_reasoning"):
+        if _priced(getattr(discovered.pricing, name)) and not _priced(
+            getattr(overridden.pricing, name)
+        ):
+            keys.add(name)
+    overridden.extra_pricing_keys = sorted(keys) or None
+
+
 def _row_to_model(
     row: ModelRow,
     apply_provider_fee: bool = False,

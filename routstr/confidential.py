@@ -790,7 +790,9 @@ def render_image_suffix(
 def images_endpoint(side_offer: dict[str, Any]) -> dict[str, Any] | None:
     """The sidecar's ``endpoints.images`` block when it is usable, else ``None``.
 
-    A malformed block disables images only; chat is unaffected.
+    A malformed block disables images only; chat is unaffected. So does a
+    sidecar on which no framing serves them: framing ``"1.1"`` always does,
+    framing ``"2"`` when its ``h2.kinds`` names them.
     """
     endpoints = side_offer.get("endpoints")
     ep = endpoints.get("images") if isinstance(endpoints, dict) else None
@@ -800,6 +802,14 @@ def images_endpoint(side_offer: dict[str, Any]) -> dict[str, Any] | None:
     if problem:
         logger.warning("confidential: sidecar images endpoint ignored: %s", problem)
         return None
+    try:
+        framings = sidecar_framings(side_offer)
+    except OfferRefused:
+        return None
+    if "1.1" not in framings:
+        block = h2_block(side_offer)
+        if block is None or "images" not in h2_kinds(block, True):
+            return None
     return ep
 
 
@@ -959,7 +969,7 @@ def priced_image_models(
     space = ep.get("param_space", {})
     out: dict[str, tuple[Candidate, list[dict]]] = {}
     for model in get_unique_models():
-        if not model_allowed(model.id, allowlist) or not produces_images(model):
+        if not produces_images(model):
             continue
         # Text to image only: inpaint and upscale need an input image.
         arch = getattr(model, "architecture", None)
@@ -971,8 +981,10 @@ def priced_image_models(
         # The suffix pins the provider's own spelling: the node's public ids
         # are lower-cased, and a provider may not accept that (Venice
         # answers 404 for a mis-cased model).
+        # It is also the id the sidecar checks against its allowlist, so the
+        # allowlist is matched against it, as for chat.
         upstream_id = upstream_model_id(cand.model)
-        if upstream_id is None:
+        if upstream_id is None or not model_allowed(upstream_id, allowlist):
             continue
         try:
             variants = image_variants(cand.model, space, pct)
@@ -2132,7 +2144,9 @@ async def _validate_bearer(auth: str, session: Any, min_cost: int = 0) -> Any:
     except SQLAlchemyError as exc:
         # The node's database failed under the check: whatever credential
         # was named, that is the node's own failure (§12.10 row 6).
-        logger.warning("confidential: the credential check hit a database error: %r", exc)
+        logger.warning(
+            "confidential: the credential check hit a database error: %r", exc
+        )
         raise BillingError(
             "the node could not check the credential now", 503, node_fault=True
         ) from exc
@@ -2167,14 +2181,17 @@ async def _sidecar_offer_for_reservation() -> dict[str, Any]:
         ) from exc
 
 
-async def _reserve_funds(key: Any, max_cost: int, session: Any) -> Any:
-    """``pay_for_request`` for an amount already computed. Its refusals of
+async def _reserve_funds(
+    key: Any, max_cost: int, session: Any, *, exact: bool = False
+) -> Any:
+    """``pay_for_request`` for an amount already computed, raised to the
+    node's minimum request unless ``exact``. Its refusals of
     the amount (402, an expired key's 403) are the request's; a 5xx it
     answers, or any failure of the write itself, is the node's own."""
     from .auth import pay_for_request
 
     try:
-        return await pay_for_request(key, max_cost, session)
+        return await pay_for_request(key, max_cost, session, exact=exact)
     except HTTPException as exc:
         out = _billing_error(exc)
         out.node_fault = exc.status_code >= 500
@@ -2582,7 +2599,9 @@ async def reserve_image(
         except HTTPException as exc:
             raise _credential_error(exc) from exc
         max_cost = per_image * count + max(fee, abandon)
-        snapshot = await _reserve_funds(key, max_cost, session)
+        # Exactly the quote: the reservation is what a request that is never
+        # settled costs, and the client was told no minimum above the price.
+        snapshot = await _reserve_funds(key, max_cost, session, exact=True)
         return Billing(
             key.hashed_key,
             model_id,

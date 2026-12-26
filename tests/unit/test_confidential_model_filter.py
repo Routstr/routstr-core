@@ -12,13 +12,18 @@ than it charges, so it is not offered.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import routstr.confidential as conf
+from routstr.algorithm import create_model_mappings
+from routstr.core.db import ModelRow
 from routstr.payment.models import Model
+from routstr.upstream.base import BaseUpstreamProvider
 
 HOST = "openrouter.ai"
 
@@ -217,6 +222,69 @@ def test_the_public_model_list_leaves_out_the_catalogue_fields(
     }
     assert _offered(monkeypatch, [row], flt) == set()
     assert model.dict()["supported_parameters"] == ["tools", "web_search_options"]
+
+
+def test_a_price_override_keeps_what_the_filter_reads() -> None:
+    """A stored row replaces the price the node charges. What the provider
+    bills beside the tokens, and which parameters the model accepts, still come
+    from the discovered model, or the filter would judge empty fields."""
+    from routstr.payment.models import carry_discovered_billing
+
+    found = Model(
+        **_raw(
+            "m",
+            params=["tools"],
+            pricing={
+                "prompt": "0.000001",
+                "completion": "0.000002",
+                "audio": "0.1",
+                "web_search": "0.01",
+            },
+        )
+    )
+    row = Model(**_raw("m", pricing={"prompt": "0.000003", "completion": "0.000004"}))
+    assert conf.filtered_out(row, {"web_search_options"}, set()) is not None
+    assert conf.filtered_out(row, set(), {"audio"}) is None
+    carry_discovered_billing(row, found)
+    assert row.pricing.prompt == 0.000003
+    assert conf.filtered_out(row, {"web_search_options"}, set()) is None
+    assert conf.filtered_out(row, {"tools"}, set()) == "supports tools"
+    assert conf.filtered_out(row, set(), {"audio"}) == "priced audio"
+    assert conf.filtered_out(row, set(), {"web_search"}) == "priced web_search"
+
+
+def test_the_served_model_map_keeps_what_the_filter_reads() -> None:
+    """The same through the map the node serves its models from."""
+    raw = _raw(
+        "m",
+        params=["tools"],
+        pricing={"prompt": "0.000001", "completion": "0.000002", "audio": "0.1"},
+    )
+    row = ModelRow(
+        id="m",
+        name="m",
+        description="",
+        created=1,
+        context_length=8192,
+        architecture=json.dumps(raw["architecture"]),
+        pricing=json.dumps({"prompt": 3e-6, "completion": 4e-6}),
+        enabled=True,
+        upstream_provider_id=1,
+    )
+    upstream = MagicMock(
+        spec=BaseUpstreamProvider,
+        db_id=1,
+        provider_type="generic",
+        base_url="https://example.invalid",
+        upstream_name="example",
+        provider_fee=1.0,
+        get_cached_models=MagicMock(return_value=[Model(**raw)]),
+    )
+    with patch("routstr.payment.models.sats_usd_price", return_value=0.001):
+        served, _, _ = create_model_mappings([upstream], {("m", 1): (row, 1.0)}, set())
+    assert served["m"].pricing.prompt == pytest.approx(3e-6)
+    assert served["m"].supported_parameters == ["tools"]
+    assert conf.filtered_out(served["m"], set(), {"audio"}) == "priced audio"
 
 
 @pytest.mark.parametrize(

@@ -100,6 +100,14 @@ class Settings(BaseSettings):
     confidential_max_active_per_ip: int = Field(
         default=16, ge=0, env="CONFIDENTIAL_MAX_ACTIVE_PER_IP"
     )
+    # Sockets per client address bucket still waiting for their setup, or
+    # whose setup is being reserved. One more closes the address's oldest
+    # that still waits for its setup. Raise it when many clients share one
+    # address (a NAT, a VPN, a proxy that hides the client's address).
+    # 0 disables the per-address limit (the pool's total stays).
+    confidential_max_pending_per_ip: int = Field(
+        default=4, ge=0, env="CONFIDENTIAL_MAX_PENDING_PER_IP"
+    )
     # Slot pressure on unused connections. When a setup finds the node or its
     # address full and no idle used connection to close, it closes an unused
     # connection (no settled request: armed, or open and idle) at least this

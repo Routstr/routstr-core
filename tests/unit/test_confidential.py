@@ -1348,7 +1348,7 @@ def test_idle_pre_setup_sockets_cannot_block_a_credentialed_setup(
     with ExitStack() as stack:
         idle = [
             stack.enter_context(_connect(client))
-            for _ in range(cws.MAX_PENDING_PER_ADDR + 2)
+            for _ in range(settings.confidential_max_pending_per_ip + 2)
         ]
         assert cws._active_sessions == 0
         with _connect(client) as ws:
@@ -1357,7 +1357,10 @@ def test_idle_pre_setup_sockets_cannot_block_a_credentialed_setup(
         # The oldest idle ones were closed to make room.
         err = json.loads(idle[0].receive_text())
         assert err["status"] == 503 and "pending" in err["reason"]
-        assert len(cws._pending_by_addr["testclient"]) <= cws.MAX_PENDING_PER_ADDR
+        assert (
+            len(cws._pending_by_addr["testclient"])
+            <= settings.confidential_max_pending_per_ip
+        )
     assert ledger.calls == ["check"] and len(dials.urls) == 1
     assert cws._active_sessions == 0 and cws._pending == {}
 
@@ -1386,13 +1389,15 @@ def test_idle_sockets_from_many_addresses_cannot_block_a_setup(
     assert ledger.calls == ["check"]
 
 
-def test_pending_pool_evicts_the_oldest_waiting_connection() -> None:
+def test_pending_pool_evicts_the_oldest_waiting_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     states = [cws.SessionState() for _ in range(4)]
     cws._pending.clear()
     cws._pending_by_addr.clear()
     try:
-        old = (cws.MAX_PENDING, cws.MAX_PENDING_PER_ADDR)
-        cws.MAX_PENDING, cws.MAX_PENDING_PER_ADDR = 3, 2
+        monkeypatch.setattr(cws, "MAX_PENDING", 3)
+        monkeypatch.setattr(settings, "confidential_max_pending_per_ip", 2)
         assert cws._admit_pending(states[0], "a") is None
         assert cws._admit_pending(states[1], "a") is None
         # The address's share is full: its oldest is evicted.
@@ -1417,8 +1422,12 @@ def test_pending_pool_evicts_the_oldest_waiting_connection() -> None:
         for st in list(cws._pending):
             cws._release_pending(st)
         assert cws._pending == {} and cws._pending_by_addr == {}
+        # 0: no limit per address, only the pool's own.
+        monkeypatch.setattr(settings, "confidential_max_pending_per_ip", 0)
+        many = [cws.SessionState() for _ in range(3)]
+        assert [cws._admit_pending(s, "a") for s in many] == [None] * 3
+        assert not any(s.evicted.is_set() for s in many)
     finally:
-        cws.MAX_PENDING, cws.MAX_PENDING_PER_ADDR = old
         cws._pending.clear()
         cws._pending_by_addr.clear()
 
@@ -4163,6 +4172,30 @@ async def test_reserve_image_is_the_flat_price_times_count(
     assert err.value.status == 409
 
 
+async def test_a_cheap_image_is_reserved_at_its_price_not_at_the_node_minimum(
+    monkeypatch: pytest.MonkeyPatch, billing_db: Any, fee_settings: None
+) -> None:
+    """A request the provider never answers costs its reservation, so an image
+    below ``MIN_REQUEST_MSAT`` must not be reserved at that minimum: the client
+    was quoted the price. A chat reservation keeps the minimum (its size, with
+    the minimum, is what the client expects)."""
+    side = {
+        "upstream_host": "api.venice.ai",
+        "v": 3,
+        "twopc": "split-public-3",
+        "head_template": "x",
+        "endpoints": {"images": _IMAGES_EP},
+    }
+    _images_world(monkeypatch, side)
+    monkeypatch.setattr(settings, "min_request_msat", 90_000)
+    block = conf.images_offer_block(side, 0)
+    conf._remember_offer("cd" * 32, conf.OfferTerms({}, 0, 0.0, 0, 0, block))
+    billing = await conf.reserve_image("hk", "zimg", "webp", 1, "cd" * 32)
+    assert billing.reserved_msats == billing.msat_per_image == 12_000
+    assert await conf.charge_reservation(billing) == 3_000_000 - 12_000
+    assert (await billing_db.key()).reserved_balance == 0
+
+
 def test_4k_variants_are_one_image_at_a_time() -> None:
     from routstr.payment.image_pricing import ImagePriceTier, ImagePricing
 
@@ -4240,6 +4273,12 @@ def test_image_offer_pins_the_providers_own_model_id(
     side = {"upstream_host": "api.venice.ai", "endpoints": {"images": _IMAGES_EP}}
     priced = conf.priced_image_models(side, 0)
     assert list(priced) == ["wai-Illustrious"]
+    # The sidecar checks its allowlist against the provider's id, so that is
+    # the spelling that counts here too, as for chat.
+    allowed = {**side, "model_allowlist": ["wai-Illustrious"]}
+    assert list(conf.priced_image_models(allowed, 0)) == ["wai-Illustrious"]
+    other = {**side, "model_allowlist": ["wai-illustrious"]}
+    assert conf.priced_image_models(other, 0) == {}
     # An operator-set forwarded id wins, as on the plain path.
     upstream.forwarded_model_id = "vendor/Wai"
     assert list(conf.priced_image_models(side, 0)) == ["vendor/Wai"]

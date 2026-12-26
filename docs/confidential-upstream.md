@@ -204,6 +204,7 @@ EHBP), at rates fixed when the request is accepted:
 | before `body_released`, the provider closed (`upstream_closed_early`) and the client disclosed its answer within 60 s (its error head, or a refusal) | settled by that answer, as the rows above |
 | before `body_released`, the provider closed and no answer was disclosed, whatever `response_bytes` and `client_caused` say (the bytes may be a TLS alert for a record the client corrupted on purpose) | as an abandoned request: the abandon fee, or the deposit on a connection with no settlement |
 | the node itself is stopped before the request's settlement began, also after `body_released` | nothing (`node_stopping`); the last frame is `error` 503 with `fault: "node"` |
+| after `body_released`, before the settlement began, the sidecar failed (its `fault: "node"`, or its socket ended with no last frame) while the client was connected and took its frames | nothing (`sidecar_failure`). A client that held the relay up for 5 s or more in all pays the reservation: a stalled socket can look like a dead sidecar, and the answer must not be free that way |
 | after `body_released` with no settlement, for any other reason | the reservation. (EHBP can charge nothing here because the node reads the usage itself; in this mode the client controls the disclosure.) |
 
 A usage disclosed before the sidecar's attestation, or a settlement the node
@@ -379,7 +380,7 @@ signed.
   2PC or proof channel quiet for 15 s (protected only while younger than the
   180 s 2PC limit), and no request queued, being reserved or in flight
   (except a framing-"1.1" request 1 that still has no ClientHello 15 s after
-  its acceptance: in that framing the request comes before the 2PC, so it
+  its `request_ok`: in that framing the request comes before the 2PC, so it
   does not hold the slot). A full address (its total, or
   `CONFIDENTIAL_MAX_UNUSED_PER_IP`) closes its own oldest. For a full node
   it is the oldest connection of the address holding the most such
@@ -488,6 +489,7 @@ signed.
 | `CONFIDENTIAL_RESERVE_MARGIN_TOKENS` | completion tokens reserved beyond the pinned `max_tokens` (a provider may bill a few more than the cap, and the charge never exceeds the reservation); only the hold grows; a usage with more completion tokens than `max_tokens` plus this is logged as a warning; in the signed offer as `reserve_margin_tokens` | `16` |
 | `CONFIDENTIAL_MAX_ACTIVE_PER_IP` | connections per client address in total (used or not); at the limit a setup closes the address's longest-idle used connection, else is refused (429); 0 disables | `16` |
 | `CONFIDENTIAL_MAX_UNUSED_PER_IP` | a new connection from a client address (IPv6: its /64) that already has this many unused ones (setup reserved, no request released yet; armed connections count) closes the address's oldest unused one past `CONFIDENTIAL_EVICT_UNUSED_AFTER_S`, else is refused (429); 0 disables | `12` |
+| `CONFIDENTIAL_MAX_PENDING_PER_IP` | sockets per client address (IPv6: its /64) still waiting for their setup or its reservation; one more closes the address's oldest that waits for its setup, else is refused (429). Raise it when many clients share an address; 0 disables | `4` |
 | `CONFIDENTIAL_EVICT_UNUSED_AFTER_S` | under slot pressure (the node, the address's total or its unused limit full, no idle used connection to close) a setup closes an unused connection at least this old (from its setup) that is not still setting up, of the address holding the most (`closed` `evicted`, `unused: true`), and its deposit is charged; never on a timer; 0 never closes an unused connection; in the signed offer as `evict_unused_after_s`. (`CONFIDENTIAL_EVICT_CHARGE_FROM`, a charge threshold of earlier versions, is gone; a stored value is ignored) | `60` |
 | `CONFIDENTIAL_TRUSTED_PROXIES` | comma-separated peers whose client-address header is believed (e.g. `127.0.0.1,::1` for nginx on the same host); `self` adds the node's own addresses (enable only behind a reverse proxy that always sets the header) | empty (no peer is trusted) |
 | `CONFIDENTIAL_CLIENT_IP_HEADER` | header a trusted proxy puts the client address in; for `X-Forwarded-For` the rightmost entry over all its header lines is used; another header is read from its last line | `x-forwarded-for` |

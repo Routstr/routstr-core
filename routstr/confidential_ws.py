@@ -176,11 +176,15 @@ SIDECAR_DRAIN_S = 5.0
 SETTLE_GRACE_S = 60.0
 # Connections whose setup is not reserved yet (waiting for the frame, or the
 # reservation in progress) are pending: they never take a session slot. The
-# pool is large, each address (IPv6: its /64) holds at most a few, and a full
+# pool is large, each address (IPv6: its /64) holds at most a few
+# (``settings.confidential_max_pending_per_ip``), and a full
 # pool or address share evicts the oldest connection still waiting for its
 # setup, so idle sockets cannot keep a credentialed setup out.
 MAX_PENDING = 1024
-MAX_PENDING_PER_ADDR = 4
+# How long, summed over a request, the node may wait for the client to take the
+# frames of its answer before a lost sidecar no longer returns the request's
+# reservation (``_sidecar_failed_alone``).
+CLIENT_SLOW_S = 5.0
 # Concurrent /zk proxies per session (the sidecar's own limit) and per
 # process. The per-session limit is enforced here too, so one session cannot
 # hold the process-wide slots other sessions' proof channels need.
@@ -431,6 +435,16 @@ class SessionState:
         # Loop times: the request in flight was reserved; the connection
         # became idle (``head_written`` or the last settlement).
         self.h2_request_at = 0.0
+        # The sidecar accepted it (``request_ok``, which the client is sent):
+        # the client's time for its next step counts from here.
+        self.h2_request_ok_at: float | None = None
+        # How long sends to the client have waited for it since the request in
+        # flight was reserved, and when a send still waiting began.
+        self.h2_client_wait = 0.0
+        self.h2_send_began: float | None = None
+        # The node itself failed the sidecar's socket (its keepalive ran out, a
+        # frame above the size limit); the sidecar did not end it.
+        self.h2_sidecar_cut = False
         self.h2_idle_since: float | None = None
         # Where the idle time counts from: the last settlement, or for the
         # connection's first idle time the provider's first byte (the head
@@ -765,7 +779,8 @@ def _admit_pending(state: "SessionState", key: str) -> tuple[int, str] | None:
     Returns ``(status, reason)`` when nothing can be evicted (every pending
     connection's setup is being reserved)."""
     bucket = _pending_by_addr.get(key, {})
-    if len(bucket) >= MAX_PENDING_PER_ADDR:
+    limit = settings.confidential_max_pending_per_ip
+    if limit > 0 and len(bucket) >= limit:
         victim = _oldest_waiting(bucket)
         if victim is None:
             return 429, "too many pending confidential sessions from this address"
@@ -821,15 +836,17 @@ def _idle_used(addr_key: str | None) -> "SessionState | None":
 
 def _request_before_hello(s: "SessionState", now: float) -> bool:
     """A framing-"1.1" connection whose accepted request 1 has waited at
-    least ``HEAD_GRACE_S`` for its ClientHello. (In that framing the request
-    comes before the 2PC and the ClientHello.) Such a request does not make
+    least ``HEAD_GRACE_S`` for its ClientHello, counted from ``request_ok``
+    (what the node and the sidecar take before it is not the client's time).
+    (In that framing the request comes before the 2PC and the ClientHello.) Such a request does not make
     the connection busy: the 2PC rule below still protects a 2PC under way,
     and the ClientHello starts the handshake grace."""
     return (
         s.framing == "1.1"
         and s.h2_hello_at is None
         and not s.body_released
-        and now - s.h2_request_at >= HEAD_GRACE_S
+        and s.h2_request_ok_at is not None
+        and now - s.h2_request_ok_at >= HEAD_GRACE_S
     )
 
 
@@ -1263,6 +1280,9 @@ async def _dial_sidecar(session_id: str, setup: dict[str, Any]) -> Any:
     except Exception as exc:
         await _close(upstream, 1011)
         raise SetupError(502, "confidential sidecar unreachable") from exc
+    except asyncio.CancelledError:
+        await asyncio.shield(_close(upstream, 1011))
+        raise
     return upstream
 
 
@@ -1280,6 +1300,7 @@ async def _sidecar_to_client(
     disclosed). The session task bounds that wait."""
     gone = False
     closing: asyncio.Future[None] | None = None
+    loop = asyncio.get_running_loop()
     try:
         async for frame in upstream:
             outgoing: str | bytes | None = frame
@@ -1287,6 +1308,7 @@ async def _sidecar_to_client(
                 outgoing = await _on_sidecar_text(frame, websocket, state)
             if gone or outgoing is None:
                 continue
+            state.h2_send_began = loop.time()
             try:
                 if isinstance(outgoing, bytes):
                     await websocket.send_bytes(outgoing)
@@ -1299,11 +1321,15 @@ async def _sidecar_to_client(
                 # Not awaited here: the close waits for the sidecar's side,
                 # whose frames this loop still has to read.
                 closing = asyncio.ensure_future(_close(upstream, 1000))
+            finally:
+                state.h2_client_wait += loop.time() - state.h2_send_began
+                state.h2_send_began = None
         # The sidecar's socket ended (not the client's).
         state.h2_sidecar_gone = not gone
-    except websockets.ConnectionClosed:
+    except websockets.ConnectionClosed as exc:
         # Only the sidecar's socket raises this: it ended without a close.
         state.h2_sidecar_gone = not gone
+        _note_sidecar_end(state, exc)
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
@@ -1347,10 +1373,16 @@ async def _on_sidecar_text(
         # node's own (PROTOCOL-V3.md §8.2, §12.10 row 5). Without the
         # sidecar's figure, from when the connection took its slot.
         since = msg.get("since_answer_ms")
-        if isinstance(since, int) and not isinstance(since, bool) and 0 <= since <= 600_000:
+        if (
+            isinstance(since, int)
+            and not isinstance(since, bool)
+            and 0 <= since <= 600_000
+        ):
             state.h2_idle_from = now - since / 1000
         else:
-            state.h2_idle_from = state.h2_slot_at if state.h2_slot_at is not None else now
+            state.h2_idle_from = (
+                state.h2_slot_at if state.h2_slot_at is not None else now
+            )
         state.h2_moved.set()
         return frame
     if kind in ("error", "closed"):
@@ -1403,6 +1435,7 @@ async def _on_sidecar_text(
             # The sidecar accepted the request: from here an abandoned
             # request keeps its fee, as a v2 session does after ``ready``.
             state.engaged = True
+            state.h2_request_ok_at = asyncio.get_running_loop().time()
             state.h2_refused = 0
             # A request got through after a refusal of the node's own: the
             # connection is the client's to use or lose again.
@@ -1835,6 +1868,29 @@ def _unsettled_outcome(
     }
 
 
+def _note_sidecar_end(state: SessionState, exc: websockets.ConnectionClosed) -> None:
+    """Whether this node ended the sidecar's socket itself: it sent the close
+    first (a keepalive that ran out, a frame above the size limit)."""
+    if exc.sent is not None and not exc.rcvd_then_sent:
+        state.h2_sidecar_cut = True
+
+
+def _sidecar_failed_alone(state: SessionState) -> bool:
+    """The sidecar failed under the request in flight (its own ``fault:
+    "node"``, or its socket ended), and nothing the client did can have brought
+    that about. A client that stops reading stalls the relay: the sidecar's
+    answers to the node's keepalive then wait behind its frames, or the sidecar
+    gives up on the socket, and either looks like a lost sidecar. Counting that
+    as one would let a client take most of an answer and pay nothing, so such a
+    request keeps its ordinary outcome."""
+    if state.h2_fault != "sidecar_failure" or state.h2_failed is not None:
+        return False
+    waited = state.h2_client_wait
+    if state.h2_send_began is not None:
+        waited += asyncio.get_running_loop().time() - state.h2_send_began
+    return not state.h2_sidecar_cut and waited < CLIENT_SLOW_S
+
+
 async def _finalize_unsettled(state: SessionState) -> str | None:
     """Charge (body released) or release the reservation; caller holds the
     lock. Records the signed outcome for the last frame (``h2_unsettled``).
@@ -1853,6 +1909,11 @@ async def _finalize_unsettled(state: SessionState) -> str | None:
         # The node stops before a settlement began: nothing the client did,
         # so nothing is kept, though the provider may have the request.
         reason = "node_stopping"
+    elif state.body_released and _sidecar_failed_alone(state):
+        # The provider may have the request, but the sidecar died under it
+        # with the client there and taking its frames: the node's side bears
+        # what the provider bills.
+        reason = "sidecar_failure"
     elif state.body_released:
         # The upstream got the complete request but no usage was settled.
         cost, outcome = billing.reserved_msats, "charged_reservation"
@@ -2031,6 +2092,14 @@ async def _open_h2_session(
         # circuit was garbled.
         state.h2_setup_deposit = await _h2_finish_deposit(
             state, charge=False, reason="not_started"
+        )
+        raise
+    except BaseException:
+        # Cancelled while it waited (or a bug): nothing was garbled, and
+        # nobody else finishes this deposit before the stale-reservation
+        # sweep. Shielded, so a second cancel cannot cut the write short.
+        await asyncio.shield(
+            _h2_finish_deposit(state, charge=False, reason="not_started")
         )
         raise
     if deposit is not None:
@@ -2300,7 +2369,9 @@ def _h2_phase_deadline(state: SessionState, started: float) -> float:
     # The sidecar's limit is at least ``MIN_SIDECAR_IDLE_S`` (``h2_block``),
     # so the margin is never shrunk. Counted from ``h2_idle_from``: the first
     # idle time from the provider's first byte, not from the head.
-    idle_from = state.h2_idle_from if state.h2_idle_from is not None else state.h2_idle_since
+    idle_from = (
+        state.h2_idle_from if state.h2_idle_from is not None else state.h2_idle_since
+    )
     return idle_from + min(
         state.h2_idle_timeout,
         state.h2_idle_secs - SIDECAR_IDLE_MARGIN_S,
@@ -2408,6 +2479,8 @@ async def _h2_reserve(msg: Any, state: SessionState) -> str:
     state.h2_unsettled = None
     state.h2_deposit_for_request = False
     state.h2_request_at = asyncio.get_running_loop().time()
+    state.h2_request_ok_at = None
+    state.h2_client_wait = 0.0
     state.h2_lifetime = lifetime
     logger.info(
         "confidential ws: request reserved",
@@ -2494,9 +2567,10 @@ async def _h2_client_to_sidecar(
         state.h2_client_gone = True
     except (WebSocketDisconnect, RuntimeError):
         state.h2_client_gone = True
-    except websockets.ConnectionClosed:
+    except websockets.ConnectionClosed as exc:
         # The sidecar's socket ended under a frame being forwarded to it.
         state.h2_sidecar_gone = True
+        _note_sidecar_end(state, exc)
     finally:
         await _close(upstream, 1000)
 

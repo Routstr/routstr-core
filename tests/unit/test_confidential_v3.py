@@ -293,6 +293,26 @@ async def test_offer_lists_images_on_framing_2_only_with_an_images_block(
     assert conf.h2_kinds({"kinds": "chat,images"}, True) == ["chat"]
 
 
+def test_images_are_served_only_where_a_framing_carries_them() -> None:
+    """A sidecar with framing "2" alone and no images in its ``h2.kinds``
+    serves none: they are neither offered nor listed."""
+    from .test_confidential import _IMAGES_EP
+
+    side = {"endpoints": {"images": _IMAGES_EP}, "h2": H2}
+    with_images = {**H2, "kinds": ["chat", "images"]}
+    assert conf.images_endpoint({**side, "http": ["2"]}) is None
+    assert conf.images_offer_block({**side, "http": ["2"]}, 0) is None
+    assert conf.priced_image_models({**side, "http": ["2"]}, 0) == {}
+    assert conf.images_endpoint({**side, "http": ["2"], "h2": with_images})
+    assert conf.images_endpoint({**side, "http": ["2", "1.1"]})
+    assert conf.images_endpoint({**side, "http": ["1.1"]})
+    # "2" too short-lived to serve leaves "1.1".
+    assert conf.images_endpoint(
+        {**side, "http": ["2", "1.1"], "h2": {**H2, "idle_secs": 5}}
+    )
+    assert conf.images_endpoint({**side, "http": "2"}) is None
+
+
 def test_offer_endpoint_takes_the_version_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1961,6 +1981,124 @@ def test_deposit_when_the_first_request_was_received_and_never_settled(
 
 
 @pytest.mark.parametrize("http", ["1.1", "2"])
+@pytest.mark.parametrize(
+    "end",
+    [
+        {"hang_up": True},
+        {"type": "error", "reason": "internal error", "fault": "node"},
+    ],
+)
+def test_a_request_the_sidecar_died_under_costs_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    node_identity: tuple[str, str],
+    http: str,
+    end: dict[str, Any],
+) -> None:
+    """The provider had the request, then the sidecar failed with the client
+    there: the client cannot have caused it, so the reservation goes back."""
+    ledger = _Ledger(monkeypatch, deposit=DEP, fees=FEES)
+    frames = [_request_ok(1, http), _released(1), end]
+    with _Conn(monkeypatch, lambda n: frames, http) as conn:
+        conn.open()
+        conn.send(_request(**_FEE))
+        last = conn.until("error")
+    out = last["request_outcome"]
+    assert (out["outcome"], out["reason"], out["cost_msats"]) == (
+        "released",
+        "sidecar_failure",
+        0,
+    )
+    assert _deposit(last) == ("released", "sidecar_failure", DEP)
+    assert ledger.calls[-2:] == ["release:dep", "release:rel-1"]
+
+
+async def test_a_client_that_stops_reading_cannot_make_its_answer_free(
+    monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str]
+) -> None:
+    """A stalled client also ends the sidecar's socket: the node's keepalive
+    runs out behind the frames the client does not take, or the sidecar gives
+    up. Neither returns the reservation of a request the provider has."""
+    from websockets.frames import Close
+
+    ran_out = cws.websockets.ConnectionClosedError(
+        None, Close(1011, "keepalive ping timeout"), None
+    )
+    assert ran_out.sent is not None
+
+    class _Sidecar(_QueueSidecar):
+        def __init__(self, exc: Exception | None) -> None:
+            chunk = {"type": "x"}
+            super().__init__([_ready("2"), _HEAD, chunk, chunk], [])
+            self.exc = exc
+
+        async def __anext__(self) -> str:
+            if self.queue.empty():
+                if self.exc is not None:
+                    raise self.exc
+                raise StopAsyncIteration
+            return await super().__anext__()
+
+    class _Slow(_IdleClient):
+        def __init__(self, delay: float) -> None:
+            super().__init__()
+            self.delay = delay
+
+        async def send_text(self, text: str) -> None:
+            if json.loads(text)["type"] == "x":
+                await asyncio.sleep(self.delay)
+            await super().send_text(text)
+
+    async def run(exc: Exception | None, delay: float) -> tuple[Any, str]:
+        ledger = _Ledger(monkeypatch)
+        state = cws.SessionState()
+        state.framing, state.sid, state.h2_n = "2", SID, 1
+        state.billing = await cws.reserve(
+            "sk-x", "test-model", 16, SIG, session_fee_due=True
+        )
+        state.engaged = state.body_released = True
+        loop = asyncio.get_running_loop()
+        state.released_at = state.h2_request_at = loop.time()
+        client = _Slow(delay)
+        await cws._run_h2_session(client, _Sidecar(exc), state, loop.time())  # type: ignore[arg-type]
+        return client.sent[-1]["request_outcome"]["reason"], ledger.calls[-1]
+
+    monkeypatch.setattr(cws, "CLIENT_SLOW_S", 0.3)
+    lost = cws.websockets.ConnectionClosedError(None, None)
+    # The sidecar's socket ends under a client that keeps up.
+    assert await run(lost, 0.0) == ("sidecar_failure", "release:rel-1")
+    assert await run(None, 0.0) == ("sidecar_failure", "release:rel-1")
+    # The same end after the client held the relay up, in several short waits.
+    assert await run(lost, 0.2) == ("request_received", "charge:rel-1")
+    assert await run(None, 0.2) == ("request_received", "charge:rel-1")
+    # The node ended the socket itself.
+    assert await run(ran_out, 0.0) == ("request_received", "charge:rel-1")
+
+
+@pytest.mark.parametrize("where", ["_claim_slot", "_dial_sidecar"])
+async def test_a_setup_cancelled_before_the_sidecar_answers_returns_its_deposit(
+    monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str], where: str
+) -> None:
+    ledger = _Ledger(monkeypatch, deposit=DEP)
+    side = {**SIDE_OFFER, "http": ["2", "1.1"], "h2": H2}
+    waiting = asyncio.Event()
+
+    async def hang(*_: Any) -> Any:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(cws, where, hang)
+    state = cws.SessionState()
+    task = asyncio.create_task(cws._open_h2_session("s", state, _setup(http="2"), side))
+    await asyncio.wait_for(waiting.wait(), 5)
+    assert state.h2_deposit is not None
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ledger.calls[-1] == "release:dep" and state.h2_deposit is None
+    cws._free_slot(state)
+
+
+@pytest.mark.parametrize("http", ["1.1", "2"])
 def test_deposit_when_the_provider_closed_early_with_nothing_disclosed(
     monkeypatch: pytest.MonkeyPatch, node_identity: tuple[str, str], http: str
 ) -> None:
@@ -2861,7 +2999,14 @@ async def test_the_first_idle_time_counts_from_the_providers_first_byte() -> Non
     ``release_head`` back cannot make the provider's idle close come first
     (§8.2, §12.10 row 5). Without the figure, from the slot."""
     loop = asyncio.get_running_loop()
-    cases: list[tuple[Any, Any]] = [(40_000, -40.0), (0, 0.0), (None, "slot"), ("9", "slot"), (True, "slot"), (600_001, "slot")]
+    cases: list[tuple[Any, Any]] = [
+        (40_000, -40.0),
+        (0, 0.0),
+        (None, "slot"),
+        ("9", "slot"),
+        (True, "slot"),
+        (600_001, "slot"),
+    ]
     for since, expect_from in cases:
         st = cws.SessionState()
         st.h2_slot_at = loop.time() - 100
@@ -3538,19 +3683,24 @@ async def test_an_unused_connection_still_setting_up_or_with_a_request_is_not_ev
     assert cws._unused_busy(mk(billing=object(), body_released=True), now)
     # Framing "1.1": request 1 comes before the 2PC and the ClientHello.
     h11 = {"framing": "1.1", "billing": object()}
-    assert cws._unused_busy(mk(**h11, h2_request_at=now - 5), now)
-    assert not cws._unused_busy(mk(**h11, h2_request_at=now - 20), now)
+    assert cws._unused_busy(mk(**h11, h2_request_ok_at=now - 5), now)
+    assert not cws._unused_busy(mk(**h11, h2_request_ok_at=now - 20), now)
+    # The client's time starts when the request is acknowledged, not when it
+    # was reserved: a late acknowledgement leaves it the whole grace.
+    late = {**h11, "h2_request_at": now - 100}
+    assert cws._unused_busy(mk(**late), now)
+    assert cws._unused_busy(mk(**late, h2_request_ok_at=now - 1), now)
     assert cws._unused_busy(
-        mk(**h11, h2_request_at=now - 20, zk_active_at=now - 3), now
+        mk(**h11, h2_request_ok_at=now - 20, zk_active_at=now - 3), now
     )
     assert not cws._unused_busy(
-        mk(**h11, h2_request_at=now - 20, zk_active_at=now - 3, age=200.0), now
+        mk(**h11, h2_request_ok_at=now - 20, zk_active_at=now - 3, age=200.0), now
     )
     assert cws._unused_busy(
-        mk(**h11, h2_request_at=now - 500, h2_hello_at=now - 1), now
+        mk(**h11, h2_request_ok_at=now - 500, h2_hello_at=now - 1), now
     )
     assert cws._unused_busy(
-        mk(**h11, h2_request_at=now - 500, h2_hello_at=now - 100), now
+        mk(**h11, h2_request_ok_at=now - 500, h2_hello_at=now - 100), now
     )
 
 
@@ -3780,7 +3930,9 @@ async def test_the_pump_does_not_read_the_next_request_as_a_failed_settlement(
     monkeypatch.setattr(cws, "_settle", settle)
     errors: list[Any] = []
     monkeypatch.setattr(cws, "_node_error", lambda *a: errors.append(a))
-    await cws._on_sidecar_text(json.dumps({"type": "usage", "sid": SID, "n": 1}), None, state)  # type: ignore[arg-type]
+    await cws._on_sidecar_text(
+        json.dumps({"type": "usage", "sid": SID, "n": 1}), None, state
+    )  # type: ignore[arg-type]
     assert errors == []
 
 
@@ -4015,7 +4167,7 @@ async def test_a_h11_request_without_a_client_hello_is_evicted_and_released(
         "sk-x", "test-model", 16, SIG, session_fee_due=True
     )
     state.engaged = True
-    state.h2_request_at = loop.time() - 20.0
+    state.h2_request_ok_at = loop.time() - 20.0
     sidecar = _QueueSidecar([_ready("1.1")], [])
     client = _IdleClient()
 
@@ -4192,7 +4344,7 @@ def test_a_setup_waiting_for_a_busy_wallet_is_refused_in_time(
     dials = _ConnectRecorder(monkeypatch)
     _use_sidecar(monkeypatch, 7444)
     monkeypatch.setattr(cws, "MAX_PENDING", 2)
-    monkeypatch.setattr(cws, "MAX_PENDING_PER_ADDR", 1)
+    monkeypatch.setattr(settings, "confidential_max_pending_per_ip", 1)
     addresses = iter(["198.51.100.1"] * 3 + ["198.51.100.2"])
     monkeypatch.setattr(cws, "client_address", lambda ws: next(addresses))
 

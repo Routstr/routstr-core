@@ -135,7 +135,11 @@ def create_model_mappings(
     Returns:
         Tuple of (model_instances, provider_map, unique_models)
     """
-    from .payment.models import _row_to_model, has_usable_pricing
+    from .payment.models import (
+        _row_to_model,
+        carry_discovered_billing,
+        has_usable_pricing,
+    )
     from .upstream.helpers import resolve_model_alias
 
     def _unusable_price(model: "Model") -> bool:
@@ -268,8 +272,8 @@ def create_model_mappings(
                     )
                     continue
                 # An override replaces the price, not how the upstream bills
-                # its variants, so the discovered multipliers carry over.
-                model_to_use.usage_multipliers = model.usage_multipliers
+                # its variants or what it bills beside the tokens.
+                carry_discovered_billing(model_to_use, model)
                 # Discovered client aliases (e.g. a provider-native ID) stay
                 # routable unless the saved row defines its own aliases.
                 if not model_to_use.alias_ids and model.alias_ids:
