@@ -838,6 +838,8 @@ async def test_mint_recovery_reuses_proofs_tagged_with_quote() -> None:
         ),
     )
 
+    # A refund already set aside for the user is reserved, and must be found too.
+    fake_wallet.load_proofs.assert_awaited_once_with(reload=True, include_reserved=True)
     mint.assert_not_awaited()
 
 

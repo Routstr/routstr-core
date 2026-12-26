@@ -5,6 +5,7 @@ liability from every wallet hid the owner surplus on any mint holding less
 than the whole liability, so only the largest wallet could ever pay out.
 """
 
+import sqlite3
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
@@ -37,19 +38,24 @@ def _wallet_db(
         Mock(id=_keyset_id(mint_url, "sat"), mint_url=mint_url, unit="sat")
         for mint_url in sat_proofs
     ]
-    proofs = [
-        Mock(
-            id=_keyset_id(mint_url, "sat"),
-            amount=amount,
-            reserved=mint_url in reserved,
-        )
-        for mint_url, amount in sat_proofs.items()
-    ]
-    get_wallet = AsyncMock(return_value=Mock(url=MINT_B, db=Mock()))
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.execute("CREATE TABLE proofs (id, amount, reserved)")
+    # cashu leaves the flag of a fresh proof NULL.
+    con.executemany(
+        "INSERT INTO proofs VALUES (?, ?, ?)",
+        [
+            (_keyset_id(mint_url, "sat"), amount, mint_url in reserved or None)
+            for mint_url, amount in sat_proofs.items()
+        ],
+    )
+    wallet_db = Mock(
+        fetchall=AsyncMock(side_effect=lambda sql: con.execute(sql).fetchall())
+    )
+    get_wallet = AsyncMock(return_value=Mock(url=MINT_B, db=wallet_db))
     with (
         patch("routstr.wallet.get_wallet", get_wallet),
         patch("routstr.wallet.get_cashu_keysets", AsyncMock(return_value=keysets)),
-        patch("routstr.wallet.get_cashu_proofs", AsyncMock(return_value=proofs)),
     ):
         yield get_wallet
 

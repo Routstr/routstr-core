@@ -881,6 +881,7 @@ async def _link_invoice_outputs(
     secrets_, rs, paths = await wallet.generate_secrets_from_to(
         counter, counter + count - 1, keyset_id=keyset_id
     )
+    await wallet.load_proofs(reload=True, include_reserved=True)
     stored = {proof.secret: proof.amount for proof in wallet.proofs}
     signed = sum(stored.get(secret, 0) for secret in secrets_)
     unstored = [
@@ -905,7 +906,7 @@ async def _link_invoice_outputs(
         signed += sum(proof.amount for proof in restored)
         if restored:
             await wallet.invalidate(restored, check_spendable=True)
-        await wallet.load_proofs(reload=True)
+        await wallet.load_proofs(reload=True, include_reserved=True)
     wanted = set(secrets_)
     async with wallet.db.connect() as conn:
         for proof in wallet.proofs:

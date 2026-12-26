@@ -79,8 +79,9 @@ def _patched(node: _Node) -> Iterator[None]:
         patch("routstr.auth.ROUTSTR_LN_ADDRESS", ROUTSTR),
         patch("routstr.wallet.db.create_session", node.session),
         patch("routstr.wallet.get_wallet", AsyncMock(return_value=Mock(db=Mock()))),
-        patch("routstr.wallet.get_cashu_keysets", AsyncMock(return_value=[])),
-        patch("routstr.wallet.get_cashu_proofs", AsyncMock(return_value=[])),
+        patch(
+            "routstr.wallet._other_wallets_unreserved_msats", AsyncMock(return_value=0)
+        ),
         patch("routstr.wallet.get_proofs_per_mint_and_unit", node.proofs),
         patch(
             "routstr.wallet.slow_filter_spend_proofs",

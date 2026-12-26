@@ -66,9 +66,11 @@ class _RecoveryWallet:
         self,
         stored: dict[str, tuple[int, str | None]],
         signed: dict[str, int] | None = None,
+        reserved: frozenset[str] = frozenset(),
     ) -> None:
         self.stored = dict(stored)
         self.signed = dict(signed or {})
+        self.reserved = reserved
         self.proofs: list[Proof] = []
         self.keyset_id = "keyset-1"
         self.mint = AsyncMock()
@@ -92,10 +94,18 @@ class _RecoveryWallet:
             [f"path-{i}" for i in indices],
         )
 
-    async def load_proofs(self, *, reload: bool) -> None:
+    async def load_proofs(
+        self, *, reload: bool, include_reserved: bool = False
+    ) -> None:
         self.proofs = [
-            Proof(amount=amount, secret=secret, mint_id=mint_id)
+            Proof(
+                amount=amount,
+                secret=secret,
+                mint_id=mint_id,
+                reserved=secret in self.reserved,
+            )
             for secret, (amount, mint_id) in self.stored.items()
+            if include_reserved or secret not in self.reserved
         ]
 
     async def _construct(self, promises, secrets, rs, paths):  # type: ignore[no-untyped-def]
@@ -248,6 +258,21 @@ async def test_issued_quote_links_its_recorded_outputs_already_in_the_wallet() -
         "out-19": (36, "quote-1"),
         "other": (100, None),
     }
+
+
+@pytest.mark.asyncio
+async def test_issued_quote_whose_coins_were_handed_out_is_not_restored() -> None:
+    """The restore would store them a second time, which the wallet table refuses."""
+    wallet = _RecoveryWallet(
+        {"out-18": (64, None)}, signed={"out-19": 36}, reserved=frozenset({"out-18"})
+    )
+
+    with patch("routstr.lightning.update_proof", _linking(wallet)):
+        await _mint_invoice_quote(wallet, _recorded(), issued=True)  # type: ignore[arg-type]
+
+    assert wallet.restore_promises.await_args is not None
+    assert wallet.restore_promises.await_args.args[1] == ["out-19"]
+    assert wallet.stored == {"out-18": (64, "quote-1"), "out-19": (36, "quote-1")}
 
 
 @pytest.mark.asyncio

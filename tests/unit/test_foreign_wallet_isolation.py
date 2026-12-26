@@ -1026,6 +1026,10 @@ async def test_same_mint_interruption_restores_one_receipt(
     monkeypatch.setattr(trusted, "load_mint_keysets", AsyncMock())
     proof = _handed_out()
     proof.secret = "incoming"
+    # A refund that this wallet handed out earlier is paid back in.
+    kept = proof.model_copy(update={"derivation_path": "path", "mint_id": "quote"})
+    await store_proof(kept, db=trusted.db)
+    await trusted.set_reserved_for_send([proof], reserved=True)
     token = TokenV3(
         token=[TokenV3Token(mint=TRUSTED, proofs=[proof])], _unit="sat"
     ).serialize()
@@ -1080,6 +1084,9 @@ async def test_same_mint_interruption_restores_one_receipt(
     await fms.reconcile_swaps_once()
     await fms.reconcile_swaps_once()
     assert mint.seen == (set() if recipient == "before_credit" else set(mint.signed))
+    assert "incoming" not in {p.secret for p in await get_proofs(db=trusted.db)}
+    (used,) = await get_proofs(db=trusted.db, table="proofs_used")
+    assert (used.derivation_path, used.mint_id) == ("path", "quote")
     async with db.create_session() as session:
         tx = (await session.exec(select(db.CashuTransaction))).one()
         assert tx.amount == 4 and tx.token == token
