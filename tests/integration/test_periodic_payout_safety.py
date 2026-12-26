@@ -114,6 +114,7 @@ async def test_payout_does_not_send_proofs_whose_liability_commit_is_in_flight(
         token: str,
         destination_mint: str | None = None,
         destination_unit: str | None = None,
+        deposit: object = None,
     ) -> tuple[int, str, str]:
         proofs.append(MagicMock(amount=200))
         proof_visible.set()
@@ -153,7 +154,9 @@ async def test_payout_does_not_send_proofs_whose_liability_commit_is_in_flight(
         ),
         patch("routstr.wallet.raw_send_to_lnurl", raw_send),
     ):
-        async with AsyncSession(integration_engine, expire_on_commit=False) as credit_session:
+        async with AsyncSession(
+            integration_engine, expire_on_commit=False
+        ) as credit_session:
             stored_key = await credit_session.get(ApiKey, key.hashed_key)
             assert stored_key is not None
             credit_task = asyncio.create_task(

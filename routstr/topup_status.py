@@ -42,9 +42,11 @@ AMBIGUOUS = "ambiguous"
 NOT_SEEN = "not_seen"
 
 # A matching journal row with no receipt yet. ``melting`` has not dispatched the
-# melt; the rest have money in flight or minted but unclaimed. All of them mean
+# melt; other rows may have money in flight or unclaimed. All of them mean
 # "keep the recovery state, ask again", never "deposit again".
 SWAP_STATUS_ANSWERS = {
+    "redeeming": AMBIGUOUS,
+    "signed": PENDING,
     "melting": PENDING,
     "melted": PENDING,
     "minted": PENDING,
@@ -135,7 +137,7 @@ async def _swap_row(token: str) -> db.CashuSwap | None:
     async with db.create_session() as session:
         result = await session.exec(
             select(db.CashuSwap)
-            .where(col(db.CashuSwap.direction) == "in")
+            .where(col(db.CashuSwap.direction).in_(("in", "deposit")))
             .where(col(db.CashuSwap.token_hash) == token_hash)
             .order_by(col(db.CashuSwap.created_at).desc())
             .limit(1)

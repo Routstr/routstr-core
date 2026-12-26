@@ -52,6 +52,7 @@ from ..core.terminal_outcomes import (
     mark_terminal_outcome_unknown,
     record_terminal_outcome,
 )
+from ..deposits import Deposit
 from ..payment import x_cashu_settlement
 from ..payment.cost_calculation import (
     CostData,
@@ -1463,8 +1464,10 @@ async def forward_ehbp_x_cashu_request(
 
     x_cashu_settlement.payment_started()
     try:
-        amount, unit, mint = await recieve_token(x_cashu_token)
-        redeemed = True
+        deposit = Deposit(x_cashu_token, request_id=request_id) if request_id else None
+        amount, unit, mint = await recieve_token(x_cashu_token, deposit=deposit)
+        # Leave journaled refunds to recovery to avoid paying twice.
+        redeemed = deposit is None or deposit.swap_id is None
         await x_cashu_settlement.await_to_completion(
             store_cashu_transaction(
                 token=x_cashu_token,
@@ -1475,8 +1478,10 @@ async def forward_ehbp_x_cashu_request(
                 request_id=request_id,
                 collected=True,
                 settlement=x_cashu_settlement.PENDING if request_id else None,
+                deposit_id=deposit.swap_id if deposit else None,
             )
         )
+        redeemed = True
 
         headers = upstream.prepare_headers(dict(request.headers))  # type: ignore[attr-defined]
         target = upstream.get_ehbp_forwarding_target(path, model_obj)  # type: ignore[attr-defined]

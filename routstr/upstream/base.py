@@ -50,6 +50,7 @@ from ..core.terminal_outcomes import (
     cashu_retained_msats,
     mark_terminal_outcome_unknown,
 )
+from ..deposits import Deposit
 from ..payment import x_cashu_settlement
 from ..payment.cost_calculation import (
     CostData,
@@ -5230,7 +5231,10 @@ class BaseUpstreamProvider:
             if isinstance(msg, dict):
                 if not model and msg.get("model"):
                     model = msg["model"]
-                if isinstance(message_usage := msg.get("usage"), dict) and message_usage:
+                if (
+                    isinstance(message_usage := msg.get("usage"), dict)
+                    and message_usage
+                ):
                     if not usage_data:
                         usage_data = message_usage
                     else:
@@ -5377,11 +5381,13 @@ class BaseUpstreamProvider:
             if data_json is None:
                 continue
             provider_before = data_json.get("provider")
-            provider_seen = self._stamp_streamed_provider(
-                data_json, provider_seen
-            )
+            provider_seen = self._stamp_streamed_provider(data_json, provider_seen)
             changed = data_json.get("provider") != provider_before
-            if cost_data and isinstance(usage := data_json.get("usage"), dict) and usage:
+            if (
+                cost_data
+                and isinstance(usage := data_json.get("usage"), dict)
+                and usage
+            ):
                 _inject_cost_into_usage(data_json, cost_data)
                 changed = True
             if changed:
@@ -5962,7 +5968,11 @@ class BaseUpstreamProvider:
         x_cashu_settlement.payment_started()
         try:
             headers = dict(request.headers)
-            amount, unit, mint = await recieve_token(x_cashu_token)
+            request_id = getattr(request.state, "request_id", None)
+            deposit = (
+                Deposit(x_cashu_token, request_id=request_id) if request_id else None
+            )
+            amount, unit, mint = await recieve_token(x_cashu_token, deposit=deposit)
             # Reject a zero/negative redemption (empty/dust token, or a value
             # fully consumed by fees) before marking the token redeemed, so it
             # classifies as cashu_token_zero_value like the bearer/top-up paths
@@ -5971,10 +5981,8 @@ class BaseUpstreamProvider:
                 raise ValueError(
                     f"Redeemed token amount must be positive, got {amount} {unit}"
                 )
-            redeemed = True
-            headers = self.prepare_headers(dict(request.headers))
-
-            request_id = getattr(request.state, "request_id", None)
+            # Leave journaled refunds to recovery to avoid paying twice.
+            redeemed = deposit is None or deposit.swap_id is None
             await x_cashu_settlement.await_to_completion(
                 store_cashu_transaction(
                     token=x_cashu_token,
@@ -5985,8 +5993,11 @@ class BaseUpstreamProvider:
                     request_id=request_id,
                     collected=True,
                     settlement=x_cashu_settlement.PENDING if request_id else None,
+                    deposit_id=deposit.swap_id if deposit else None,
                 )
             )
+            redeemed = True
+            headers = self.prepare_headers(dict(request.headers))
 
             logger.info(
                 "X-Cashu token redeemed for Responses API",
@@ -6784,7 +6795,11 @@ class BaseUpstreamProvider:
         x_cashu_settlement.payment_started()
         try:
             headers = dict(request.headers)
-            amount, unit, mint = await recieve_token(x_cashu_token)
+            request_id = getattr(request.state, "request_id", None)
+            deposit = (
+                Deposit(x_cashu_token, request_id=request_id) if request_id else None
+            )
+            amount, unit, mint = await recieve_token(x_cashu_token, deposit=deposit)
             # Reject a zero/negative redemption (empty/dust token, or a value
             # fully consumed by fees) before marking the token redeemed, so it
             # classifies as cashu_token_zero_value like the bearer/top-up paths
@@ -6793,10 +6808,8 @@ class BaseUpstreamProvider:
                 raise ValueError(
                     f"Redeemed token amount must be positive, got {amount} {unit}"
                 )
-            redeemed = True
-            headers = self.prepare_headers(dict(request.headers))
-
-            request_id = getattr(request.state, "request_id", None)
+            # Leave journaled refunds to recovery to avoid paying twice.
+            redeemed = deposit is None or deposit.swap_id is None
             await x_cashu_settlement.await_to_completion(
                 store_cashu_transaction(
                     token=x_cashu_token,
@@ -6807,8 +6820,11 @@ class BaseUpstreamProvider:
                     request_id=request_id,
                     collected=True,
                     settlement=x_cashu_settlement.PENDING if request_id else None,
+                    deposit_id=deposit.swap_id if deposit else None,
                 )
             )
+            redeemed = True
+            headers = self.prepare_headers(dict(request.headers))
 
             logger.info(
                 "X-Cashu token redeemed successfully",
