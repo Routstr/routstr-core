@@ -361,6 +361,25 @@ async def test_last_reported_tier_wins_on_a_stream(api: str, payment: str) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "payment", "stream"), HANDLERS)
+async def test_cost_beside_usage_is_charged_without_a_multiplier(
+    api: str, payment: str, stream: bool
+) -> None:
+    # $0.003 at $0.001 per sat is 3 sats.
+    assert (
+        await charge(
+            api,
+            payment,
+            stream=stream,
+            requested="priority",
+            served=("priority", "priority"),
+            cost=0.003,
+        )
+        == 3000
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model_id", "alias", "tier", "expected"),
     [

@@ -25,6 +25,7 @@ from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 from litellm.litellm_core_utils.token_counter import calculate_img_tokens
 
 from ..core import get_logger
+from ..payment.cost_calculation import _resolve_usd_cost
 from ..payment.helpers import (
     _count_prompt_token_ids,
     estimate_prompt_tokens,
@@ -261,10 +262,24 @@ class MissingUsageEstimator:
         # Price-relevant dimensions reported by any observed chunk/response
         # (e.g. OpenAI's top-level ``service_tier`` on an earlier SSE chunk).
         self._observed_dimensions: dict[str, str] = {}
+        # USD cost reported beside ``usage`` rather than inside it.
+        self._envelope_usd = 0.0
 
     @property
     def observed_dimensions(self) -> dict[str, str]:
         return dict(self._observed_dimensions)
+
+    @property
+    def envelope_cost(self) -> dict[str, float]:
+        return {"cost": self._envelope_usd} if self._envelope_usd > 0 else {}
+
+    def _observe_envelope(self, response_data: dict[str, Any]) -> None:
+        self._observed_dimensions.update(response_pricing_dimensions(response_data))
+        for envelope in (response_data, response_data.get("response")):
+            if isinstance(envelope, dict):
+                self._envelope_usd = max(
+                    self._envelope_usd, _resolve_usd_cost({}, envelope)
+                )
 
     def _estimate_input_tokens(self) -> int:
         if self._input_tokens is not None:
@@ -301,7 +316,7 @@ class MissingUsageEstimator:
 
     def observe(self, response_data: object) -> None:
         if isinstance(response_data, dict):
-            self._observed_dimensions.update(response_pricing_dimensions(response_data))
+            self._observe_envelope(response_data)
             event_type = response_data.get("type")
             if event_type in (
                 "response.completed",
@@ -345,15 +360,13 @@ class MissingUsageEstimator:
         """Use measured usage when present, otherwise a local estimate (none
         when the upstream generated nothing)."""
         if isinstance(response_data, dict):
+            self._observe_envelope(response_data)
             usage = response_data.get("usage")
             if not isinstance(usage, dict):
                 nested = response_data.get("response")
                 usage = nested.get("usage") if isinstance(nested, dict) else None
             if isinstance(usage, dict) and usage:
-                observed = {
-                    **self._observed_dimensions,
-                    **response_pricing_dimensions(response_data),
-                }
+                observed = self._observed_dimensions
                 billing_usage = usage
                 usage_dims = {
                     k: v
@@ -365,19 +378,17 @@ class MissingUsageEstimator:
                 result: dict[str, Any] = {
                     "model": model or response_data.get("model") or self.model_name,
                     "usage": billing_usage,
+                    **self.envelope_cost,
                 }
                 if "service_tier" in observed:
                     result["service_tier"] = observed["service_tier"]
                 return result
             if not self._output_parts:
                 self.observe(response_data)
-            else:
-                self._observed_dimensions.update(
-                    response_pricing_dimensions(response_data)
-                )
         fallback: dict[str, Any] = {
             "model": model or self.model_name or "unknown",
             "usage": self.estimated_usage(model),
+            **self.envelope_cost,
         }
         if "service_tier" in self._observed_dimensions:
             fallback["service_tier"] = self._observed_dimensions["service_tier"]

@@ -5460,7 +5460,11 @@ class BaseUpstreamProvider:
         )
 
         response_data = _billing_response_with_service_tier(
-            {"usage": usage_data, "model": model or "unknown"},
+            {
+                "usage": usage_data,
+                "model": model or "unknown",
+                **usage_estimator.envelope_cost,
+            },
             response=response,
             request_body=request_body,
             model_obj=model_obj,
@@ -6641,7 +6645,11 @@ class BaseUpstreamProvider:
             )
 
         response_data = _billing_response_with_service_tier(
-            {"usage": usage_data, "model": model or "unknown"},
+            {
+                "usage": usage_data,
+                "model": model or "unknown",
+                **usage_estimator.envelope_cost,
+            },
             response=response,
             request_body=request_body,
             model_obj=model_obj,
