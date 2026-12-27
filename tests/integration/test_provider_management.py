@@ -18,14 +18,15 @@ from routstr.core.admin import admin_sessions
 from routstr.core.db import UpstreamProviderRow
 from routstr.nostr import discovery
 from routstr.nostr.discovery import _PROVIDERS_CACHE
-from routstr.nostr.sdk import create_signed_event
+from routstr.nostr.sdk import EventQueryResult, QueryStatus, create_signed_event
 
 from .utils import ResponseValidator
 
 
 @pytest.fixture(autouse=True)
-def _clear_providers_cache() -> None:
+def _clear_providers_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     _PROVIDERS_CACHE.clear()
+    monkeypatch.setattr(discovery, "_PROVIDER_RELAY_SNAPSHOTS", {})
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +82,7 @@ async def test_providers_endpoint_default_response(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
             # Configure mock to return appropriate responses
@@ -146,7 +147,7 @@ async def test_providers_endpoint_with_include_json(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
             mock_fetch.return_value = {
@@ -221,7 +222,7 @@ async def test_providers_data_structure_validation(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
             mock_fetch.return_value = mock_health_response
@@ -269,7 +270,7 @@ async def test_providers_endpoint_no_providers_found(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         response = await integration_client.get("/v1/providers/")
 
@@ -331,7 +332,7 @@ async def test_providers_endpoint_offline_providers(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch(
             "routstr.nostr.discovery.fetch_provider_health",
@@ -434,7 +435,7 @@ async def test_providers_endpoint_duplicate_urls(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
             mock_fetch.return_value = {
@@ -513,7 +514,7 @@ async def test_providers_endpoint_malformed_urls(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
             mock_fetch.return_value = {"status_code": 200, "json": {"status": "online"}}
@@ -546,7 +547,7 @@ async def test_providers_endpoint_response_format(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
             mock_fetch.return_value = {"status_code": 200, "json": {"status": "online"}}
@@ -592,10 +593,10 @@ async def test_providers_endpoint_concurrent_requests(
     cache_misses = 0
     get_cache = discovery.get_cache
 
-    async def query_relay(**kwargs: object) -> list[dict[str, Any]]:
+    async def query_relay(**kwargs: object) -> EventQueryResult:
         relay_started.set()
         await release_relay.wait()
-        return [event]
+        return EventQueryResult([event], QueryStatus.COMPLETE)
 
     async def observe_cache() -> list[dict[str, Any]]:
         nonlocal cache_misses
@@ -666,7 +667,7 @@ async def test_providers_endpoint_parameter_validation(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
             mock_fetch.return_value = {"status_code": 200, "json": {"status": "online"}}
@@ -706,6 +707,52 @@ def _announcement(url: str) -> dict[str, Any]:
         content="{}",
         tags=[["d", url], ["u", url]],
     )
+
+
+@pytest.mark.integration
+async def test_providers_endpoint_keeps_relay_snapshot_outside_sample(
+    integration_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relay_a, relay_b = "wss://a.example", "wss://b.example"
+    urls_a = {f"https://a-{i}.example" for i in range(42)}
+    urls_b = {f"https://b-{i}.example" for i in range(42)}
+    empty = EventQueryResult([], QueryStatus.COMPLETE)
+    results = {
+        relay_a: EventQueryResult(
+            [_announcement(url) for url in urls_a], QueryStatus.COMPLETE
+        ),
+        relay_b: empty,
+    }
+
+    async def query_relay(relay_url: str, **kwargs: object) -> EventQueryResult:
+        return results[relay_url]
+
+    def choose_relay_b_first(providers: list[dict[str, Any]]) -> None:
+        providers.sort(key=lambda provider: provider["endpoint_url"], reverse=True)
+
+    async def listed_urls() -> set[str]:
+        response = await integration_client.get("/v1/providers/")
+        assert response.status_code == 200
+        return {provider["endpoint_url"] for provider in response.json()["providers"]}
+
+    monkeypatch.setattr(discovery.settings, "relays", [relay_a, relay_b])
+    monkeypatch.setattr(discovery, "query_nostr_relay_for_providers", query_relay)
+    monkeypatch.setattr(discovery.random, "shuffle", choose_relay_b_first)
+    with patch.object(
+        discovery, "fetch_provider_health", return_value={"status_code": 200}
+    ):
+        assert await listed_urls() == urls_a
+
+        results[relay_a] = EventQueryResult([], QueryStatus.FAILED)
+        results[relay_b] = EventQueryResult(
+            [_announcement(url) for url in urls_b], QueryStatus.COMPLETE
+        )
+        await discovery.refresh_providers_cache()
+        assert await listed_urls() == urls_b
+
+        results[relay_b] = empty
+        await discovery.refresh_providers_cache()
+        assert await listed_urls() == urls_a
 
 
 class _Relay:
@@ -788,7 +835,7 @@ async def test_no_database_changes_during_provider_operations(
 
     with patch(
         "routstr.nostr.discovery.query_nostr_relay_for_providers",
-        return_value=mock_events,
+        return_value=EventQueryResult(mock_events, QueryStatus.COMPLETE),
     ):
         with patch("routstr.nostr.discovery.fetch_provider_health") as mock_fetch:
             mock_fetch.return_value = {"status_code": 200, "json": {"status": "online"}}
