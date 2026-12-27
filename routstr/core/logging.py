@@ -89,7 +89,7 @@ class DailyRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
 
     def __init__(self, filename: str, **kwargs: Any) -> None:
         """Initialize with a base filename pattern."""
-        self.base_dir = os.path.dirname(filename)
+        self.base_dir = os.path.dirname(os.path.abspath(filename))
         self.base_name = os.path.basename(filename).replace(".log", "")
 
         today = datetime.now().strftime("%Y-%m-%d")
@@ -97,6 +97,7 @@ class DailyRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
         dated_filename = os.path.join(self.base_dir, f"{self.base_name}_{today}.log")
 
         super().__init__(dated_filename, **kwargs)
+        self._cleanup_old_files()
 
     def doRollover(self) -> None:
         """Override rollover to create new date-based filename."""
@@ -109,9 +110,6 @@ class DailyRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
         self.baseFilename = new_filename
         self.current_date = new_date
 
-        # `backupCount` alone never prunes these files: the base filename moves
-        # with the date, so the inherited rollover finds no siblings to expire
-        # and every day of logged credentials is retained indefinitely.
         self._cleanup_old_files()
 
         if not self.delay:
@@ -120,21 +118,37 @@ class DailyRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
 
     def _cleanup_old_files(self) -> None:
         """Remove old log files beyond backupCount."""
-        if self.backupCount > 0:
-            log_files = []
-            if os.path.exists(self.base_dir):
-                for file in os.listdir(self.base_dir):
-                    if file.startswith(f"{self.base_name}_") and file.endswith(".log"):
-                        file_path = os.path.join(self.base_dir, file)
-                        log_files.append((file_path, os.path.getmtime(file_path)))
+        if self.backupCount <= 0:
+            return
 
-            log_files.sort(key=lambda x: x[1], reverse=True)
+        dated_log = re.compile(
+            rf"{re.escape(self.base_name)}_\d{{4}}-\d{{2}}-\d{{2}}\.log"
+        )
+        archives: list[tuple[float, str]] = []
+        try:
+            with os.scandir(self.base_dir) as entries:
+                for entry in entries:
+                    if entry.path == self.baseFilename or not dated_log.fullmatch(
+                        entry.name
+                    ):
+                        continue
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            archives.append(
+                                (entry.stat(follow_symlinks=False).st_mtime, entry.path)
+                            )
+                    except OSError:
+                        continue
+        except OSError:
+            return
 
-            for file_path, _ in log_files[self.backupCount :]:
-                try:
-                    os.remove(file_path)
-                except OSError:
-                    pass
+        archives.sort(reverse=True)
+        # Reserve a slot for the active file, including when it opens lazily.
+        for _, path in archives[self.backupCount - 1 :]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 class QueuedDailyRotatingFileHandler(logging.Handler):
