@@ -394,20 +394,20 @@ async def calculate_discounted_max_cost(
         )
         if estimated_completion_delta_sats > 0:
             delta = math.floor(estimated_completion_delta_sats * 1000)
-            if translated:
+            top_provider = model_obj.top_provider if model_obj else None
+            limit = top_provider.max_completion_tokens if top_provider else None
+            if translated or not limit:
                 # Without a published output limit both discounts are taken off
                 # one shared context, so together they can remove more than the
-                # request may cost. Keep its worst case. Other caps still
-                # overlap: clients mirror that hold (see #815).
-                top_provider = model_obj.top_provider if model_obj else None
-                limit = top_provider.max_completion_tokens if top_provider else None
+                # request may cost. Keep its worst case.
+                prompt_sats = prompt_tokens * model_pricing.prompt
                 output = max_tokens_int
                 if limit and limit > 0:
                     output = min(output, limit)
-                worst_case_sats = (
-                    prompt_tokens * model_pricing.prompt
-                    + output * model_pricing.completion
-                )
+                else:
+                    # A file counts as text here, often more than the context.
+                    prompt_sats = min(prompt_sats, model_pricing.max_prompt_cost)
+                worst_case_sats = prompt_sats + output * model_pricing.completion
                 delta = max(0, min(delta, adjusted - math.ceil(worst_case_sats * 1000)))
             discounts["completion_delta_msats"] = delta
             adjusted = adjusted - delta

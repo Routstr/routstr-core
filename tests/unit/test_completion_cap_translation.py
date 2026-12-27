@@ -264,15 +264,43 @@ async def test_extra_choices_multiplier_and_searches_are_added_to_the_floor() ->
     assert doubled == 2 * single
 
 
-async def test_max_tokens_and_reading_upstreams_get_no_floor() -> None:
-    """Lifting the overlap for these is a separate, SDK-gated change (#815)."""
+async def test_every_credited_cap_keeps_the_worst_case() -> None:
+    """A short prompt and a small cap once left a hold of 1 msat."""
     model = _model()
+    translated = await _hold(_body(max_completion_tokens=300), model, _generic())
+    assert translated == pytest.approx(100 * 1.15 + 300 * 4.6, abs=2)
     for body, upstream in (
         (_body(max_tokens=300), _generic()),
         (_body(max_tokens=300, max_completion_tokens=200), _generic()),
         (_body(max_completion_tokens=300), OpenAIUpstreamProvider(api_key="k")),
     ):
-        assert await _hold(body, model, upstream) == 1
+        assert await _hold(body, model, upstream) == translated
+
+
+async def test_the_context_bounds_the_prompt_in_the_worst_case() -> None:
+    """A file inside the request counts as text, often more than the context."""
+    body = _body(max_tokens=300)
+    model = _model()
+    for prompt_tokens in (model.context_length, 10**8):
+        hold = await _hold(body, model, _generic(), prompt_tokens=prompt_tokens)
+        assert hold == pytest.approx(model.context_length * 1.15 + 300 * 4.6, abs=2)
+
+
+async def test_an_output_limit_keeps_the_hold_as_it_was() -> None:
+    model = _model(max_output=32_000)
+    room = (model.context_length - 32_000) * 0.99
+    hold = await _hold(_body(max_tokens=300), model, _generic(), prompt_tokens=10**8)
+    assert hold == pytest.approx(room * 1.15 + 300 * 4.6, abs=2)
+
+    # Without a context the prompt ceiling is only the output limit's worth.
+    assert model.top_provider and model.sats_pricing
+    model.context_length = 0
+    model.top_provider.context_length = None
+    model.sats_pricing.max_prompt_cost = 32_000 * 0.00115
+    model.sats_pricing.max_cost = 32_000 * 0.0046
+    body = _body(max_completion_tokens=300)
+    hold = await _hold(body, model, _generic(), prompt_tokens=40_000)
+    assert hold == pytest.approx(40_000 * 1.15 + 300 * 4.6, abs=2)
 
 
 # Recovery from an upstream that rejects max_tokens
