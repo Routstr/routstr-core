@@ -120,6 +120,7 @@ async def test_image_generation_forwards_no_service_tier() -> None:
         {"model": "test-model", "prompt": "a cat", "service_tier": "priority"},
     )
 
+    assert forward.await_args is not None
     assert json.loads(forward.await_args.args[3]) == {
         "model": "test-model",
         "prompt": "a cat",

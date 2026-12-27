@@ -40,12 +40,13 @@ def pricing(monkeypatch: pytest.MonkeyPatch) -> None:
         "output_cost_per_token": 8e-6,
         "cache_read_input_token_cost": 2e-7,
     }
-    for name, tiers in {
+    listed: dict[str, dict[str, tuple[float, ...]]] = {
         "gpt-5.4": {"priority": (2, 2, 2), "flex": (0.5, 0.5, 0.52)},
         "gpt-5.5": {"priority": (2.5, 2.5, 2.5)},
         "gpt-4o": {"priority": (1.7, 1.7, 1.7)},
         "gemini-2.5-pro": {"flex": (0.5, 0.5, 1)},
-    }.items():
+    }
+    for name, tiers in listed.items():
         entry = dict(standard)
         for tier, ratios in tiers.items():
             for (field, rate), ratio in zip(standard.items(), ratios):
