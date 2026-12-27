@@ -81,6 +81,7 @@ from ..payment.pricing_tiers import (
 )
 from ..payment.usage import UsageFieldPresence
 from ..payment.usage_multipliers import (
+    UsageMultipliers,
     is_known_service_tier,
     pricing_dimensions,
     response_pricing_dimensions,
@@ -1119,6 +1120,10 @@ class BaseUpstreamProvider:
             Query parameters dict ready for upstream forwarding
         """
         return query_params or {}
+
+    def default_usage_multipliers(self, model_id: str) -> UsageMultipliers | None:
+        """Multipliers this provider bills for a model discovery has no data on."""
+        return None
 
     def transform_model_name(self, model_id: str) -> str:
         """Transform model ID for this provider's API format.

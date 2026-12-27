@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 
 from ..core.logging import get_logger
 from ..payment.models import Model
+from ..payment.usage_multipliers import UsageMultipliers, litellm_tier_multipliers
 from .base import BaseUpstreamProvider
 
 if TYPE_CHECKING:
@@ -11,8 +12,8 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _FIREWORKS_PREFIX = "fireworks/"
-# Fireworks lists priority at 1.25x or 1.5x standard depending on the model and
-# does not say which in its catalog, so bill the higher one.
+# Fireworks lists priority at 1.25x or 1.5x standard for most models and does not
+# say which in its catalog, so bill the higher one when LiteLLM has no price.
 _PRIORITY_MULTIPLIER = 1.5
 _FIREWORKS_MODELS_PREFIX = "accounts/fireworks/models/"
 
@@ -58,6 +59,18 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
             "default_base_url": cls.default_base_url,
             "fixed_base_url": True,
             "platform_url": cls.platform_url,
+        }
+
+    def default_usage_multipliers(self, model_id: str) -> UsageMultipliers:
+        listed = litellm_tier_multipliers(
+            f"{self.litellm_provider_prefix}{self.transform_model_name(model_id)}",
+            "priority",
+        )
+        # A model multiplier covers every rate, so take the dearest one.
+        return {
+            "service_tier": {
+                "priority": max(listed) if listed else _PRIORITY_MULTIPLIER
+            }
         }
 
     def _restore_catalog_state(self, models: list[Model]) -> None:
@@ -144,9 +157,7 @@ class FireworksUpstreamProvider(BaseUpstreamProvider):
                     seen_model_ids.add(model.id)
                     slug = native_id.rsplit("/", 1)[-1]
                     model.alias_ids = [native_id, f"{_FIREWORKS_PREFIX}{slug}"]
-                    model.usage_multipliers = {
-                        "service_tier": {"priority": _PRIORITY_MULTIPLIER}
-                    }
+                    model.usage_multipliers = self.default_usage_multipliers(native_id)
                     found_models.append(model)
                 else:
                     not_found_models.append(native_id)
