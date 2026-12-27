@@ -60,19 +60,51 @@ class OpenAIUpstreamProvider(BaseUpstreamProvider):
             data = json.loads(body)
         except ValueError:
             return body
+        if not isinstance(data, dict) or "messages" not in data:
+            return body
+        changed = self._pin_standard_tier(data)
         # Reasoning models 400 on max_tokens; renaming up front saves the
         # reject-and-retry round trip. Names litellm doesn't know yet still
         # fall through to request_correction's reactive rename.
         if (
-            isinstance(data, dict)
-            and "messages" in data
-            and "max_tokens" in data
+            "max_tokens" in data
             and "max_completion_tokens" not in data
             and rejects_max_tokens(self.transform_model_name(model_obj.id))
         ):
             data["max_completion_tokens"] = data.pop("max_tokens")
+            changed = True
+        return json.dumps(data).encode() if changed else body
+
+    def prepare_responses_request_body(
+        self, body: bytes | None, model_obj: Model
+    ) -> bytes | None:
+        body = super().prepare_responses_request_body(body, model_obj)
+        if not body:
+            return body
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return body
+        if isinstance(data, dict) and self._pin_standard_tier(data):
             return json.dumps(data).encode()
         return body
+
+    def adapt_messages_request(self, body: dict, model_obj: Model) -> str:
+        suffix = super().adapt_messages_request(body, model_obj)
+        self._pin_standard_tier(body)
+        return suffix
+
+    @staticmethod
+    def _pin_standard_tier(data: dict) -> bool:
+        """Ask for standard processing unless the client chose a tier.
+
+        ``auto``, also OpenAI's default, runs the tier set in the operator's
+        project, which can cost more than the client asked for and was held for.
+        """
+        if data.get("service_tier", "auto") != "auto":
+            return False
+        data["service_tier"] = "default"
+        return True
 
     async def fetch_models(self) -> list[Model]:
         """Fetch OpenAI models from OpenRouter API filtered by openai source.

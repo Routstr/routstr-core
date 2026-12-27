@@ -190,7 +190,7 @@ def test_pricing_dimensions_trims_and_lowercases() -> None:
     ["auto", "default", "standard", "standard_only", "scale", "flex", "priority"],
 )
 def test_prepare_request_body_keeps_known_service_tiers(tier: str) -> None:
-    provider = OpenAIUpstreamProvider(api_key="test-key")
+    provider = BaseUpstreamProvider(base_url="https://x.example", api_key="k")
     model = _make_model("openai/gpt-5.4")
     raw = json.dumps(
         {
@@ -233,7 +233,7 @@ def test_prepare_request_body_normalizes_mixed_case_priority() -> None:
 @pytest.mark.parametrize(
     "provider",
     [
-        OpenAIUpstreamProvider(api_key="k"),
+        BaseUpstreamProvider(base_url="https://x.example", api_key="k"),
         AzureUpstreamProvider(
             base_url="https://example.openai.azure.com",
             api_key="k",
@@ -265,7 +265,7 @@ def test_prepare_request_body_strips_unpriced_service_tier(
 def test_prepare_responses_request_body_strips_unpriced_service_tier(
     unknown_tier: object,
 ) -> None:
-    provider = OpenAIUpstreamProvider(api_key="k")
+    provider = BaseUpstreamProvider(base_url="https://x.example", api_key="k")
     model = _make_model("openai/gpt-5.4")
     raw = json.dumps(
         {
@@ -908,3 +908,97 @@ async def test_x_cashu_streaming_chat_and_responses_bill_priority_service_tier(
     )
     assert responses_resp.headers["X-Routstr-Cost-Msats"] == "1250"
     refund_mock_2.send.assert_awaited_once_with(3_750, "msat", None, request_id=None)
+
+
+@pytest.mark.parametrize("key", ["service_tier", "service\\u005ftier"])
+def test_repeated_service_tier_forwards_only_the_priced_one(key: str) -> None:
+    provider = BaseUpstreamProvider(base_url="https://x.example", api_key="k")
+    body = (
+        f'{{"model":"openai/gpt-5.4","{key}":"priority","messages":[],'
+        f'"{key}":"default"}}'
+    ).encode()
+
+    sent = provider.prepare_request_body(body, _make_model("openai/gpt-5.4"))
+
+    assert sent is not None
+    assert b"priority" not in sent
+    assert json.loads(sent)["service_tier"] == "default"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "x-amzn-bedrock-service-tier",
+        "x-vertex-ai-llm-request-type",
+        "x-vertex-ai-llm-shared-request-type",
+    ],
+)
+def test_headers_that_select_a_tier_are_not_forwarded(header: str) -> None:
+    provider = BaseUpstreamProvider(base_url="https://x.example", api_key="k")
+    sent = provider.prepare_headers({header: "priority", "x-other": "1"})
+    assert header not in sent
+    assert sent["x-other"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("requested", "sent"),
+    [
+        (None, "default"),
+        ("auto", "default"),
+        ("ultrafast", "default"),
+        ("default", "default"),
+        ("priority", "priority"),
+        ("flex", "flex"),
+    ],
+)
+def test_openai_runs_standard_unless_the_client_chose_a_tier(
+    requested: str | None, sent: str
+) -> None:
+    provider = OpenAIUpstreamProvider(api_key="k")
+    model = _make_model("openai/gpt-5.4")
+    tier = {"service_tier": requested} if requested else {}
+
+    chat = provider.prepare_request_body(
+        json.dumps({"model": model.id, "messages": [], **tier}).encode(), model
+    )
+    responses = provider.prepare_responses_request_body(
+        json.dumps({"model": model.id, "input": "hi", **tier}).encode(), model
+    )
+
+    assert chat is not None and responses is not None
+    assert json.loads(chat)["service_tier"] == sent
+    assert json.loads(responses)["service_tier"] == sent
+
+
+def test_only_openai_chat_and_responses_get_an_explicit_tier() -> None:
+    model = _make_model("openai/text-embedding-3-small")
+    embeddings = json.dumps({"model": model.id, "input": "hi"}).encode()
+    chat = json.dumps({"model": model.id, "messages": []}).encode()
+    other = BaseUpstreamProvider(base_url="https://x.example", api_key="k")
+
+    for provider, body in (
+        (OpenAIUpstreamProvider(api_key="k"), embeddings),
+        (other, chat),
+    ):
+        sent = provider.prepare_request_body(body, model)
+        assert sent is not None
+        assert "service_tier" not in json.loads(sent)
+
+
+@pytest.mark.asyncio
+async def test_openai_translated_messages_run_standard() -> None:
+    model = _make_model("openai/gpt-5.4")
+    body = {
+        "model": model.id,
+        "max_tokens": 5,
+        "messages": [{"role": "user", "content": "hi"}],
+        "service_tier": "priority",
+    }
+    with patch(
+        "litellm.anthropic.messages.acreate", AsyncMock(return_value={})
+    ) as acreate:
+        await OpenAIUpstreamProvider(api_key="k")._dispatch_anthropic_messages(
+            json.dumps(body).encode(), model
+        )
+    assert acreate.await_args is not None
+    assert acreate.await_args.kwargs["service_tier"] == "default"

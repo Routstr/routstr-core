@@ -471,6 +471,14 @@ def _inject_cost_response_headers(
         headers["X-Routstr-Cost-Usd"] = str(total_usd)
 
 
+# Bedrock and Vertex select a paid tier by header, which settlement cannot see.
+_SERVICE_TIER_HEADERS = (
+    "x-amzn-bedrock-service-tier",
+    "x-vertex-ai-llm-request-type",
+    "x-vertex-ai-llm-shared-request-type",
+)
+
+
 def _response_header_service_tier(response: httpx.Response | None) -> str | None:
     """Read Gemini AI Studio's served-tier response header, if present."""
     if response is None:
@@ -1074,6 +1082,7 @@ class BaseUpstreamProvider:
             "key-expiry-time",
             "x-cashu",
             "x-routstr-model-path",
+            *_SERVICE_TIER_HEADERS,
         ]:
             if headers.pop(header, None) is not None:
                 removed_headers.append(header)
@@ -1392,7 +1401,10 @@ class BaseUpstreamProvider:
             data["max_tokens"] = data.pop("max_completion_tokens")
             changed = True
 
-        if sanitize_request_service_tier(data, model_obj.usage_multipliers):
+        if "service_tier" in data:
+            sanitize_request_service_tier(data, model_obj.usage_multipliers)
+            # A repeated key parses to its last value. Re-encode, so an upstream
+            # that reads the first one cannot run a tier that was not priced.
             changed = True
 
         if changed:
