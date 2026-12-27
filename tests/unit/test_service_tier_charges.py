@@ -8,6 +8,7 @@ the measured usage below (1,000 input, 500 output tokens) is 2,000 msats.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,6 +19,7 @@ import pytest
 
 from routstr.core.settings import settings
 from routstr.payment.cost_calculation import CostData, calculate_cost
+from routstr.payment.helpers import calculate_discounted_max_cost
 from routstr.payment.models import Architecture, Model, Pricing
 from routstr.upstream.base import BaseUpstreamProvider
 
@@ -442,3 +444,49 @@ async def test_on_demand_is_charged_as_standard_without_a_warning() -> None:
             == STANDARD
         )
     warning.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "native", "multiplier"),
+    [
+        ("v1/messages", False, 1),
+        ("v1/messages", True, 2.5),
+        ("v1/chat/completions", False, 2.5),
+    ],
+)
+async def test_only_a_forwarded_priority_tier_scales_the_hold(
+    path: str, native: bool, multiplier: float
+) -> None:
+    provider = BaseUpstreamProvider(base_url="https://upstream.example", api_key="k")
+    provider.supports_anthropic_messages = native
+
+    async def hold(tier: str) -> int:
+        body = {"model": GPT, "messages": [], "max_tokens": 500, "service_tier": tier}
+        return await calculate_discounted_max_cost(
+            90_000, body, make_model(), path, upstream=provider
+        )
+
+    # The two names have the same length, so the prompt estimates match.
+    assert await hold("priority") == math.ceil(await hold("standard") * multiplier)
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize(
+    ("tier", "forwarded"),
+    [("priority", None), ("fast", None), ("flex", "flex"), ("default", "default")],
+)
+def test_fixed_pricing_forwards_no_tier_it_cannot_bill(
+    monkeypatch: pytest.MonkeyPatch, api: str, tier: str, forwarded: str | None
+) -> None:
+    provider = BaseUpstreamProvider(base_url="https://upstream.example", api_key="k")
+    prepare = (
+        provider.prepare_request_body
+        if api == "chat"
+        else provider.prepare_responses_request_body
+    )
+    body = json.dumps({"model": GPT, "service_tier": tier}).encode()
+    monkeypatch.setattr(settings, "fixed_pricing", True)
+    assert json.loads(prepare(body, make_model()) or b"").get("service_tier") == (
+        forwarded
+    )

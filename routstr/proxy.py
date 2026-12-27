@@ -1118,6 +1118,11 @@ async def _proxy(
         normalized_body = candidates[0][1].normalize_image_request_body(
             path, request_body_dict
         )
+        if "service_tier" in normalized_body:
+            # Image settlement has no tier price to charge.
+            normalized_body = {
+                k: v for k, v in normalized_body.items() if k != "service_tier"
+            }
         if normalized_body is not request_body_dict:
             request_body_dict = normalized_body
             request_body = json.dumps(normalized_body).encode()

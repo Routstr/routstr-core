@@ -21,6 +21,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any, NamedTuple, Protocol, TypeGuard
 
 from ..core import get_logger
+from ..core.settings import settings
 
 logger = get_logger(__name__)
 
@@ -178,16 +179,20 @@ def sanitize_request_service_tier(
     ``fast``, or any model-configured tier with a valid multiplier) are
     normalized and forwarded. Any unknown, empty, or
     non-string value is stripped so clients cannot trigger an unpriced
-    upstream tier.
+    upstream tier. Fixed pricing bills no multiplier, so it strips the priced
+    tiers too.
 
     Returns ``True`` if ``data`` was modified.
     """
     if "service_tier" not in data:
         return False
     raw = data["service_tier"]
-    if is_known_service_tier(raw, multipliers):
-        normalized = _normalize_dimension_value(raw, "service_tier")
-        assert normalized is not None
+    normalized = _normalize_dimension_value(raw, "service_tier")
+    unpriced = settings.fixed_pricing and normalized not in {
+        "flex",
+        *BASELINE_VALUES["service_tier"],
+    }
+    if normalized and not unpriced and is_known_service_tier(raw, multipliers):
         if raw != normalized:
             data["service_tier"] = normalized
             return True
