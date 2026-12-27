@@ -729,6 +729,7 @@ def _get_pricing_rates(
             usage_multipliers,
             service_tier,
             model_obj.id if model_obj else response_model,
+            model_obj.litellm_cost_key if model_obj else None,
         )
     mspp_1k, mspc_1k, mscr_1k, mscw_1k = (
         rate * multiplier * tier_multiplier

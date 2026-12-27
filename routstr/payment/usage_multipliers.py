@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
-from typing import Any, NamedTuple, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard
 
 from ..core import get_logger
 from ..core.settings import settings
+
+if TYPE_CHECKING:
+    from .models import Model
 
 logger = get_logger(__name__)
 
@@ -148,39 +151,35 @@ def response_pricing_dimensions(
     return dims
 
 
-def is_known_service_tier(
-    value: object,
-    multipliers: UsageMultipliers | None = None,
-) -> bool:
-    """True when ``value`` is a known baseline or priced ``service_tier``."""
+def is_billable_service_tier(value: object, model: Model | None = None) -> bool:
+    """True for a tier that costs no more than standard or has a known price."""
     normalized = _normalize_dimension_value(value, "service_tier")
     if normalized is None:
         return False
-    if normalized in BASELINE_VALUES.get("service_tier", ()):
+    if normalized == "flex" or normalized in BASELINE_VALUES["service_tier"]:
         return True
-    if normalized in PUBLISHED_MULTIPLIERS.get("service_tier", {}):
-        return True
-    if isinstance(multipliers, Mapping):
-        tier_rates = multipliers.get("service_tier")
-        if isinstance(tier_rates, Mapping) and _is_valid_multiplier(
-            tier_rates.get(normalized)
-        ):
-            return True
-    return False
+    if model is None:
+        return False
+    return (
+        known_tier_multipliers(
+            model.usage_multipliers, normalized, model.id, model.litellm_cost_key
+        )
+        is not None
+    )
 
 
 def sanitize_request_service_tier(
     data: dict[str, Any],
-    multipliers: UsageMultipliers | None = None,
+    model: Model | None = None,
+    reports_usd_cost: bool = False,
 ) -> bool:
     """Ensure forwarded requests never carry an unpriced ``service_tier``.
 
-    Baseline tiers, ``flex`` and priced tiers (``priority``, its alias
-    ``fast``, or any model-configured tier with a valid multiplier) are
-    normalized and forwarded. Any unknown, empty, or
-    non-string value is stripped so clients cannot trigger an unpriced
-    upstream tier. Fixed pricing bills no multiplier, so it strips the priced
-    tiers too.
+    Baseline tiers, ``flex`` and tiers with a known price for ``model`` are
+    normalized and forwarded. ``priority`` (alias ``fast``) needs no known price
+    when the upstream reports its own USD cost. Anything else is stripped, so
+    the request runs, and is billed, at the standard rate. Fixed pricing bills
+    no multiplier, so it strips the priced tiers too.
 
     Returns ``True`` if ``data`` was modified.
     """
@@ -188,11 +187,13 @@ def sanitize_request_service_tier(
         return False
     raw = data["service_tier"]
     normalized = _normalize_dimension_value(raw, "service_tier")
-    unpriced = settings.fixed_pricing and normalized not in {
-        "flex",
-        *BASELINE_VALUES["service_tier"],
-    }
-    if normalized and not unpriced and is_known_service_tier(raw, multipliers):
+    if settings.fixed_pricing:
+        billable = is_billable_service_tier(raw)
+    else:
+        billable = is_billable_service_tier(raw, model) or (
+            reports_usd_cost and normalized == "priority"
+        )
+    if billable:
         if raw != normalized:
             data["service_tier"] = normalized
             return True
@@ -249,16 +250,13 @@ def usage_multiplier(
     return factor
 
 
-def service_tier_multipliers(
+def known_tier_multipliers(
     multipliers: UsageMultipliers | None,
     tier: str,
-    model_id: str = "",
-) -> TokenRateMultipliers:
-    """What the served ``service_tier`` costs relative to the standard rates.
-
-    Order: the model's own multiplier, the model's tier rates in LiteLLM's cost
-    map, then the published default.
-    """
+    model_id: str,
+    cost_key: str | None = None,
+) -> TokenRateMultipliers | None:
+    """The model's own multiplier, else its tier rates in LiteLLM's cost map."""
     own = (multipliers or {}).get("service_tier", {}).get(tier)
     if _is_valid_multiplier(own):
         return TokenRateMultipliers.uniform(own)
@@ -267,19 +265,42 @@ def service_tier_multipliers(
         # has no per-token surcharge.
         return TokenRateMultipliers.uniform(1.0)
     if tier in ("priority", "flex"):
-        listed = litellm_tier_multipliers(model_id, tier)
-        if listed is not None:
-            return listed
-    return TokenRateMultipliers.uniform(
+        return litellm_tier_multipliers(model_id, tier, cost_key)
+    return None
+
+
+def service_tier_multipliers(
+    multipliers: UsageMultipliers | None,
+    tier: str,
+    model_id: str = "",
+    cost_key: str | None = None,
+) -> TokenRateMultipliers:
+    """What the served ``service_tier`` costs relative to the standard rates.
+
+    Falls back to the published default for a tier the upstream chose itself.
+    """
+    return known_tier_multipliers(
+        multipliers, tier, model_id, cost_key
+    ) or TokenRateMultipliers.uniform(
         usage_multiplier(None, {"service_tier": tier}, model_id)
     )
 
 
-def litellm_tier_multipliers(model_id: str, tier: str) -> TokenRateMultipliers | None:
-    """Tier-to-standard ratio of each token rate LiteLLM lists for the model."""
+def litellm_tier_multipliers(
+    model_id: str, tier: str, cost_key: str | None = None
+) -> TokenRateMultipliers | None:
+    """Tier-to-standard ratio of each token rate LiteLLM lists for the model.
+
+    ``cost_key`` names the serving provider's entry. The bare id can belong to
+    another provider with other tier rates (Vertex for Gemini, OpenAI for Azure).
+    """
     from .models import litellm_cost_entry
 
-    entry = litellm_cost_entry(model_id) or {}
+    entry = (
+        (litellm_cost_entry(cost_key) if cost_key else None)
+        or litellm_cost_entry(model_id)
+        or {}
+    )
     ratios = [
         round(tier_rate / base_rate, 6)
         if _is_valid_multiplier(base_rate := entry.get(field))

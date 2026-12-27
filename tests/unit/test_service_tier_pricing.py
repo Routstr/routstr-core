@@ -18,7 +18,7 @@ from routstr.payment.usage import normalize_usage
 from routstr.payment.usage_multipliers import (
     BASELINE_VALUES,
     PUBLISHED_MULTIPLIERS,
-    is_known_service_tier,
+    is_billable_service_tier,
     pricing_dimensions,
     response_pricing_dimensions,
     sanitize_request_service_tier,
@@ -92,7 +92,7 @@ def patched_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("tier", sorted(BASELINE_VALUES["service_tier"]))
 def test_baseline_service_tiers_have_unit_multiplier(tier: str) -> None:
-    assert is_known_service_tier(tier) is True
+    assert is_billable_service_tier(tier) is True
     assert usage_multiplier(None, {"service_tier": tier}) == 1.0
 
 
@@ -129,7 +129,9 @@ def test_service_tier_composes_with_other_pricing_dimensions() -> None:
 @pytest.mark.parametrize("bad_rate", [0.0, -2.0, float("nan"), float("inf"), True])
 def test_invalid_model_multiplier_values_are_ignored(bad_rate: float) -> None:
     multipliers = {"service_tier": {"custom": bad_rate}}
-    assert is_known_service_tier("custom", multipliers) is False
+    model = _make_model()
+    model.usage_multipliers = multipliers  # assigned, so pydantic does not coerce
+    assert is_billable_service_tier("custom", model) is False
     assert usage_multiplier(multipliers, {"service_tier": "custom"}, warn=False) == 1.0
 
 
@@ -500,19 +502,22 @@ async def test_reservation_covers_fast_and_never_discounts_flex(
 
 
 def test_unreported_flex_is_not_discounted_but_unreported_priority_is_charged() -> None:
-    def tier_billed(requested: str) -> object:
+    def tier_billed(requested: str, model_id: str) -> object:
         return _billing_response_with_service_tier(
             {"usage": {}},
             request_body=json.dumps({"service_tier": requested}).encode(),
+            model_obj=_make_model(model_id),
         ).get("service_tier")
 
-    assert tier_billed("flex") is None
-    assert tier_billed("priority") == "priority"
+    assert tier_billed("flex", "openai/gpt-5.4") is None
+    assert tier_billed("priority", "openai/gpt-5.4") == "priority"
+    # Stripped before forwarding, so the request ran at the standard rate.
+    assert tier_billed("priority", "openai/unlisted-model") is None
 
 
 def test_fast_is_forwarded_as_priority() -> None:
     body: dict[str, object] = {"service_tier": "fast"}
-    assert sanitize_request_service_tier(body) is True
+    assert sanitize_request_service_tier(body, _make_model("openai/gpt-5.4")) is True
     assert body == {"service_tier": "priority"}
     # Anthropic's ``speed`` is a different dimension and keeps its spelling.
     assert pricing_dimensions({"speed": "fast"}) == {"speed": "fast"}

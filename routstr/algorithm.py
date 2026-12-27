@@ -287,6 +287,7 @@ def create_model_mappings(
 
             if _unusable_price(model_to_use):
                 continue
+            upstream.attach_tier_pricing(model_to_use)
 
             forwarded_model_id = get_effective_forwarded_model_id(model_to_use)
 
@@ -359,9 +360,7 @@ def create_model_mappings(
             continue
         if _unusable_price(model_to_use):
             continue
-        model_to_use.usage_multipliers = (
-            upstream_for_override.default_usage_multipliers(model_to_use.id)
-        )
+        upstream_for_override.attach_tier_pricing(model_to_use)
 
         forwarded_model_id = get_effective_forwarded_model_id(model_to_use)
 

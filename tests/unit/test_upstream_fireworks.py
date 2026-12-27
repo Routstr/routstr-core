@@ -565,30 +565,27 @@ def test_manual_model_preserves_full_fireworks_id_in_request_bodies() -> None:
     [
         ("kimi-k2p6", (1.579, 1.5, 1.375), 1.579),
         ("glm-5p2", (1.25, 1.25, 1.25), 1.25),
-        # LiteLLM has no price: the highest rate on Fireworks' list.
-        ("unlisted", None, 1.5),
     ],
 )
 async def test_override_only_model_charges_the_fireworks_priority_rate(
     monkeypatch: pytest.MonkeyPatch,
     slug: str,
-    listed: tuple[float, float, float] | None,
+    listed: tuple[float, float, float],
     multiplier: float,
 ) -> None:
     monkeypatch.setattr(
         "routstr.payment.cost_calculation.sats_usd_price", lambda: 0.001
     )
     model_id = f"accounts/fireworks/models/{slug}"
-    if listed:
-        fields = (
-            "input_cost_per_token",
-            "output_cost_per_token",
-            "cache_read_input_token_cost",
-        )
-        entry = dict.fromkeys(fields, 1e-6) | {
-            f"{field}_priority": ratio * 1e-6 for field, ratio in zip(fields, listed)
-        }
-        monkeypatch.setitem(litellm.model_cost, f"fireworks_ai/{model_id}", entry)
+    fields = (
+        "input_cost_per_token",
+        "output_cost_per_token",
+        "cache_read_input_token_cost",
+    )
+    entry = dict.fromkeys(fields, 1e-6) | {
+        f"{field}_priority": ratio * 1e-6 for field, ratio in zip(fields, listed)
+    }
+    monkeypatch.setitem(litellm.model_cost, f"fireworks_ai/{model_id}", entry)
     raw = _or_model(model_id, prompt=0.001)
     raw["architecture"] = json.dumps(raw["architecture"])
     raw["pricing"] = json.dumps(raw["pricing"])

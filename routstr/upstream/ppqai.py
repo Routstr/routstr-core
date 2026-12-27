@@ -127,6 +127,7 @@ class PPQAIUpstreamProvider(BaseUpstreamProvider):
     provider_type = "ppqai"
     default_base_url = "https://api.ppq.ai"
     platform_url = "https://ppq.ai/api-docs"
+    reports_usd_cost = True
     # PPQ.AI's private enclave lives under ``/private/v1/...`` and the base URL
     # carries no version prefix, so the EHBP target re-adds the whole prefix.
     # (EHBP is currently disabled for this provider — see ``supports_ehbp``.)

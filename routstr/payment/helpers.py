@@ -43,7 +43,11 @@ from .responses_input import (
     input_image_part_to_image_url,
     responses_input_to_messages,
 )
-from .usage_multipliers import pricing_dimensions, usage_multiplier
+from .usage_multipliers import (
+    pricing_dimensions,
+    sanitize_request_service_tier,
+    usage_multiplier,
+)
 from .vision_tokens import tile_tokens, vision_tokens
 
 if TYPE_CHECKING:
@@ -314,6 +318,11 @@ async def calculate_discounted_max_cost(
     ):
         # Translating Messages to chat completions drops the tier.
         dimensions.pop("service_tier", None)
+    elif upstream is not None:
+        # A tier that is not forwarded is not billed either.
+        sanitize_request_service_tier(
+            dimensions, model_obj, upstream.reports_usd_cost
+        )
     multiplier = usage_multiplier(
         getattr(model_obj, "usage_multipliers", None),
         dimensions,

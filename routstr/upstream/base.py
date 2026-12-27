@@ -81,8 +81,7 @@ from ..payment.pricing_tiers import (
 )
 from ..payment.usage import UsageFieldPresence
 from ..payment.usage_multipliers import (
-    UsageMultipliers,
-    is_known_service_tier,
+    is_billable_service_tier,
     pricing_dimensions,
     response_pricing_dimensions,
     sanitize_request_service_tier,
@@ -497,7 +496,11 @@ def _response_header_service_tier(response: httpx.Response | None) -> str | None
 def _request_service_tier(
     request_body: bytes | None, model_obj: Model | None
 ) -> str | None:
-    """Return the forwarded request's ``service_tier`` when known/priced."""
+    """The requested ``service_tier``, unless it was stripped as unpriced.
+
+    ``request_body`` may be the client's original, so the price is checked here
+    as well as when forwarding.
+    """
     if not request_body:
         return None
     try:
@@ -507,8 +510,7 @@ def _request_service_tier(
     if not isinstance(parsed, dict):
         return None
     raw = parsed.get("service_tier")
-    multipliers = getattr(model_obj, "usage_multipliers", None)
-    if not is_known_service_tier(raw, multipliers):
+    if not is_billable_service_tier(raw, model_obj):
         return None
     tier = pricing_dimensions(parsed).get("service_tier")
     # An upstream that ignored ``flex`` charged the standard rate, so only a
@@ -782,6 +784,9 @@ class BaseUpstreamProvider:
     platform_url: str | None = None
 
     supports_anthropic_messages: bool = False
+    # Whether responses carry the USD cost, which is billed as is. Such an
+    # upstream may run a priority request this node has no price for.
+    reports_usd_cost: bool = False
     supports_decisions: bool = False
     # Whether the upstream's chat/completions applies ``max_completion_tokens``.
     # Many OpenAI-compatible APIs read only ``max_tokens`` and ignore it, so
@@ -1130,9 +1135,11 @@ class BaseUpstreamProvider:
         """
         return query_params or {}
 
-    def default_usage_multipliers(self, model_id: str) -> UsageMultipliers | None:
-        """Multipliers this provider bills for a model discovery has no data on."""
-        return None
+    def attach_tier_pricing(self, model: Model) -> None:
+        """Record where this provider's ``service_tier`` prices are found."""
+        model.litellm_cost_key = (
+            f"{self.get_litellm_provider_prefix()}{self.transform_model_name(model.id)}"
+        )
 
     def transform_model_name(self, model_id: str) -> str:
         """Transform model ID for this provider's API format.
@@ -1236,7 +1243,7 @@ class BaseUpstreamProvider:
                 # Route through the instance hook so providers that override the
                 # translation (Tinfoil, Anthropic) also cover this endpoint.
                 self._apply_reasoning_effort(data, model_obj)
-                sanitize_request_service_tier(data, model_obj.usage_multipliers)
+                sanitize_request_service_tier(data, model_obj, self.reports_usd_cost)
 
                 return json.dumps(data).encode()
         except Exception as e:
@@ -1402,7 +1409,7 @@ class BaseUpstreamProvider:
             changed = True
 
         if "service_tier" in data:
-            sanitize_request_service_tier(data, model_obj.usage_multipliers)
+            sanitize_request_service_tier(data, model_obj, self.reports_usd_cost)
             # A repeated key parses to its last value. Re-encode, so an upstream
             # that reads the first one cannot run a tier that was not priced.
             changed = True

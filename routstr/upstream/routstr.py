@@ -22,6 +22,7 @@ class RoutstrUpstreamProvider(BaseUpstreamProvider):
     # request as-is instead of round-tripping through litellm's
     # Anthropic→OpenAI translator.
     supports_anthropic_messages = True
+    reports_usd_cost = True
 
     def __init__(
         self,
