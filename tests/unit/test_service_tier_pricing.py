@@ -435,7 +435,7 @@ async def test_calculate_cost_prices_service_tier(
         # An implausible cost-map entry falls back to the published multiplier.
         ("openai/gpt-5-nano", "priority", 1250),
         ("openai/unlisted-model", "priority", 1250),
-        ("openai/gpt-5.4", "flex", 260),
+        ("openai/gpt-5.4", "flex", 250),
         ("openai/unlisted-model", "flex", 500),
         # Anthropic's Priority Tier is prepaid capacity, not a surcharge.
         ("anthropic/claude-sonnet-4.5", "priority", 500),

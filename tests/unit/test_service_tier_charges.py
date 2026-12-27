@@ -1,0 +1,347 @@
+"""What each response handler charges for a ``service_tier``, in msats.
+
+Only the upstream transport, the database session and the refund mint are
+faked; the charge comes from the real ``calculate_cost``. The standard price of
+the measured usage below (1,000 input, 500 output tokens) is 2,000 msats.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncGenerator, Callable
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import litellm
+import pytest
+
+from routstr.core.settings import settings
+from routstr.payment.cost_calculation import CostData, calculate_cost
+from routstr.payment.models import Architecture, Model, Pricing
+from routstr.upstream.base import BaseUpstreamProvider
+
+GPT = "openai/gpt-5.4"
+STANDARD = 2000
+
+
+@pytest.fixture(autouse=True)
+def pricing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "fixed_pricing", False)
+    monkeypatch.setattr(settings, "tolerance_percentage", 0)
+    monkeypatch.setattr(settings, "min_request_msat", 1)
+    monkeypatch.setattr(
+        "routstr.payment.cost_calculation.sats_usd_price", lambda: 0.001
+    )
+    standard = {
+        "input_cost_per_token": 2e-6,
+        "output_cost_per_token": 8e-6,
+        "cache_read_input_token_cost": 2e-7,
+    }
+    for name, tiers in {
+        "gpt-5.4": {"priority": (2, 2, 2), "flex": (0.5, 0.5, 0.52)},
+        "gpt-5.5": {"priority": (2.5, 2.5, 2.5)},
+        "gpt-4o": {"priority": (1.7, 1.7, 1.7)},
+        "gemini-2.5-pro": {"flex": (0.5, 0.5, 1)},
+    }.items():
+        entry = dict(standard)
+        for tier, ratios in tiers.items():
+            for (field, rate), ratio in zip(standard.items(), ratios):
+                entry[f"{field}_{tier}"] = rate * ratio
+        monkeypatch.setitem(litellm.model_cost, name, entry)
+
+
+def make_model(model_id: str = GPT, alias: str | None = None) -> Model:
+    price = Pricing(
+        prompt=0.001,
+        completion=0.002,
+        input_cache_read=0.0001,
+        max_prompt_cost=50.0,
+        max_completion_cost=40.0,
+        max_cost=90.0,
+    )
+    return Model(
+        id=model_id,
+        name=model_id,
+        created=1_700_000_000,
+        description="",
+        context_length=50_000,
+        architecture=Architecture(
+            modality="text->text",
+            input_modalities=["text"],
+            output_modalities=["text"],
+            tokenizer="o200k_base",
+            instruct_type=None,
+        ),
+        pricing=price,
+        sats_pricing=price,
+        forwarded_model_id=alias,
+    )
+
+
+def sse(*events: dict[str, Any]) -> list[bytes]:
+    return [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+
+
+def chat_events(usage: dict | None, tiers: tuple, **last: Any) -> list[dict]:
+    first, final = tiers
+    return [
+        {
+            "model": GPT,
+            "service_tier": first,
+            "choices": [{"index": 0, "delta": {"content": "word " * 50}}],
+        },
+        {
+            "model": GPT,
+            "service_tier": final,
+            "choices": [],
+            **({"usage": usage} if usage else {}),
+            **last,
+        },
+    ]
+
+
+def responses_events(usage: dict | None, tiers: tuple, **last: Any) -> list[dict]:
+    first, final = tiers
+    return [
+        {
+            "type": "response.created",
+            "response": {"model": GPT, "service_tier": first},
+        },
+        {"type": "response.output_text.delta", "delta": "word " * 50},
+        {
+            "type": "response.completed",
+            "response": {
+                "model": GPT,
+                "service_tier": final,
+                **({"usage": usage} if usage else {}),
+                **last,
+            },
+        },
+    ]
+
+
+def messages_events(usage: dict | None, tiers: tuple, **last: Any) -> list[dict]:
+    first, final = tiers
+    start = {"input_tokens": 1000, "output_tokens": 1, "service_tier": first}
+    delta = {"output_tokens": 500, "service_tier": final}
+    return [
+        {
+            "type": "message_start",
+            "message": {
+                "model": GPT,
+                **({"usage": start} if usage else {"service_tier": first}),
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": "word " * 50},
+        },
+        {
+            "type": "message_delta",
+            "delta": {},
+            **({"usage": delta} if usage else {"service_tier": final}),
+            **last,
+        },
+    ]
+
+
+CHAT_USAGE = {"prompt_tokens": 1000, "completion_tokens": 500}
+TOKEN_USAGE = {"input_tokens": 1000, "output_tokens": 500}
+Events = Callable[..., list[dict]]
+APIS: dict[str, tuple[Events, dict, str, str]] = {
+    "chat": (chat_events, CHAT_USAGE, "chat_completion", "response"),
+    "responses": (
+        responses_events,
+        TOKEN_USAGE,
+        "responses_completion",
+        "responses_response",
+    ),
+    "messages": (messages_events, TOKEN_USAGE, "messages_completion", "response"),
+}
+
+
+async def charge(
+    api: str,
+    payment: str,
+    *,
+    stream: bool,
+    requested: str | None = None,
+    served: tuple[str | None, str | None] = (None, None),
+    measured: bool = True,
+    disconnect: bool = False,
+    model: Model | None = None,
+    **last: Any,
+) -> int:
+    """Run one handler over a faked upstream response and return its charge."""
+    provider = BaseUpstreamProvider(
+        base_url="https://upstream.example", api_key="k", provider_fee=1.0
+    )
+    model = model or make_model()
+    make_events, usage, bearer_name, x_cashu_name = APIS[api]
+    kind = "streaming" if stream else "non_streaming"
+    request = {
+        "model": model.id,
+        **({"input": "hi"} if api == "responses" else {}),
+        "messages": [{"role": "user", "content": "hello " * 200}],
+        **({"service_tier": requested} if requested else {}),
+    }
+    if stream:
+        chunks = sse(*make_events(usage if measured else None, served, **last))
+        content_type = "text/event-stream"
+    else:
+        body = {
+            "model": GPT,
+            "service_tier": served[1],
+            "choices": [{"message": {"content": "word " * 50}}],
+            **({"usage": usage} if measured else {}),
+            **last,
+        }
+        chunks = [json.dumps(body).encode()]
+        content_type = "application/json"
+    kwargs: dict[str, Any] = {
+        "model_obj": model,
+        "request_body": json.dumps(request).encode(),
+    }
+
+    if payment == "x-cashu":
+        refund = MagicMock(send=AsyncMock(return_value="cashuB_refund"))
+        handler = getattr(provider, f"handle_x_cashu_{kind}_{x_cashu_name}")
+        await handler(
+            content_str=b"".join(chunks).decode(),
+            response=httpx.Response(200, headers={"content-type": content_type}),
+            amount=10**6,
+            unit="msat",
+            max_cost_for_model=10**6,
+            _refund=refund,
+            **kwargs,
+        )
+        return 10**6 - refund.send.await_args.args[0]
+
+    charges: list[int] = []
+
+    async def settle(
+        key: object, data: dict, session: object, held: int, *args: Any, **_: Any
+    ) -> dict:
+        cost = await calculate_cost(data, held, args[0], args[1])
+        assert isinstance(cost, CostData)
+        charges.append(cost.total_msats)
+        return cost.dict()
+
+    async def aiter_bytes() -> AsyncGenerator[bytes, None]:
+        for chunk in chunks:
+            yield chunk
+
+    key = MagicMock(hashed_key="hashed-key", balance=10**6)
+    session = MagicMock(get=AsyncMock(return_value=key), refresh=AsyncMock())
+    session_context = MagicMock(
+        __aenter__=AsyncMock(return_value=session), __aexit__=AsyncMock()
+    )
+    response = MagicMock(
+        status_code=200,
+        headers={"content-type": content_type},
+        aread=AsyncMock(return_value=chunks[0]),
+        aclose=AsyncMock(),
+    )
+    response.aiter_bytes = aiter_bytes
+    with (
+        patch("routstr.upstream.base.adjust_payment_for_tokens", settle),
+        patch("routstr.upstream.base.create_session", return_value=session_context),
+    ):
+        handler = getattr(provider, f"handle_{kind}_{bearer_name}")
+        if stream:
+            result = await handler(
+                response, key, 10**6, reservation_snapshot=MagicMock(), **kwargs
+            )
+            async for sent in result.body_iterator:
+                if disconnect and b"word" in sent:
+                    break
+            await result.body_iterator.aclose()
+        else:
+            await handler(response, key, session, 10**6, **kwargs)
+    assert len(charges) == 1
+    return charges[0]
+
+
+HANDLERS = [
+    pytest.param(api, payment, stream, id=f"{api}-{payment}-{stream and 'sse'}")
+    for api in APIS
+    for payment in ("bearer", "x-cashu")
+    for stream in (True, False)
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "payment", "stream"), HANDLERS)
+async def test_every_handler_charges_the_served_tier(
+    api: str, payment: str, stream: bool
+) -> None:
+    async def msats(requested: str | None, served: str | None) -> int:
+        return await charge(
+            api, payment, stream=stream, requested=requested, served=(None, served)
+        )
+
+    assert await msats(None, None) == STANDARD
+    # Fireworks honours priority without reporting it.
+    assert await msats("priority", None) == 2 * STANDARD
+    assert await msats("fast", None) == 2 * STANDARD
+    assert await msats("priority", "priority") == 2 * STANDARD
+    assert await msats("priority", "default") == STANDARD
+    assert await msats("flex", "flex") == STANDARD / 2
+    assert await msats("flex", None) == STANDARD
+    assert await msats("ultrafast", None) == STANDARD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "alias", "tier", "expected"),
+    [
+        ("openai/gpt-5.5", "gpt-4o", "priority", 5000),
+        ("openai/gpt-5.4", "my-gpt", "priority", 4000),
+        ("openai/gpt-5.4", "my-gpt", "flex", 1000),
+        ("anthropic/claude-sonnet-4.5", "sonnet", "priority", 2000),
+    ],
+)
+async def test_tier_price_ignores_the_public_alias(
+    model_id: str, alias: str, tier: str, expected: int
+) -> None:
+    assert (
+        await charge(
+            "chat",
+            "bearer",
+            stream=False,
+            served=(None, tier),
+            model=make_model(model_id, alias),
+        )
+        == expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "cached_msats"),
+    # 1,000 cached tokens cost 100 msats at the standard rate.
+    [("openai/gpt-5.4", 52), ("google/gemini-2.5-pro", 100)],
+)
+async def test_flex_discounts_each_rate_by_its_own_ratio(
+    model_id: str, cached_msats: int
+) -> None:
+    async def msats(cached: int) -> int:
+        cost = await calculate_cost(
+            {
+                "model": model_id,
+                "service_tier": "flex",
+                "usage": {
+                    "prompt_tokens": 1000 + cached,
+                    "completion_tokens": 500,
+                    "prompt_tokens_details": {"cached_tokens": cached},
+                },
+            },
+            10**6,
+            make_model(model_id),
+        )
+        assert isinstance(cost, CostData)
+        return cost.total_msats
+
+    assert await msats(0) == 1000
+    assert await msats(1000) == 1000 + cached_msats

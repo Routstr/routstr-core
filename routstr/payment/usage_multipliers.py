@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
-from typing import Any, Protocol, TypeGuard
+from typing import Any, NamedTuple, Protocol, TypeGuard
 
 from ..core import get_logger
 
@@ -47,13 +47,24 @@ _SERVICE_TIER_ALIASES = {"fast": "priority"}
 #
 # ``service_tier`` differs per model (priority runs from 1.25x on Fireworks to
 # 2.5x on gpt-5.5), so its entries are only a floor for the reservation.
-# Settlement uses ``service_tier_multiplier``. Flex costs half or less of
+# Settlement uses ``service_tier_multipliers``. Flex costs half or less of
 # standard, but is held and, without a known price, billed at the base rate.
 PUBLISHED_MULTIPLIERS: UsageMultipliers = {
     "speed": {"fast": 2.0},
     "inference_geo": {"us": 1.1},
     "service_tier": {"priority": 2.5, "flex": 1.0},
 }
+
+
+class TokenRateMultipliers(NamedTuple):
+    input: float
+    output: float
+    cache_read: float
+    cache_write: float
+
+    @classmethod
+    def uniform(cls, multiplier: float) -> TokenRateMultipliers:
+        return cls(multiplier, multiplier, multiplier, multiplier)
 
 
 class UsageMultiplierSource(Protocol):
@@ -227,52 +238,58 @@ def usage_multiplier(
     return factor
 
 
-def service_tier_multiplier(
+def service_tier_multipliers(
     multipliers: UsageMultipliers | None,
     tier: str,
     model_id: str = "",
-) -> float:
-    """What the served ``service_tier`` costs relative to the standard rate.
+) -> TokenRateMultipliers:
+    """What the served ``service_tier`` costs relative to the standard rates.
 
     Order: the model's own multiplier, the model's tier rates in LiteLLM's cost
     map, then the published default.
     """
     own = (multipliers or {}).get("service_tier", {}).get(tier)
     if _is_valid_multiplier(own):
-        return float(own)
+        return TokenRateMultipliers.uniform(own)
     if tier == "priority" and "claude" in model_id.lower():
         # Anthropic reports "priority" for prepaid committed capacity, which
         # has no per-token surcharge.
-        return 1.0
+        return TokenRateMultipliers.uniform(1.0)
     if tier in ("priority", "flex"):
-        ratio = _litellm_tier_ratio(model_id, tier)
-        if ratio is not None:
-            return ratio
-    return usage_multiplier(None, {"service_tier": tier}, model_id)
+        listed = litellm_tier_multipliers(model_id, tier)
+        if listed is not None:
+            return listed
+    return TokenRateMultipliers.uniform(
+        usage_multiplier(None, {"service_tier": tier}, model_id)
+    )
 
 
-def _litellm_tier_ratio(model_id: str, tier: str) -> float | None:
-    """Largest tier-to-standard rate ratio LiteLLM lists for the model."""
+def litellm_tier_multipliers(model_id: str, tier: str) -> TokenRateMultipliers | None:
+    """Tier-to-standard ratio of each token rate LiteLLM lists for the model."""
     from .models import litellm_cost_entry
 
     entry = litellm_cost_entry(model_id) or {}
     ratios = [
-        tier_rate / base_rate
+        round(tier_rate / base_rate, 6)
+        if _is_valid_multiplier(base_rate := entry.get(field))
+        and _is_valid_multiplier(tier_rate := entry.get(f"{field}_{tier}"))
+        else None
         for field in (
             "input_cost_per_token",
             "output_cost_per_token",
             "cache_read_input_token_cost",
+            "cache_creation_input_token_cost",
         )
-        if _is_valid_multiplier(base_rate := entry.get(field))
-        and _is_valid_multiplier(tier_rate := entry.get(f"{field}_{tier}"))
     ]
-    if not ratios:
-        return None
-    ratio = round(max(ratios), 6)
+    known = [ratio for ratio in ratios if ratio is not None]
     low, high = (
         (1.0, PUBLISHED_MULTIPLIERS["service_tier"]["priority"])
         if tier == "priority"
         else (0.0, 1.0)
     )
     # The map has typos (gpt-5-nano priority at 50x); do not bill on those.
-    return ratio if low <= ratio <= high else None
+    if not known or min(known) < low or max(known) > high:
+        return None
+    return TokenRateMultipliers(
+        *(max(known) if ratio is None else ratio for ratio in ratios)
+    )
