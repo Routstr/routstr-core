@@ -92,7 +92,6 @@ def patched_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("tier", sorted(BASELINE_VALUES["service_tier"]))
 def test_baseline_service_tiers_have_unit_multiplier(tier: str) -> None:
-    assert tier in {"auto", "default", "standard", "standard_only", "scale"}
     assert is_known_service_tier(tier) is True
     assert usage_multiplier(None, {"service_tier": tier}) == 1.0
 
@@ -832,12 +831,12 @@ async def test_streaming_messages_keeps_service_tier_from_either_event(
     key = MagicMock(spec=ApiKey)
     key.hashed_key = f"messages-tier-{event}"
     key.balance = 10_000
-    captured_usage: dict[str, object] = {}
+    captured: dict[str, object] = {}
 
     async def fake_adjust(
         fresh_key: object, data: dict, *args: object, **kwargs: object
     ) -> dict:
-        captured_usage.update(data["usage"])
+        captured.update(data)
         return {"total_msats": 0, "total_usd": 0.0}
 
     with (
@@ -855,7 +854,7 @@ async def test_streaming_messages_keeps_service_tier_from_either_event(
         async for _ in resp.body_iterator:
             pass
 
-    assert captured_usage.get("service_tier") == "priority"
+    assert captured.get("service_tier") == "priority"
 
 
 @pytest.mark.asyncio

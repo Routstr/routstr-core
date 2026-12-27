@@ -35,7 +35,14 @@ PRICING_DIMENSIONS = ("speed", "inference_geo", "service_tier")
 BASELINE_VALUES = {
     "speed": {"standard"},
     "inference_geo": {"global", "not_available"},
-    "service_tier": {"auto", "default", "standard", "standard_only", "scale"},
+    "service_tier": {
+        "auto",
+        "default",
+        "on_demand",
+        "scale",
+        "standard",
+        "standard_only",
+    },
 }
 
 # OpenAI renamed the priority tier to "fast"; responses may report either.
@@ -102,7 +109,8 @@ def pricing_dimensions(usage_data: Mapping[str, object]) -> dict[str, str]:
     dims: dict[str, str] = {}
     for field in PRICING_DIMENSIONS:
         normalized = _normalize_dimension_value(usage_data.get(field), field)
-        if normalized is not None:
+        # ``auto`` asks the upstream to choose; it never names a served tier.
+        if normalized is not None and normalized != "auto":
             dims[field] = normalized
     return dims
 
@@ -124,11 +132,9 @@ def response_pricing_dimensions(
 
     for envelope in (response_data, nested_response, nested_message):
         if isinstance(envelope, Mapping):
-            tier = _normalize_dimension_value(
-                envelope.get("service_tier"), "service_tier"
+            dims.update(
+                pricing_dimensions({"service_tier": envelope.get("service_tier")})
             )
-            if tier is not None:
-                dims["service_tier"] = tier
 
     for usage in (
         nested_response.get("usage") if isinstance(nested_response, Mapping) else None,

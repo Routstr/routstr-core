@@ -269,6 +269,11 @@ HANDLERS = [
     for payment in ("bearer", "x-cashu")
     for stream in (True, False)
 ]
+STREAMS = [
+    pytest.param(api, payment, id=f"{api}-{payment}")
+    for api in APIS
+    for payment in ("bearer", "x-cashu")
+]
 
 
 @pytest.mark.asyncio
@@ -290,6 +295,69 @@ async def test_every_handler_charges_the_served_tier(
     assert await msats("flex", "flex") == STANDARD / 2
     assert await msats("flex", None) == STANDARD
     assert await msats("ultrafast", None) == STANDARD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "payment", "stream"), HANDLERS)
+async def test_missing_usage_is_charged_at_the_served_tier(
+    api: str, payment: str, stream: bool
+) -> None:
+    async def msats(requested: str | None, served: str | None) -> int:
+        return await charge(
+            api,
+            payment,
+            stream=stream,
+            requested=requested,
+            served=(None, served),
+            measured=False,
+        )
+
+    standard = await msats(None, None)
+    assert standard > 0
+    assert await msats("priority", None) == 2 * standard
+    assert await msats("flex", None) == standard
+    assert await msats("priority", "default") == standard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", APIS)
+async def test_disconnect_is_charged_at_the_served_tier(api: str) -> None:
+    async def msats(requested: str | None, served: str | None) -> int:
+        return await charge(
+            api,
+            "bearer",
+            stream=True,
+            requested=requested,
+            served=(served, served),
+            disconnect=True,
+        )
+
+    standard = await msats(None, None)
+    assert 0 < standard
+    assert await msats("priority", None) == 2 * standard
+    assert await msats("priority", "default") == standard
+    # OpenAI echoes the request's "auto" until a tier has been assigned.
+    assert await msats("priority", "auto") == 2 * standard
+    assert await msats("flex", None) == standard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "payment"), STREAMS)
+async def test_last_reported_tier_wins_on_a_stream(api: str, payment: str) -> None:
+    async def msats(*served: str | None) -> int:
+        return await charge(
+            api,
+            payment,
+            stream=True,
+            requested="priority",
+            served=(served[0], served[1]),
+        )
+
+    assert await msats("priority", "default") == STANDARD
+    assert await msats("default", "priority") == 2 * STANDARD
+    assert await msats("default", None) == STANDARD
+    assert await msats("default", "auto") == STANDARD
+    assert await msats("auto", None) == 2 * STANDARD
 
 
 @pytest.mark.asyncio
@@ -345,3 +413,13 @@ async def test_flex_discounts_each_rate_by_its_own_ratio(
 
     assert await msats(0) == 1000
     assert await msats(1000) == 1000 + cached_msats
+
+
+@pytest.mark.asyncio
+async def test_on_demand_is_charged_as_standard_without_a_warning() -> None:
+    with patch("routstr.payment.usage_multipliers.logger.warning") as warning:
+        assert (
+            await charge("chat", "bearer", stream=False, served=(None, "on_demand"))
+            == STANDARD
+        )
+    warning.assert_not_called()

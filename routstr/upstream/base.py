@@ -507,16 +507,14 @@ def _request_service_tier(
     return None if tier == "flex" else tier
 
 
-def _forwarded_request_dimensions(
-    body: Mapping[str, object], model_obj: Model | None
-) -> dict[str, str]:
-    """Pricing dimensions from ``body``, dropping any unpriced ``service_tier``."""
+def _requested_dimensions(body: Mapping[str, object]) -> dict[str, str]:
+    """Requested pricing dimensions for an estimate, without ``service_tier``.
+
+    In ``usage`` a requested tier would outrank the served one;
+    ``_billing_response_with_service_tier`` settles that instead.
+    """
     dims = pricing_dimensions(body)
-    tier = dims.get("service_tier")
-    if tier is not None and not is_known_service_tier(
-        tier, getattr(model_obj, "usage_multipliers", None)
-    ):
-        dims.pop("service_tier", None)
+    dims.pop("service_tier", None)
     return dims
 
 
@@ -3119,7 +3117,6 @@ class BaseUpstreamProvider:
         usage_presence = UsageFieldPresence()
         inference_geo: str | None = None
         speed: str | None = None
-        service_tier: str | None = None
 
         async def finalize_without_usage(*, charge_prompt: bool = True) -> bytes | None:
             nonlocal usage_finalized
@@ -3149,15 +3146,9 @@ class BaseUpstreamProvider:
                     # for: what the stream reported, else what was requested.
                     if isinstance(billing_data["usage"], dict):
                         billing_data["usage"].update(
-                            _forwarded_request_dimensions(
-                                usage_estimator.body, model_obj
-                            )
+                            _requested_dimensions(usage_estimator.body)
                             | pricing_dimensions(
-                                {
-                                    "speed": speed,
-                                    "inference_geo": inference_geo,
-                                    "service_tier": service_tier,
-                                }
+                                {"speed": speed, "inference_geo": inference_geo}
                             )
                         )
                     cost_data = await adjust_payment_for_tokens(
@@ -3215,7 +3206,7 @@ class BaseUpstreamProvider:
             max_cost_for_model: int,
         ) -> AsyncGenerator[bytes, None]:
             nonlocal usage_finalized, last_model_seen, provider_seen, usage_presence
-            nonlocal prompt_usage, inference_geo, speed, service_tier
+            nonlocal prompt_usage, inference_geo, speed
             stored_chunks: list[bytes] = []
             usage_seen = False
             input_tokens: int = 0
@@ -3347,11 +3338,6 @@ class BaseUpstreamProvider:
                                             "inference_geo"
                                         )
                                         speed = speed or usage.get("speed")
-                                        service_tier = (
-                                            service_tier
-                                            or usage.get("service_tier")
-                                            or msg.get("service_tier")
-                                        )
                                         _absorb_usd(usage)
                                         # litellm-adapted streams open with
                                         # zeroed usage; keep the estimate then.
@@ -3378,11 +3364,6 @@ class BaseUpstreamProvider:
                                             "inference_geo"
                                         )
                                         speed = speed or usage.get("speed")
-                                        service_tier = (
-                                            service_tier
-                                            or usage.get("service_tier")
-                                            or data.get("service_tier")
-                                        )
                                         input_tokens = max(
                                             input_tokens,
                                             usage.get("input_tokens", 0),
@@ -3450,8 +3431,6 @@ class BaseUpstreamProvider:
                     usage_data["inference_geo"] = inference_geo
                 if speed:
                     usage_data["speed"] = speed
-                if service_tier:
-                    usage_data["service_tier"] = service_tier
                 messages_dispatch.embed_usd_costs(
                     usage_data,
                     total_cost,
@@ -3483,6 +3462,7 @@ class BaseUpstreamProvider:
                                         response=response,
                                         request_body=request_body,
                                         model_obj=model_obj,
+                                        observed_dimensions=usage_estimator.observed_dimensions,
                                     ),
                                     new_session,
                                     max_cost_for_model,
@@ -3588,9 +3568,7 @@ class BaseUpstreamProvider:
                     response_json["usage"] = {
                         **estimated,
                         # Bill the variant the hold was scaled for.
-                        **_forwarded_request_dimensions(
-                            usage_estimator.body, model_obj
-                        ),
+                        **_requested_dimensions(usage_estimator.body),
                     }
 
             cost_data = await adjust_payment_for_tokens(
