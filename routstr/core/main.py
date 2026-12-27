@@ -19,6 +19,8 @@ from ..auth import (
 )
 from ..balance import balance_router, deprecated_wallet_router
 from ..cashu_compat import install_cashu_httpx_shim, install_cashu_mint_compat
+from ..confidential import confidential_router
+from ..confidential_ws import confidential_ws_router, end_connections
 from ..foreign_mint_swap import periodic_swap_reconcile
 from ..lightning import (
     lightning_router,
@@ -71,6 +73,7 @@ from .middleware import LoggingMiddleware, NoStoreMiddleware
 from .not_found import _NOT_FOUND_HTML, not_found_catch_all  # noqa: F401
 from .settings import Settings, SettingsService, bootstrap_secrets
 from .settings import settings as global_settings
+from .shutdown import watch_stop_signals
 from .sqlite_import import import_sqlite_on_startup
 from .version import __version__
 
@@ -123,6 +126,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     routstr_fee_task = None
     invoice_watcher_task = None
     x_cashu_recovery_task = None
+    stop_watching = None
 
     try:
         # cashu 0.21.x passes the `proxies` kwarg httpx removed in 0.28.
@@ -136,6 +140,15 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         # debug logging) before any upstream provider dispatches a request.
         configure_litellm()
 
+        # Confidential mode keeps its offers and sessions in this process:
+        # refuse to start as one of several workers.
+        if global_settings.confidential_sidecar_url:
+            from ..confidential import warn_unprotected_sidecar
+            from ..confidential_ws import claim_single_worker
+            from .db import DATABASE_URL
+
+            claim_single_worker(DATABASE_URL)
+            warn_unprotected_sidecar()
         # One-time copy of SQLITE_IMPORT_PATH into an empty PostgreSQL database.
         # Raises when it cannot complete: the node must not start without it.
         await import_sqlite_on_startup()
@@ -244,6 +257,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         routstr_fee_task = asyncio.create_task(periodic_routstr_fee_payout())
         invoice_watcher_task = asyncio.create_task(periodic_invoice_watcher())
         x_cashu_recovery_task = asyncio.create_task(periodic_x_cashu_recovery())
+        stop_watching = watch_stop_signals(end_connections)
 
         yield
 
@@ -259,6 +273,8 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     finally:
         logger.info("Application shutdown initiated")
 
+        if stop_watching is not None:
+            stop_watching()
         if btc_price_task is not None:
             btc_price_task.cancel()
         if pricing_task is not None:
@@ -561,10 +577,17 @@ else:
 
 
 app.include_router(models_router)
+# Confidential-upstream HTTP routes are registered *before* the proxy catch-all
+# (like models_router): `/{path:path}` would otherwise claim /v1/confidential/*.
+# Registered only when a sidecar is configured.
+if global_settings.confidential_sidecar_url:
+    app.include_router(confidential_router)
 app.include_router(admin_router)
 app.include_router(balance_router)
 app.include_router(lightning_router)
 app.include_router(v2_lightning_router)
 app.include_router(deprecated_wallet_router)
 app.include_router(providers_router)
+if global_settings.confidential_sidecar_url:
+    app.include_router(confidential_ws_router)
 app.include_router(proxy_router)

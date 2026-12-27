@@ -107,7 +107,15 @@ async def test_runtime_overrides_do_not_reintroduce_generic_cache_prices(
         base_url="https://example.invalid",
         get_cached_models=MagicMock(
             return_value=[
-                SimpleNamespace(id=row.id, enabled=True, usage_multipliers=None)
+                SimpleNamespace(
+                    id=row.id,
+                    enabled=True,
+                    usage_multipliers=None,
+                    pricing_tiers=None,
+                    supported_parameters=None,
+                    extra_pricing_keys=None,
+                    pricing=Pricing(prompt=4e-6, completion=8e-6),
+                )
             ]
         ),
     )

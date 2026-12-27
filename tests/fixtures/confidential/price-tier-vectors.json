@@ -1,0 +1,709 @@
+{
+ "about": "price_list tiers (PROTOCOL-V3.md \u00a712.1, \u00a712.10): the rates of a long prompt. entries: price entries, msat per 1000 tokens. usage: what a usage costs, no fee and no cap (tier_above: the threshold of the tier that applies, null for the entry's own rates). reservation: usage_msats is the ceil term of a chat reservation, before min_request_msat and the fees. valid / invalid: offers with this entry for a model and this context_lengths value (null: none) are accepted / refused. Shared by crypto/client, routstr-core, routstr-sdk and routstr-confidential-web (byte-identical copies).",
+ "entries": {
+  "one": {
+   "in": 500,
+   "cached_in": 50,
+   "cache_write": 625,
+   "out": 2000,
+   "tiers": [
+    {
+     "above": 256000,
+     "in": 1500,
+     "cached_in": 150,
+     "cache_write": 1875,
+     "out": 6000
+    }
+   ]
+  },
+  "two": {
+   "tiers": [
+    {
+     "above": 32000,
+     "in": 200,
+     "cached_in": 20,
+     "cache_write": 250,
+     "out": 400
+    },
+    {
+     "above": 200000,
+     "in": 300,
+     "cached_in": 310,
+     "cache_write": 300,
+     "out": 900
+    }
+   ],
+   "in": 100,
+   "cached_in": 10,
+   "cache_write": 100,
+   "out": 400
+  },
+  "dip": {
+   "tiers": [
+    {
+     "above": 190000,
+     "in": 110,
+     "cached_in": 10,
+     "cache_write": 110,
+     "out": 100
+    }
+   ],
+   "in": 100,
+   "cached_in": 10,
+   "cache_write": 100,
+   "out": 9000
+  },
+  "plain": {
+   "in": 500,
+   "cached_in": 50,
+   "cache_write": 625,
+   "out": 2000
+  }
+ },
+ "usage": [
+  {
+   "name": "far below",
+   "entry": "one",
+   "usage": {
+    "prompt_tokens": 1000,
+    "completion_tokens": 100
+   },
+   "cost_msats": 700,
+   "tier_above": null
+  },
+  {
+   "name": "at the threshold: still the lower rates",
+   "entry": "one",
+   "usage": {
+    "prompt_tokens": 256000,
+    "completion_tokens": 10
+   },
+   "cost_msats": 128020,
+   "tier_above": null
+  },
+  {
+   "name": "one token above: every token at the tier, output included",
+   "entry": "one",
+   "usage": {
+    "prompt_tokens": 256001,
+    "completion_tokens": 10
+   },
+   "cost_msats": 384062,
+   "tier_above": 256000
+  },
+  {
+   "name": "cached reads count toward the threshold",
+   "entry": "one",
+   "usage": {
+    "prompt_tokens": 256001,
+    "completion_tokens": 10,
+    "prompt_tokens_details": {
+     "cached_tokens": 256000
+    }
+   },
+   "cost_msats": 38462,
+   "tier_above": 256000
+  },
+  {
+   "name": "cache writes count toward the threshold",
+   "entry": "one",
+   "usage": {
+    "prompt_tokens": 300000,
+    "completion_tokens": 7,
+    "prompt_tokens_details": {
+     "cached_tokens": 100000,
+     "cache_creation_input_tokens": 150000
+    }
+   },
+   "cost_msats": 371292,
+   "tier_above": 256000
+  },
+  {
+   "name": "output does not count toward the threshold",
+   "entry": "one",
+   "usage": {
+    "prompt_tokens": 250000,
+    "completion_tokens": 60000
+   },
+   "cost_msats": 245000,
+   "tier_above": null
+  },
+  {
+   "name": "no prompt",
+   "entry": "one",
+   "usage": {
+    "prompt_tokens": 0,
+    "completion_tokens": 5
+   },
+   "cost_msats": 10,
+   "tier_above": null
+  },
+  {
+   "name": "below the first tier",
+   "entry": "two",
+   "usage": {
+    "prompt_tokens": 32000,
+    "completion_tokens": 1
+   },
+   "cost_msats": 3201,
+   "tier_above": null
+  },
+  {
+   "name": "the first tier",
+   "entry": "two",
+   "usage": {
+    "prompt_tokens": 32001,
+    "completion_tokens": 1
+   },
+   "cost_msats": 6401,
+   "tier_above": 32000
+  },
+  {
+   "name": "the end of the first tier",
+   "entry": "two",
+   "usage": {
+    "prompt_tokens": 200000,
+    "completion_tokens": 1
+   },
+   "cost_msats": 40001,
+   "tier_above": 32000
+  },
+  {
+   "name": "the last tier",
+   "entry": "two",
+   "usage": {
+    "prompt_tokens": 200001,
+    "completion_tokens": 1,
+    "prompt_tokens_details": {
+     "cached_tokens": 1
+    }
+   },
+   "cost_msats": 60002,
+   "tier_above": 200000
+  },
+  {
+   "name": "cached_in is never above in",
+   "entry": "two",
+   "usage": {
+    "prompt_tokens": 250000,
+    "completion_tokens": 0,
+    "prompt_tokens_details": {
+     "cached_tokens": 250000
+    }
+   },
+   "cost_msats": 75000,
+   "tier_above": 200000
+  },
+  {
+   "name": "a tier may be cheaper",
+   "entry": "dip",
+   "usage": {
+    "prompt_tokens": 190001,
+    "completion_tokens": 100
+   },
+   "cost_msats": 20911,
+   "tier_above": 190000
+  },
+  {
+   "name": "no tiers",
+   "entry": "plain",
+   "usage": {
+    "prompt_tokens": 400000,
+    "completion_tokens": 100,
+    "prompt_tokens_details": {
+     "cached_tokens": 1000,
+     "cache_creation_input_tokens": 2000
+    }
+   },
+   "cost_msats": 200000,
+   "tier_above": null
+  }
+ ],
+ "reservation": [
+  {
+   "name": "the tier decides",
+   "entry": "one",
+   "context_length": 1000000,
+   "max_tokens": 4096,
+   "margin": 16,
+   "usage_msats": 1899672
+  },
+  {
+   "name": "two tiers",
+   "entry": "two",
+   "context_length": 400000,
+   "max_tokens": 1000,
+   "margin": 16,
+   "usage_msats": 120915
+  },
+  {
+   "name": "the tier starts one token below the limit",
+   "entry": "one",
+   "context_length": 256001,
+   "max_tokens": 4096,
+   "margin": 16,
+   "usage_msats": 504674
+  },
+  {
+   "name": "the own rates decide: their output is dearer",
+   "entry": "dip",
+   "context_length": 200000,
+   "max_tokens": 60000,
+   "margin": 0,
+   "usage_msats": 559000
+  },
+  {
+   "name": "no tiers",
+   "entry": "plain",
+   "context_length": 1000000,
+   "max_tokens": 4096,
+   "margin": 16,
+   "usage_msats": 633224
+  }
+ ],
+ "valid": [
+  {
+   "name": "one tier",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "the lowest threshold allowed",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 32000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "four tiers",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 40000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 40001,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 40002,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 40003,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "one token below the context length",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 256001
+  },
+  {
+   "name": "zero rates",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 0,
+      "cached_in": 0,
+      "cache_write": 0,
+      "out": 0
+     }
+    ]
+   },
+   "context_length": 1000000
+  }
+ ],
+ "invalid": [
+  {
+   "name": "empty list",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": []
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "not a list",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": {
+     "above": 256000
+    }
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "five tiers",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 40000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 40001,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 40002,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 40003,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 40004,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "threshold too low",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 31999,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "threshold not an integer",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000.5,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "threshold a string",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": "256000",
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "threshold a boolean",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": true,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "thresholds equal",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "thresholds falling",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 300000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     },
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "threshold at the context length",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 256000
+  },
+  {
+   "name": "no context length",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": null
+  },
+  {
+   "name": "a rate is missing",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "out": 6000
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "a negative rate",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": -1
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "a rate is a string",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": "6000"
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "a rate is null",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     {
+      "above": 256000,
+      "in": 1500,
+      "cached_in": 150,
+      "cache_write": 1875,
+      "out": null
+     }
+    ]
+   },
+   "context_length": 1000000
+  },
+  {
+   "name": "a tier is not an object",
+   "entry": {
+    "in": 500,
+    "cached_in": 50,
+    "cache_write": 625,
+    "out": 2000,
+    "tiers": [
+     5
+    ]
+   },
+   "context_length": 1000000
+  }
+ ]
+}

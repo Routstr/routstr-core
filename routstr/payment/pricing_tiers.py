@@ -239,6 +239,52 @@ def scale_pricing_tiers(
     ]
 
 
+def rebase_pricing_tiers(
+    tiers: Sequence[PricingTier] | None,
+    listed: "Pricing",
+    served: "Pricing",
+) -> list[PricingTier] | None:
+    """The provider's ``tiers`` for a model sold at ``served`` base rates.
+
+    An operator's override row replaces a model's base price. Its long prompts
+    step up from that price by the factor the provider's step up from
+    ``listed``, its own base price, as for the direct native upstreams.
+    ``tiers`` and ``listed`` must carry the same provider fee, if any.
+    """
+    if not tiers:
+        return None
+
+    def rate(tier_rate: float, listed_rate: float, served_rate: float) -> float:
+        if listed_rate <= 0:  # nothing to scale by
+            return max(tier_rate, served_rate)
+        return served_rate * (tier_rate / listed_rate)
+
+    def cache_rate(
+        tier_rate: float | None, listed_rate: float, served_rate: float
+    ) -> float | None:
+        # An unset cache rate means the input rate, in a tier as in the base.
+        if tier_rate is None or served_rate <= 0:
+            return None
+        return rate(tier_rate, listed_rate, served_rate)
+
+    return [
+        PricingTier(
+            up_to_tokens=tier.up_to_tokens,
+            prompt=rate(tier.prompt, listed.prompt, served.prompt),
+            completion=rate(tier.completion, listed.completion, served.completion),
+            input_cache_read=cache_rate(
+                tier.input_cache_read, listed.input_cache_read, served.input_cache_read
+            ),
+            input_cache_write=cache_rate(
+                tier.input_cache_write,
+                listed.input_cache_write,
+                served.input_cache_write,
+            ),
+        )
+        for tier in tiers
+    ]
+
+
 def resolve_sats_pricing_tiers(model_obj: "Model | None") -> list[PricingTier] | None:
     """Return sats-denominated pricing tiers for ``model_obj``, if any.
 

@@ -4,7 +4,7 @@ import random
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic.v1 import BaseModel, validator
+from pydantic.v1 import BaseModel, root_validator, validator
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from ..core.db import ModelRow, get_session
@@ -16,6 +16,7 @@ from .pricing_tiers import (
     PricingTier,
     allows_pricing_tiers_backfill,
     backfill_pricing_tiers,
+    rebase_pricing_tiers,
     scale_pricing_tiers,
 )
 from .rates import BILLABLE_PRICING_FIELDS, coerce_rate, is_usable_rate
@@ -112,6 +113,23 @@ class Reasoning(BaseModel):
         )
 
 
+def _priced(value: object) -> bool:
+    """A catalogue pricing member that charges something: a non-zero rate
+    (number or numeric string) or a non-empty list/object (tiers)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        try:
+            return float(value) != 0
+        except ValueError:
+            return bool(value.strip())
+    if isinstance(value, (list, dict)):
+        return len(value) > 0
+    return False
+
+
 class Model(BaseModel):
     id: str
     name: str
@@ -136,12 +154,34 @@ class Model(BaseModel):
     # ``payment.usage_multipliers``. Kept off ``Pricing``, whose fields are all
     # scaled by the provider fee.
     usage_multipliers: dict[str, dict[str, float]] | None = None
+    # The request parameters the catalogue says the model accepts
+    # (OpenRouter's ``supported_parameters``); ``None`` when not listed.
+    supported_parameters: list[str] | None = None
+    # Priced components of the catalogue's ``pricing`` that ``Pricing`` has no
+    # field for (OpenRouter: ``overrides`` tiers, ``audio``,
+    # ``input_cache_write_1h``, ...), with a non-zero value; ``None`` if none.
+    extra_pricing_keys: list[str] | None = None
 
     class Config:
         extra = "ignore"
 
     def __hash__(self) -> int:
         return hash(self.id)
+
+    @root_validator(pre=True)
+    def _note_extra_pricing(cls, values: dict) -> dict:
+        if values.get("extra_pricing_keys") is not None:
+            return values
+        pricing = values.get("pricing")
+        if isinstance(pricing, dict):
+            extra = sorted(
+                k
+                for k, v in pricing.items()
+                if k not in Pricing.__fields__ and _priced(v)
+            )
+            if extra:
+                values = dict(values, extra_pricing_keys=extra)
+        return values
 
     @validator("reasoning", pre=True)
     def _coerce_reasoning(cls, value: object) -> object:
@@ -172,6 +212,9 @@ class Model(BaseModel):
         data = super().dict(**kwargs)  # type: ignore[arg-type]
         if not data.get("usage_multipliers"):
             data.pop("usage_multipliers", None)
+        for key in ("supported_parameters", "extra_pricing_keys"):
+            if data.get(key) is None:
+                data.pop(key, None)
         for field_name in ("pricing_tiers", "sats_pricing_tiers"):
             tiers = data.get(field_name)
             if not tiers:
@@ -412,8 +455,13 @@ def _build_model_from_row(
     provider_fee: float = 1.01,
     *,
     provider_type: str | None = None,
+    discovered: Model | None = None,
 ) -> Model:
-    """The deterministic USD view of a stored model row, before the sats conversion."""
+    """The deterministic USD view of a stored model row, before the sats conversion.
+
+    ``discovered`` is the provider's own listing of the model: a row has no
+    column for long-context tiers, so their steps come from there.
+    """
     architecture = json.loads(row.architecture)
     pricing = json.loads(row.pricing)
     per_request_limits = (
@@ -451,6 +499,10 @@ def _build_model_from_row(
         if allows_pricing_tiers_backfill(provider_type)
         else None
     )
+    if pricing_tiers is None and discovered is not None and discovered.pricing_tiers:
+        pricing_tiers = rebase_pricing_tiers(
+            discovered.pricing_tiers, discovered.pricing, parsed_pricing
+        )
 
     if apply_provider_fee:
         parsed_pricing = Pricing.parse_obj(
@@ -492,15 +544,37 @@ def _build_model_from_row(
     return model
 
 
+def carry_discovered_billing(overridden: Model, discovered: Model) -> None:
+    """What a stored row cannot say about how the provider bills a model,
+    taken from the discovered one: the multipliers of its variants, the request
+    parameters it accepts, and every component it prices beyond the row's own.
+    A row replaces the price the node charges, not what the provider bills."""
+    overridden.usage_multipliers = discovered.usage_multipliers
+    overridden.supported_parameters = discovered.supported_parameters
+    keys = set(overridden.extra_pricing_keys or [])
+    keys.update(discovered.extra_pricing_keys or [])
+    for name in ("image", "image_output", "web_search", "internal_reasoning"):
+        if _priced(getattr(discovered.pricing, name)) and not _priced(
+            getattr(overridden.pricing, name)
+        ):
+            keys.add(name)
+    overridden.extra_pricing_keys = sorted(keys) or None
+
+
 def _row_to_model(
     row: ModelRow,
     apply_provider_fee: bool = False,
     provider_fee: float = 1.01,
     *,
     provider_type: str | None = None,
+    discovered: Model | None = None,
 ) -> Model:
     model = _build_model_from_row(
-        row, apply_provider_fee, provider_fee, provider_type=provider_type
+        row,
+        apply_provider_fee,
+        provider_fee,
+        provider_type=provider_type,
+        discovered=discovered,
     )
 
     try:
@@ -783,6 +857,10 @@ async def model_paths_for_model(model_id: str) -> dict:
     return result
 
 
+# ``Model`` fields that stay out of the public model list.
+_INTERNAL_MODEL_FIELDS = ("supported_parameters", "extra_pricing_keys")
+
+
 @models_router.get("/v1/models")
 @models_router.get("/v1/models/", include_in_schema=False)
 @models_router.get("/models")
@@ -792,7 +870,19 @@ async def models(session: AsyncSession = Depends(get_session)) -> dict:
     from ..proxy import get_unique_models
 
     items = get_unique_models()
+    confidential: dict = {}
+    if settings.confidential_sidecar_url:
+        from ..confidential import models_fields
+
+        confidential = await models_fields()
     data = []
     for model in items:
-        data.append(model.dict())
+        item = model.dict()
+        # Catalogue details the node reads itself (the confidential model
+        # filter); ``Model.dict()`` keeps them for the model snapshot.
+        for key in _INTERNAL_MODEL_FIELDS:
+            item.pop(key, None)
+        if model.id in confidential:
+            item["confidential_upstream"] = confidential[model.id]
+        data.append(item)
     return {"data": data}
