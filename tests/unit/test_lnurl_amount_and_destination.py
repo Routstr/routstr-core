@@ -8,6 +8,7 @@ is what stops a pre-dispatch failure from stranding proofs.
 import asyncio
 import math
 import socket
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
 from typing import Any
@@ -952,13 +953,25 @@ async def test_fee_payout_spaces_invoice_request_outside_the_wallet_lock() -> No
     cycle.logger.warning.assert_called_once()
 
 
-async def _refund(cycle: _PayoutCycle, *coins: list[int]) -> int:
-    """Refund 1000 sat; ``coins`` is what each lock finds left in the wallet."""
+async def _refund(
+    cycle: _PayoutCycle,
+    *coins: list[int],
+    expiries: list[float | None] | None = None,
+    on_melt_quote: AsyncMock | None = None,
+) -> int:
+    """Refund 1000 sat; ``coins`` is what each lock finds left in the wallet
+    and ``expiries`` the expiry of each melt quote."""
     wallet, _ = _wallet()
     found = iter([[1000], *coins])
+    expiry = iter(expiries or [])
 
     def quote(invoice: str) -> MagicMock:
-        return MagicMock(fee_reserve=1, quote="q", amount=int(cycle.amounts[-1]) / 1000)
+        return MagicMock(
+            fee_reserve=1,
+            quote=f"q{len(cycle.amounts)}",
+            amount=int(cycle.amounts[-1]) / 1000,
+            expiry=next(expiry, None),
+        )
 
     def melt(**_: object) -> MagicMock:
         cycle.events.append("melt")
@@ -975,7 +988,9 @@ async def _refund(cycle: _PayoutCycle, *coins: list[int]) -> int:
             ],
         }.items():
             stack.enter_context(patch(f"routstr.wallet.{name}", replacement))
-        return await send_to_lnurl(1000, "sat", wallet.url, "user@ln.tld")
+        return await send_to_lnurl(
+            1000, "sat", wallet.url, "user@ln.tld", on_melt_quote=on_melt_quote
+        )
 
 
 @pytest.mark.asyncio
@@ -993,13 +1008,68 @@ async def test_refund_never_asks_the_users_server_under_the_wallet_lock() -> Non
 
 
 @pytest.mark.asyncio
-async def test_refund_is_not_cut_to_what_others_left_in_the_wallet() -> None:
+@pytest.mark.parametrize("left", [[500], [100] * 10])
+async def test_refund_is_not_cut_to_what_others_left_in_the_wallet(
+    left: list[int],
+) -> None:
+    from cashu.core.settings import settings as cashu_settings
+
     cycle = _PayoutCycle([200])
 
-    with pytest.raises(NoSpendableMint):
-        await _refund(cycle, [500])
+    # A melt takes five inputs here, so ten coins of 100 can pay only 500.
+    with (
+        patch.object(cashu_settings, "mint_max_request_length", 5),
+        pytest.raises(NoSpendableMint),
+    ):
+        await _refund(cycle, left)
 
     assert cycle.events == ["lock", "unlock", "invoice", "lock", "unlock"]
+
+
+@pytest.mark.asyncio
+async def test_refund_asks_for_a_new_invoice_when_its_quote_expired_meanwhile() -> None:
+    cycle = _PayoutCycle([200, 200, 200])
+    record_quote = AsyncMock()
+
+    # The first quote is about to expire once the wallet is free; an expiry of
+    # None or 0 means a quote does not expire.
+    paid = await _refund(
+        cycle,
+        [1000],
+        [1000],
+        [1000],
+        expiries=[time.time() + 1, None, 0],
+        on_melt_quote=record_quote,
+    )
+
+    assert paid == 999_000
+    look = ["lock", "unlock"]
+    refused = ["invoice", "lock", "unlock"]
+    paying = ["invoice", "lock", "melt", "unlock"]
+    assert cycle.events == [*look, *refused, *refused, *paying]
+    assert cycle.amounts == ["1000000", "1000000", "999000"]
+    record_quote.assert_awaited_once_with("q3", "https://mint.test")
+
+
+@pytest.mark.asyncio
+async def test_refund_gives_up_before_recording_quotes_that_keep_expiring() -> None:
+    cycle = _PayoutCycle([200, 200, 200])
+    record_quote = AsyncMock()
+    soon = time.time() + 1
+
+    with pytest.raises(LNURLError, match="expired"):
+        await _refund(
+            cycle,
+            [1000],
+            [1000],
+            [1000],
+            expiries=[soon, soon, soon],
+            on_melt_quote=record_quote,
+        )
+
+    refused = ["invoice", "lock", "unlock"]
+    assert cycle.events == ["lock", "unlock", *refused, *refused, *refused]
+    record_quote.assert_not_awaited()
 
 
 @pytest.mark.asyncio

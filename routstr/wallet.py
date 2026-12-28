@@ -2935,8 +2935,10 @@ async def send_to_lnurl(
         async with wallet_operation_guard():
             await get_wallet(mint, unit, force_reload_proofs=True)
             left = get_proofs_per_mint_and_unit(wallet, mint, unit, not_reserved=True)
-            # With less than the amount the user would be paid less.
-            if sum(proof.amount for proof in left) < amount:
+            # With less than the amount the user would be paid less. A melt
+            # takes at most mint_max_request_length inputs, largest first.
+            largest = sorted((proof.amount for proof in left), reverse=True)
+            if sum(largest[: cashu_settings.mint_max_request_length]) < amount:
                 raise NoSpendableMint(f"{mint} no longer has {amount} {unit}")
             yield left
 

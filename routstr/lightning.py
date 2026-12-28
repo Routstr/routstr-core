@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import math
 import re
 import secrets
 import time
@@ -40,6 +39,7 @@ from .mint import (
     fail_fast_mint_operations,
     is_mint_rate_limited,
     mint_cooldown_remaining,
+    mint_retry_after,
     run_mint_operation,
 )
 from .wallet import (
@@ -329,17 +329,6 @@ def _invoice_error(
     return HTTPException(status_code=status_code, detail=detail, headers=headers)
 
 
-def _mint_retry_after(error: BaseException) -> int | None:
-    current: BaseException | None = error
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, MintCooldownError):
-            return math.ceil(current.retry_after_seconds)
-        current = current.__cause__ or current.__context__
-    return None
-
-
 def _invoice_creation_error(error: Exception, *, structured: bool) -> HTTPException:
     """Map an invoice-creation failure without changing legacy endpoint behavior."""
     if not structured:
@@ -347,7 +336,7 @@ def _invoice_creation_error(error: Exception, *, structured: bool) -> HTTPExcept
             status_code=500, detail="Failed to create Lightning invoice"
         )
     if is_mint_rate_limited(error):
-        retry_after = _mint_retry_after(error)
+        retry_after = mint_retry_after(error)
         return _invoice_error(
             503,
             "Cashu mint rate-limited; retry after cooldown",

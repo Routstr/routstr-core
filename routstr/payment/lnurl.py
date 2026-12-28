@@ -94,6 +94,10 @@ _INVOICE_REQUEST_SPACING = 11.0
 # time.monotonic() of the last invoice request per LNURL host.
 _LAST_INVOICE_REQUEST: dict[str, float] = {}
 
+# A melt is not sent on a quote that expires sooner: the payment needs time.
+_MELT_QUOTE_EXPIRY_MARGIN_SECONDS = 10
+_MAX_EXPIRED_MELT_QUOTES = 3
+
 # Last melt quote per mint as (amount, fee_reserve), to size the next invoice
 # so a payout normally needs a single invoice request.
 _LAST_MELT_FEE_RESERVE: dict[str, tuple[int, int]] = {}
@@ -493,6 +497,7 @@ async def raw_send_to_lnurl(
     lnurl_host = await _lnurl_host(lnurl)
 
     # Find the largest amount covered by the budget after reserve and input fees.
+    expired_quotes = 0
     for _ in range(8):
         if final_amount < lnurl_data["min_sendable"]:
             raise LNURLError("Cashu melt fees leave no payable LNURL amount")
@@ -527,6 +532,13 @@ async def raw_send_to_lnurl(
             )
 
         async with lock_proofs() if lock_proofs else nullcontext(proofs) as available:
+            # Waiting for the lock can outlast the quote. Ask for a new invoice
+            # rather than record a quote whose melt would leave the outcome open.
+            if lock_proofs and _melt_quote_expires_soon(melt_quote_resp):
+                expired_quotes += 1
+                if expired_quotes >= _MAX_EXPIRED_MELT_QUOTES:
+                    raise LNURLError("Melt quotes expired while waiting for the wallet")
+                continue
             selected_proofs, shortfall = _select_melt_proofs(
                 wallet,
                 available,
@@ -545,6 +557,14 @@ async def raw_send_to_lnurl(
                 )
         final_amount -= shortfall * (1000 if unit == "sat" else 1)
     raise LNURLError("Cashu melt fees exceed the requested gross amount")
+
+
+def _melt_quote_expires_soon(quote: MeltQuote) -> bool:
+    """An expiry of None or 0 means the quote does not expire."""
+    expiry = getattr(quote, "expiry", None)
+    if not isinstance(expiry, (int, float)) or expiry <= 0:
+        return False
+    return expiry < time.time() + _MELT_QUOTE_EXPIRY_MARGIN_SECONDS
 
 
 async def _pay_invoice(

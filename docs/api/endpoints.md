@@ -761,7 +761,7 @@ The amount field is `sats` or `msats` depending on the key's refund currency. It
 | `410` | Previously issued Cashu refund token has been swept |
 | `500` | Payout failed before anything was dispatched. Balance restored. Retry. |
 | `502` | Payment dispatched, outcome unconfirmed. Balance withheld pending reconciliation. Do not retry. |
-| `503` | Mint unavailable, or the mint reported the Lightning payment unpaid. Balance restored. Retry later. |
+| `503` | Mint unavailable, mint or Lightning address rate limiting (retry after `Retry-After` seconds when present), the node's wallet cannot currently cover the refund in one payment, or the mint reported the Lightning payment unpaid. Balance restored. Retry later. |
 
 **X-Cashu refunds:**
 
