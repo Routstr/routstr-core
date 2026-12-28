@@ -21,7 +21,13 @@ class DownstreamTerminated(OSError):
 
 class AnswerCut(Exception):
     """The provider broke off in the middle of an answer. Raised so that the
-    connection closes without an end marker and the client sees the cut too."""
+    connection closes without an end marker and the client sees the cut too.
+
+    ``node_fault`` marks a break the node itself caused."""
+
+    def __init__(self, message: str, *, node_fault: bool = False) -> None:
+        super().__init__(message)
+        self.node_fault = node_fault
 
 
 # Set once an answer was cut on purpose: the server then reports the unfinished

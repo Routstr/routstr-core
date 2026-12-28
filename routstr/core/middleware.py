@@ -299,15 +299,17 @@ class LoggingMiddleware:
         except (DownstreamTerminated, ClientDisconnect):
             raise
         except AnswerCut as cut:
+            error = cut.__cause__ or cut
             logger.warning(
                 "An answer broke off",
                 extra={
                     "request_id": request_id,
                     "path": path,
-                    "error": str(cut.__cause__),
-                    "error_type": type(cut.__cause__).__name__,
+                    "error": str(error),
+                    "error_type": type(error).__name__,
                     **_attribution(request),
                 },
+                exc_info=cut.node_fault,
             )
             raise
         except Exception as e:

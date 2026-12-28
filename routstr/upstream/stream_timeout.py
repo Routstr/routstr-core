@@ -12,6 +12,7 @@ from ..core.error_scope import UPSTREAM_ERROR_STATUS
 from ..core.exceptions import UpstreamError
 from ..core.settings import settings
 from .sse_splitter import SSEEventSplitter
+from .terminal_outcome_tracking import TerminalOutcomeState
 
 logger = get_logger(__name__)
 
@@ -23,16 +24,14 @@ class GuardedStream(AsyncIterator[bytes]):
         chunks: AsyncIterator[bytes],
         provider_type: str,
         on_failure: Callable[[], None] | None,
-        finished: Callable[[], bool],
+        outcome_state: TerminalOutcomeState,
     ) -> None:
         self.timed_out = False
-        self._closed = False
-        self._finished = finished
+        self._outcome_state = outcome_state
         self._chunks = self._resume(first, chunks, provider_type, on_failure)
 
     def ended(self) -> bool:
-        """The provider ended the answer: nothing more was to come."""
-        return self._closed or self._finished()
+        return self._outcome_state.ended()
 
     def __aiter__(self) -> GuardedStream:
         return self
@@ -73,7 +72,9 @@ class GuardedStream(AsyncIterator[bytes]):
                 if on_failure is not None:
                     on_failure()
                 raise
-        self._closed = True
+        self._outcome_state.closed = True
+        if not self.ended() and on_failure is not None:
+            on_failure()
 
 
 def _has_data(event: bytes) -> bool:
@@ -102,13 +103,13 @@ async def open_guarded_stream(
     *,
     sse: bool = False,
     on_failure: Callable[[], None] | None = None,
-    finished: Callable[[], bool] = lambda: False,
+    outcome_state: TerminalOutcomeState | None = None,
 ) -> GuardedStream:
     """Prefetch a deliverable event before handing a response to the client.
 
     Once the first event is sent, a stall cannot fail over; the stream ends and
     the caller's finalizer settles usage observed before the interruption.
-    ``finished`` tells whether the answer's last event has been read.
+    ``outcome_state`` learns from the caller which events have been read.
     """
     chunks = response.aiter_bytes().__aiter__()
     guarded_chunks = _sse_events(chunks) if sse else chunks
@@ -122,7 +123,13 @@ async def open_guarded_stream(
             status_code=UPSTREAM_ERROR_STATUS,
             code="UPSTREAM_TIMEOUT",
         ) from None
-    return GuardedStream(first, guarded_chunks, provider_type, on_failure, finished)
+    return GuardedStream(
+        first,
+        guarded_chunks,
+        provider_type,
+        on_failure,
+        outcome_state or TerminalOutcomeState(),
+    )
 
 
 async def _next_chunk(chunks: AsyncIterator[bytes], timeout: float) -> bytes | None:

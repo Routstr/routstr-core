@@ -1605,17 +1605,17 @@ class BaseUpstreamProvider:
         sse: bool,
         outcome_state: TerminalOutcomeState | None = None,
     ) -> GuardedStream:
-        def on_failure() -> None:
-            if model_obj is not None and model_obj.id:
-                record_failure(provider_identity(self), model_identity(model_obj.id))
-
         return await open_guarded_stream(
             response,
             self.provider_type,
             sse=sse,
-            on_failure=on_failure,
-            finished=lambda: outcome_state is not None and outcome_state.finished,
+            on_failure=lambda: self._record_break(model_obj),
+            outcome_state=outcome_state,
         )
+
+    def _record_break(self, model_obj: Model | None) -> None:
+        if model_obj is not None and model_obj.id:
+            record_failure(provider_identity(self), model_identity(model_obj.id))
 
     async def handle_streaming_chat_completion(
         self,
@@ -1654,6 +1654,9 @@ class BaseUpstreamProvider:
                 )
 
         usage_estimator = MissingUsageEstimator(request_body, model_obj)
+        requested_choices = usage_estimator.body.get("n")
+        if isinstance(requested_choices, int):
+            outcome_state.choices = requested_choices
 
         logger.debug(
             "Processing streaming chat completion",
@@ -1952,12 +1955,21 @@ class BaseUpstreamProvider:
                             )
 
                         yield f"data: {json.dumps(usage_chunk_data)}\n\n".encode()
+                        usage_chunk_data = None
 
                 if guarded_chunks.timed_out:
                     yield b'data: {"error":{"code":"UPSTREAM_TIMEOUT","message":"Upstream stream stalled"}}\n\n'
                 elif done_seen:
                     yield b"data: [DONE]\n\n"
 
+            except Exception:
+                if outcome_state.finished:
+                    # Billing failed: the client still gets the end we held back.
+                    if usage_chunk_data is not None:
+                        yield f"data: {json.dumps(usage_chunk_data)}\n\n".encode()
+                    if done_seen:
+                        yield b"data: [DONE]\n\n"
+                raise
             finally:
                 await stream_finalizer.run()
 
@@ -2234,6 +2246,7 @@ class BaseUpstreamProvider:
             nonlocal usage_finalized, last_model_seen, usage_chunk_data
             reasoning_tokens: int = 0
             usage_chunk_prefix = b""
+            usage_chunk_sent = False
             done_seen: bool = False
 
             def _process_event(
@@ -2373,7 +2386,7 @@ class BaseUpstreamProvider:
                         if usage_chunk_data is None:
                             usage_chunk_data = {
                                 "type": "response.failed"
-                                if guarded_chunks.timed_out
+                                if guarded_chunks.timed_out or outcome_state.failed
                                 else "response.completed",
                                 "provider": provider_seen,
                                 "response": {
@@ -2440,6 +2453,7 @@ class BaseUpstreamProvider:
                             # deliver it before another upstream read can fail.
                             cost_event = await finalize_with_cost()
                             if cost_event is not None:
+                                usage_chunk_sent = True
                                 yield cost_event
 
                 buffer = splitter.flush()
@@ -2450,6 +2464,7 @@ class BaseUpstreamProvider:
                 if not usage_finalized:
                     cost_event = await finalize_with_cost()
                     if cost_event is not None:
+                        usage_chunk_sent = True
                         yield cost_event
 
                 if guarded_chunks.timed_out and (
@@ -2460,6 +2475,17 @@ class BaseUpstreamProvider:
                 if done_seen and not guarded_chunks.timed_out:
                     yield b"data: [DONE]\n\n"
 
+            except Exception:
+                if outcome_state.finished and not usage_chunk_sent:
+                    # Billing failed: the client still gets the end we held back.
+                    if usage_chunk_data is not None:
+                        yield (
+                            usage_chunk_prefix
+                            + f"data: {json.dumps(usage_chunk_data)}\n\n".encode()
+                        )
+                    if done_seen:
+                        yield b"data: [DONE]\n\n"
+                raise
             finally:
                 await stream_finalizer.run()
 
@@ -3718,18 +3744,19 @@ class BaseUpstreamProvider:
             nonlocal usage_finalized
             if usage_finalized:
                 return None
-            logger.warning(
-                "Finalizing /v1/messages stream with locally estimated "
-                "usage because the upstream omitted `usage` from SSE. "
-                "Check that the upstream emits a final usage chunk; the "
-                "reservation ceiling will not be used as the charge.",
-                extra={
-                    "key_hash": key.hashed_key[:8] + "...",
-                    "model": last_model_seen or "unknown",
-                    "provider": self.provider_type or self.base_url,
-                    "max_cost_msats": max_cost_for_model,
-                },
-            )
+            if outcome_state.ended():
+                logger.warning(
+                    "Finalizing /v1/messages stream with locally estimated "
+                    "usage because the upstream omitted `usage` from SSE. "
+                    "Check that the upstream emits a final usage chunk; the "
+                    "reservation ceiling will not be used as the charge.",
+                    extra={
+                        "key_hash": key.hashed_key[:8] + "...",
+                        "model": last_model_seen or "unknown",
+                        "provider": self.provider_type or self.base_url,
+                        "max_cost_msats": max_cost_for_model,
+                    },
+                )
             async with create_session() as new_session:
                 fresh_key = await new_session.get(key.__class__, key.hashed_key)
                 if not fresh_key:
@@ -3788,6 +3815,20 @@ class BaseUpstreamProvider:
 
         stream_finalizer = PersistentStreamFinalizer(finalize_stream)
 
+        async def annotated_events() -> AsyncGenerator[
+            messages_dispatch.AnnotatedEvent, None
+        ]:
+            try:
+                async for annotated in messages_dispatch.stream_annotated_events(
+                    iterator, requested_model
+                ):
+                    yield annotated
+            except Exception:
+                # After the last event nothing is missing: bill what was reported.
+                if not outcome_state.finished:
+                    self._record_break(model_obj)
+                    raise
+
         async def stream_with_cost() -> AsyncGenerator[bytes, None]:
             nonlocal usage_finalized, last_model_seen, usage_presence
             input_tokens = 0
@@ -3799,9 +3840,7 @@ class BaseUpstreamProvider:
             output_cost = 0.0
 
             try:
-                async for annotated in messages_dispatch.stream_annotated_events(
-                    iterator, requested_model
-                ):
+                async for annotated in annotated_events():
                     usage_presence = usage_presence.merged(
                         event_usage_presence(annotated.event)
                     )
@@ -3827,6 +3866,9 @@ class BaseUpstreamProvider:
                     input_cost = max(input_cost, annotated.input_cost)
                     output_cost = max(output_cost, annotated.output_cost)
                     yield annotated.sse_bytes
+                outcome_state.closed = True
+                if not outcome_state.ended():
+                    self._record_break(model_obj)
 
                 if (
                     input_tokens > 0
@@ -3915,7 +3957,7 @@ class BaseUpstreamProvider:
         return ClosingStreamingResponse(
             stream_with_cost(),
             finalizer=stream_finalizer,
-            ended=lambda: outcome_state.finished,
+            ended=outcome_state.ended,
             cut_event=messages_dispatch.ANSWER_CUT_EVENT,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},

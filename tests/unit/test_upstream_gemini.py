@@ -15,6 +15,7 @@ These tests cover the two pure helpers that drive the dispatcher:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -404,13 +405,26 @@ async def test_translator_handles_done_sentinel_and_blank_lines() -> None:
 
 
 @pytest.mark.asyncio
-async def test_line_that_drops_after_done_keeps_the_end_of_the_answer() -> None:
+@pytest.mark.parametrize(
+    ("last_lines", "error"),
+    [
+        (['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'], None),
+        ([], httpx.RemoteProtocolError),
+        (['data: {"error":{"message":"overloaded"}}'], UpstreamError),
+        (['data: {"choices":[{"delta":{},"finish_reason":"error"}]}'], UpstreamError),
+    ],
+)
+async def test_only_a_finished_answer_survives_a_dropped_line(
+    last_lines: list[str], error: type[Exception] | None
+) -> None:
     async def lines() -> AsyncGenerator[str, None]:
-        yield 'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}'
-        yield "data: [DONE]"
+        yield 'data: {"choices":[{"delta":{"content":"hi"}}]}'
+        for line in last_lines:
+            yield line
         raise httpx.RemoteProtocolError("incomplete chunked read")
 
     response = MagicMock(aiter_lines=lines, aclose=AsyncMock())
+    received = b""
     with patch.object(
         gemini_messages, "_post_and_stream", AsyncMock(return_value=response)
     ):
@@ -421,9 +435,11 @@ async def test_line_that_drops_after_done_keeps_the_end_of_the_answer() -> None:
             api_key="k",
             transform_model_name=lambda name: name,
         )
-        received = b"".join([event async for event in events])
+        with pytest.raises(error) if error else contextlib.nullcontext():
+            async for event in events:
+                received += event
 
-    assert b"message_stop" in received
+    assert (b"message_stop" in received) is (error is None)
 
 
 @pytest.mark.asyncio

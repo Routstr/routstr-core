@@ -168,6 +168,16 @@ def _sse_event(event_type: str, payload: dict) -> bytes:
     return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
+def _reports_error(chunk: dict) -> bool:
+    choices = chunk.get("choices")
+    return bool(chunk.get("error")) or (
+        isinstance(choices, list)
+        and any(
+            isinstance(c, dict) and c.get("finish_reason") == "error" for c in choices
+        )
+    )
+
+
 async def _openai_chunks_to_anthropic_events(
     line_iter: AsyncIterator[str], requested_model: str | None
 ) -> AsyncGenerator[bytes, None]:
@@ -228,14 +238,25 @@ async def _openai_chunks_to_anthropic_events(
             {"type": "content_block_stop", "index": idx},
         )
 
-    async for raw_line in line_iter:
+    async def lines() -> AsyncGenerator[str, None]:
+        try:
+            async for line in line_iter:
+                yield line
+        except httpx.RequestError:
+            # After the finish reason only usage and ``[DONE]`` were to come.
+            if not final_finish_reason:
+                raise
+
+    async for raw_line in lines():
         line = raw_line.strip()
         if not line:
             continue
         if not line.startswith("data:"):
             continue
         payload = line[5:].lstrip()
-        if not payload or payload == "[DONE]":
+        if payload == "[DONE]":
+            break
+        if not payload:
             continue
         try:
             chunk = json.loads(payload)
@@ -243,6 +264,10 @@ async def _openai_chunks_to_anthropic_events(
             continue
         if not isinstance(chunk, dict):
             continue
+
+        if not final_finish_reason and _reports_error(chunk):
+            # Translated further, this would end like a complete answer.
+            raise UpstreamError("Gemini reported an error during the answer")
 
         if not started:
             started = True
@@ -509,14 +534,9 @@ async def dispatch_gemini_messages(
     response = await _post_and_stream(base_url, api_key, openai_kwargs, log_extra)
 
     async def line_iter() -> AsyncGenerator[str, None]:
-        done = False
         try:
             async for line in response.aiter_lines():
-                done = done or line.endswith("[DONE]")
                 yield line
-        except httpx.RequestError:
-            if not done:
-                raise
         finally:
             await response.aclose()
 

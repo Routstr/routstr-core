@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from ..core.terminal_outcomes import (
@@ -38,24 +38,47 @@ _FINAL_EVENT_TYPES = frozenset(
 )
 
 
-def _ends_answer(event: dict[str, Any]) -> bool:
-    choices = event.get("choices")
-    return (
-        event.get("type") in _FINAL_EVENT_TYPES
-        or isinstance(choices, list)
-        and any(isinstance(c, dict) and c.get("finish_reason") for c in choices)
-    )
-
-
 @dataclass
 class TerminalOutcomeState:
     usage: dict[str, Any] | None = None
     # The provider said the answer is over. Losing the connection after that is
     # harmless; losing it before leaves the client with half an answer.
     finished: bool = False
+    # The provider reported an error instead of the rest of the answer.
+    failed: bool = False
+    # The provider closed the line itself.
+    closed: bool = False
+    # How many answers the request asked for: each one has its own end.
+    choices: int = 1
+    _finished_choices: set[int] = field(default_factory=set)
+
+    def ended(self) -> bool:
+        """The provider ended the answer: nothing more was to come.
+
+        Some providers close without a last event, so a proper close counts,
+        unless an error came before it.
+        """
+        return self.finished or (self.closed and not self.failed)
+
+    def _observe_end(self, event: dict[str, Any]) -> None:
+        if event.get("type") in _FINAL_EVENT_TYPES:
+            self.finished = True
+        if event.get("type") == "error" or event.get("error"):
+            self.failed = True
+        choices = event.get("choices")
+        for choice in choices if isinstance(choices, list) else ():
+            if not isinstance(choice, dict):
+                continue
+            reason = choice.get("finish_reason")
+            if reason == "error":
+                self.failed = True
+            elif reason:
+                self._finished_choices.add(choice.get("index") or 0)
+                if len(self._finished_choices) >= self.choices:
+                    self.finished = True
 
     def observe(self, event: dict[str, Any]) -> None:
-        self.finished = self.finished or _ends_answer(event)
+        self._observe_end(event)
         # Messages report input and output usage in separate events, and a
         # completed Responses event nests its usage under "response".
         for payload in (event.get("message"), event.get("response"), event):

@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from typing import Any, Self, cast
 
 import httpx
+import openai
 from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from ..core import get_logger
+from ..core.exceptions import UpstreamError
 from ..core.lifecycle import AnswerCut
 from ..core.settings import settings
 
@@ -161,21 +164,37 @@ class FinalizingAsyncIterator:
             await self._finalizer.run()
 
 
+# LiteLLM's errors derive from the OpenAI ones; unreadable data fails to decode.
+_PROVIDER_FAULTS = (
+    httpx.RequestError,
+    openai.OpenAIError,
+    UpstreamError,
+    json.JSONDecodeError,
+)
+
+
 async def _cut_or_whole(
-    body: AsyncIterable[Any], ended: Callable[[], bool], cut_event: bytes
+    body: AsyncIterable[Any], ended: Callable[[], bool] | None, cut_event: bytes
 ) -> AsyncIterator[Any]:
     """Pass an answer on, and end it the way the provider ended it."""
     try:
         async for chunk in body:
             yield chunk
     except Exception as error:
-        if not ended():
+        if ended is None or not ended():
             if cut_event:
                 yield cut_event
-            raise AnswerCut from error
+            raise AnswerCut(
+                "The answer stream failed",
+                node_fault=not isinstance(error, _PROVIDER_FAULTS),
+            ) from error
         # Only our own work is left, such as booking the payment: the client has
         # the whole answer and must not ask for it again.
         logger.exception("Failed after relaying an answer")
+        return
+    if ended is not None and not ended():
+        # The client already has the error event, from the provider or from us.
+        raise AnswerCut("The provider stalled or reported an error")
 
 
 class ClosingStreamingResponse(StreamingResponse):
@@ -186,7 +205,7 @@ class ClosingStreamingResponse(StreamingResponse):
         content: AsyncIterator[bytes],
         *,
         finalizer: PersistentStreamFinalizer | None = None,
-        ended: Callable[[], bool] = lambda: False,
+        ended: Callable[[], bool] | None = None,
         cut_event: bytes = b"",
         **kwargs: Any,
     ) -> None:
