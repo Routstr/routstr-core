@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import socket
 import time
 from contextlib import asynccontextmanager
@@ -300,6 +301,18 @@ def is_mint_rate_limited(error: BaseException) -> bool:
                 return True
         current = current.__cause__ or current.__context__
     return False
+
+
+def mint_retry_after(error: BaseException) -> int | None:
+    """Seconds until the cooldown named in an exception chain ends, if any."""
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, MintCooldownError):
+            return math.ceil(current.retry_after_seconds)
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def parse_retry_after(headers: Any) -> float | None:

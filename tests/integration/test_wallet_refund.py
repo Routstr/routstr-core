@@ -14,6 +14,7 @@ from httpx import AsyncClient
 from sqlmodel import select
 
 from routstr.core.db import ApiKey, CashuTransaction
+from routstr.mint import MintCooldownError
 from routstr.wallet import MintConnectionError, NoSpendableMint
 
 
@@ -547,6 +548,21 @@ async def test_refund_split_across_mints_is_retryable_503(
 
             wallet_response = await authenticated_client.get("/v1/wallet/")
             assert wallet_response.json()["balance"] == 10_000_000
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_refund_during_mint_cooldown_is_retryable_503(
+    integration_client: AsyncClient, authenticated_client: AsyncClient
+) -> None:
+    cooling = MintCooldownError("http://mint:3338", 41.2)
+    with patch("routstr.refund.send_token", side_effect=cooling):
+        response = await authenticated_client.post("/v1/wallet/refund")
+
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "42"
+    wallet_response = await authenticated_client.get("/v1/wallet/")
+    assert wallet_response.json()["balance"] == 10_000_000
 
 
 @pytest.mark.integration

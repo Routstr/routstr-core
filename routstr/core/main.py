@@ -18,7 +18,11 @@ from ..auth import (
     periodic_stale_reservation_sweep,
 )
 from ..balance import balance_router, deprecated_wallet_router
-from ..cashu_compat import install_cashu_httpx_shim, install_cashu_mint_compat
+from ..cashu_compat import (
+    install_cashu_httpx_shim,
+    install_cashu_melt_quote_expiry,
+    install_cashu_mint_compat,
+)
 from ..foreign_mint_swap import periodic_swap_reconcile
 from ..lightning import (
     lightning_router,
@@ -131,6 +135,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         # reaches cashu's mint client without going through those two.
         install_cashu_httpx_shim()
         install_cashu_mint_compat()
+        install_cashu_melt_quote_expiry()
 
         # Apply litellm-wide settings (drop_params, chat-completions URL,
         # debug logging) before any upstream provider dispatches a request.

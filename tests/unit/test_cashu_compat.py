@@ -1,16 +1,21 @@
 """Pins routstr.cashu_compat: the httpx shim for cashu 0.21's removed `proxies`
-kwarg, and the mint compat for older mints (missing `method`, legacy NUT-20)."""
+kwarg, the mint compat for older mints (missing `method`, legacy NUT-20), and
+the melt quote expiry cashu 0.21 drops."""
 
 import asyncio
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpcore
 import httpx
 import pytest
-from cashu.core.base import BlindedMessage
+from bolt11 import Bolt11, MilliSatoshi, TagChar, Tags, encode
+from cashu.core.base import BlindedMessage, MeltQuote
 from cashu.core.models import PostMeltQuoteResponse, PostMintQuoteResponse
 from cashu.core.nuts import nut20
 from cashu.wallet import crud, v1_api
+from cashu.wallet.wallet import Wallet
 from coincurve import PublicKeyXOnly
 from httpx import AsyncClient
 
@@ -18,8 +23,10 @@ from routstr.cashu_compat import (
     _ProxiesCompatAsyncClient,
     _single_proxy,
     install_cashu_httpx_shim,
+    install_cashu_melt_quote_expiry,
     install_cashu_mint_compat,
 )
+from routstr.payment.lnurl import _melt_quote_expires_soon
 
 
 def test_httpx_no_longer_accepts_proxies() -> None:
@@ -267,3 +274,82 @@ async def test_mint_legacy_nut20_fallback_reraises(
         await v1_api.LedgerAPI.mint(SimpleNamespace(db=None), outputs, "q", current)
     assert str(excinfo.value) == error
     assert len(seen) == expected_calls and seen[0] == current
+
+
+def _bolt11(amount_msat: int) -> str:
+    tags = Tags()
+    tags.add(TagChar.payment_hash, "ab" * 32)
+    tags.add(TagChar.payment_secret, "cd" * 32)
+    tags.add(TagChar.description, "refund")
+    invoice = Bolt11(
+        currency="bc",
+        amount_msat=MilliSatoshi(amount_msat),
+        date=int(time.time()),
+        tags=tags,
+    )
+    return encode(invoice, "ef" * 32)
+
+
+async def _melt_quote_from_mint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, expiry: int | None
+) -> tuple[Wallet, MeltQuote]:
+    """What a real cashu Wallet makes of a mint's melt quote response."""
+    invoice = _bolt11(21_000)
+
+    def mint(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/melt/quote/bolt11"
+        return httpx.Response(
+            200,
+            json={
+                "quote": "q",
+                "request": invoice,
+                "amount": 21,
+                "unit": "sat",
+                "fee_reserve": 2,
+                "state": "UNPAID",
+                "expiry": expiry,
+            },
+        )
+
+    real_client = httpx.AsyncClient
+
+    def client(*_: object, base_url: str, **__: object) -> httpx.AsyncClient:
+        return real_client(transport=httpx.MockTransport(mint), base_url=base_url)
+
+    monkeypatch.setattr(v1_api.httpx, "AsyncClient", client)
+    wallet = await Wallet.with_db("http://mint.test", db=str(tmp_path))
+    wallet.keysets = {"00": None}  # type: ignore[dict-item]  # mint counts as loaded
+    return wallet, await wallet.melt_quote(invoice)
+
+
+@pytest.mark.parametrize("expires", [True, False])
+async def test_melt_quote_keeps_the_mints_expiry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, expires: bool
+) -> None:
+    """cashu 0.21's MeltQuote.from_resp_wallet drops it; the refund needs it."""
+    expiry = int(time.time()) + 5 if expires else None
+    wallet, quote = await _melt_quote_from_mint(monkeypatch, tmp_path, expiry)
+
+    assert quote.expiry == expiry
+    stored = await crud.get_bolt11_melt_quote(db=wallet.db, quote="q")
+    assert stored is not None and stored.expiry == expiry
+    # Received 15 seconds ago, it now has 5 left: too few to melt.
+    assert _melt_quote_expires_soon(quote, time.time() - 15) is expires
+
+
+def test_melt_quote_expiry_fix_keeps_an_expiry_cashu_sets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later cashu that copies the expiry itself is left alone."""
+
+    def converted(cls: type, response: object, mint: str) -> SimpleNamespace:
+        return SimpleNamespace(expiry=7)
+
+    monkeypatch.setattr(MeltQuote, "from_resp_wallet", classmethod(converted))
+    install_cashu_melt_quote_expiry()
+    wrapped = MeltQuote.__dict__["from_resp_wallet"]
+    install_cashu_melt_quote_expiry()
+
+    assert MeltQuote.__dict__["from_resp_wallet"] is wrapped
+    response = SimpleNamespace(expiry=9)
+    assert MeltQuote.from_resp_wallet(response, "http://mint.test").expiry == 7

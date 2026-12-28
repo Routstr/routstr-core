@@ -182,12 +182,31 @@ async def test_unreachable_mint_load_stays_retryable() -> None:
     mock_wallet = Mock(
         load_mint=AsyncMock(side_effect=failure), load_proofs=AsyncMock()
     )
-    with patch("routstr.wallet.Wallet.with_db", AsyncMock(return_value=mock_wallet)):
+    with (
+        patch("routstr.wallet.Wallet.with_db", AsyncMock(return_value=mock_wallet)),
+        patch("routstr.mint.MINT_TRANSPORT_COOLDOWN_SECONDS", 0),
+    ):
         for _ in range(2):
             with pytest.raises(Exception):
                 await get_wallet("http://mint:3338", "sat")
 
     assert mock_wallet.load_mint.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_wallet_load_does_not_wait_out_a_mint_cooldown() -> None:
+    """A deposit may wait for the load with the wallet lock in hand."""
+    from routstr.mint import MintCooldownError, MintRateGuard
+    from routstr.wallet import get_wallet
+
+    mock_wallet = Mock(load_mint=AsyncMock(), load_proofs=AsyncMock())
+    MintRateGuard.get("http://mint:3338").apply_cooldown(60)
+    with patch("routstr.wallet.Wallet.with_db", AsyncMock(return_value=mock_wallet)):
+        with pytest.raises(MintCooldownError):
+            async with asyncio.timeout(1):
+                await get_wallet("http://mint:3338", "sat")
+
+    mock_wallet.load_mint.assert_not_awaited()
 
 
 @pytest.mark.asyncio
