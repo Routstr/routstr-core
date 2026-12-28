@@ -258,19 +258,21 @@ class Wallet(_CashuWallet):
         A coin handed out in a token stays reserved in the table for good, so
         building all of them froze the node longer with every refund it paid.
         """
-        if include_reserved or all_keysets:
+        if all_keysets:
             await super().load_proofs(reload, all_keysets)
             return
         if self.proofs and not reload:
             return
         await self.load_keysets_from_db()
+        # Swapped in once at the end: a concurrent reload must not leave a
+        # recovery reading another load's half-built or spendable-only list.
+        query = "SELECT * FROM proofs WHERE id = :id"
+        if not include_reserved:
+            query += " AND reserved IS NOT TRUE"
         proofs = []
         async with self.db.connect() as conn:
             for keyset_id in self.keysets:
-                rows = await conn.fetchall(
-                    "SELECT * FROM proofs WHERE id = :id AND reserved IS NOT TRUE",
-                    {"id": keyset_id},
-                )
+                rows = await conn.fetchall(query, {"id": keyset_id})
                 proofs += [Proof.from_dict(dict(row)) for row in rows]
         self.proofs: list[Proof] = proofs
 

@@ -907,9 +907,12 @@ async def _link_invoice_outputs(
         if restored:
             await wallet.invalidate(restored, check_spendable=True)
         await wallet.load_proofs(reload=True, include_reserved=True)
+    # Read before the await below; a balance refresh may then reload without
+    # the reserved proofs.
+    proofs = wallet.proofs
     wanted = set(secrets_)
     async with wallet.db.connect() as conn:
-        for proof in wallet.proofs:
+        for proof in proofs:
             if proof.secret in wanted and not proof.mint_id:
                 proof.mint_id = invoice.payment_hash
                 await update_proof(proof, mint_id=invoice.payment_hash, conn=conn)

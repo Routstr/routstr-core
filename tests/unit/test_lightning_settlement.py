@@ -2,13 +2,16 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import httpx
 import pytest
-from cashu.core.base import MintQuoteState, Proof
+from cashu.core.base import MintQuoteState, Proof, WalletKeyset
+from cashu.core.crypto.keys import derive_keys, derive_keyset_id
 from cashu.core.split import amount_split
+from cashu.wallet.crud import get_proofs, store_keyset, store_proof
 
 from routstr.lightning import (
     INVOICE_EXPIRY_GRACE_SECONDS,
@@ -21,6 +24,9 @@ from routstr.lightning import (
     recover_invoice,
 )
 from routstr.mint import MintRateGuard
+from routstr.wallet import Wallet as RoutstrWallet
+
+from .test_wallet import refresh_after_full_loads
 
 
 @pytest.fixture(autouse=True)
@@ -273,6 +279,58 @@ async def test_issued_quote_whose_coins_were_handed_out_is_not_restored() -> Non
     assert wallet.restore_promises.await_args is not None
     assert wallet.restore_promises.await_args.args[1] == ["out-19"]
     assert wallet.stored == {"out-18": (64, "quote-1"), "out-19": (36, "quote-1")}
+
+
+@pytest.mark.asyncio
+async def test_issued_quote_keeps_its_handed_out_coin_while_balances_refresh(
+    tmp_path: Path,
+) -> None:
+    """A refresh hides reserved coins; the recovery must still see and link them."""
+    wallet = await RoutstrWallet.with_db("http://mint:3338", str(tmp_path))
+    public = {1: derive_keys("invoice-seed", "m/0'/0'/0'", [1])[1].public_key}
+    keyset_id = derive_keyset_id(public)
+    await store_keyset(
+        WalletKeyset(id=keyset_id, unit="sat", public_keys=public, mint_url=wallet.url),
+        db=wallet.db,
+    )
+    (handed_out, unstored), _, _ = await wallet.generate_secrets_from_to(
+        18, 19, keyset_id=keyset_id
+    )
+    amounts = {handed_out: 64, unstored: 36}
+
+    def coin(secret: str) -> Proof:
+        return Proof(
+            id=keyset_id, amount=amounts[secret], secret=secret, C="02" + "11" * 32
+        )
+
+    await store_proof(coin(handed_out), db=wallet.db)
+    await wallet.set_reserved_for_send([coin(handed_out)], reserved=True)
+
+    async def restore(outputs, secrets, rs, paths):  # type: ignore[no-untyped-def]
+        # Like cashu, store whatever the mint signed for these outputs.
+        restored = [coin(secret) for secret in secrets]
+        for proof in restored:
+            await store_proof(proof, db=wallet.db)
+        return len(restored), restored
+
+    with (
+        patch.object(wallet, "restore_promises", AsyncMock(side_effect=restore)),
+        patch.object(wallet, "invalidate", AsyncMock()),
+    ):
+        async with refresh_after_full_loads(wallet) as refreshed:
+            await _mint_invoice_quote(
+                wallet,
+                _invoice(mint_keyset_id=keyset_id, mint_counter=18, mint_outputs=2),  # type: ignore[arg-type]
+                issued=True,
+            )
+        assert wallet.restore_promises.await_args is not None
+        assert wallet.restore_promises.await_args.args[1] == [unstored]
+
+    assert refreshed
+    assert {
+        (p.secret, p.amount, bool(p.reserved), p.mint_id)
+        for p in await get_proofs(db=wallet.db)
+    } == {(handed_out, 64, True, "quote-1"), (unstored, 36, False, "quote-1")}
 
 
 @pytest.mark.asyncio

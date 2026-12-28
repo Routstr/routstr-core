@@ -213,6 +213,8 @@ async def _receive(
                     "SELECT * FROM proofs WHERE secret = :secret", {"secret": p.secret}
                 )
             )
+            # Other mints and units share this table.
+            and row["id"] in wallet.keysets
         ]
     if missing:
         await wallet._construct_proofs(

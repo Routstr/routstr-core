@@ -1007,11 +1007,12 @@ async def test_reconciler_does_not_reopen_a_swap_that_settled_meanwhile(
     finish.assert_not_awaited()
 
 
+@pytest.mark.parametrize("owner", ["this wallet", "another mint"])
 @pytest.mark.parametrize(
     "recipient", ["existing", "bearer", "x-cashu", "before_credit"]
 )
 async def test_same_mint_interruption_restores_one_receipt(
-    mint: FakeMint, monkeypatch: pytest.MonkeyPatch, recipient: str
+    mint: FakeMint, monkeypatch: pytest.MonkeyPatch, recipient: str, owner: str
 ) -> None:
     from cashu.core.base import TokenV3, TokenV3Token
     from sqlmodel import select
@@ -1026,8 +1027,13 @@ async def test_same_mint_interruption_restores_one_receipt(
     monkeypatch.setattr(trusted, "load_mint_keysets", AsyncMock())
     proof = _handed_out()
     proof.secret = "incoming"
-    # A refund that this wallet handed out earlier is paid back in.
+    # A refund that this wallet handed out earlier is paid back in, or another
+    # mint's wallet holds a reserved coin with the same secret.
     kept = proof.model_copy(update={"derivation_path": "path", "mint_id": "quote"})
+    if owner == "another mint":
+        other = Keyset("other-seed")
+        await store_keyset(other.for_wallet("https://other.example"), db=trusted.db)
+        kept.id = other.id
     await store_proof(kept, db=trusted.db)
     await trusted.set_reserved_for_send([proof], reserved=True)
     token = TokenV3(
@@ -1084,9 +1090,14 @@ async def test_same_mint_interruption_restores_one_receipt(
     await fms.reconcile_swaps_once()
     await fms.reconcile_swaps_once()
     assert mint.seen == (set() if recipient == "before_credit" else set(mint.signed))
-    assert "incoming" not in {p.secret for p in await get_proofs(db=trusted.db)}
-    (used,) = await get_proofs(db=trusted.db, table="proofs_used")
-    assert (used.derivation_path, used.mint_id) == ("path", "quote")
+    if owner == "another mint":
+        left = [p for p in await get_proofs(db=trusted.db) if p.secret == "incoming"]
+        assert [(p.id, p.reserved) for p in left] == [(kept.id, True)]
+        assert not await get_proofs(db=trusted.db, table="proofs_used")
+    else:
+        assert "incoming" not in {p.secret for p in await get_proofs(db=trusted.db)}
+        (used,) = await get_proofs(db=trusted.db, table="proofs_used")
+        assert (used.derivation_path, used.mint_id) == ("path", "quote")
     async with db.create_session() as session:
         tx = (await session.exec(select(db.CashuTransaction))).one()
         assert tx.amount == 4 and tx.token == token
