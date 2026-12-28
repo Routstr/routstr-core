@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -23,7 +23,7 @@ from routstr.auth import (
 )
 from routstr.core.db import ApiKey, ReservationRelease
 from routstr.core.terminal_outcomes import TerminalOutcomeContext
-from routstr.payment.cost_calculation import MaxCostData
+from routstr.payment.cost_calculation import MaxCostData, calculate_cost
 from routstr.payment.models import Architecture, Model, Pricing
 from routstr.payment.usage import normalize_usage
 from routstr.upstream.base import BaseUpstreamProvider
@@ -765,8 +765,11 @@ async def test_partial_remote_protocol_error_finalizes_and_closes_once(
                 terminal_outcome=terminal_outcome,
             )
         emitted = bytearray()
-        async for chunk in response.body_iterator:
-            emitted.extend(chunk.encode() if isinstance(chunk, str) else bytes(chunk))
+        with pytest.raises(httpx.RemoteProtocolError):
+            async for chunk in response.body_iterator:
+                emitted.extend(
+                    chunk.encode() if isinstance(chunk, str) else bytes(chunk)
+                )
 
     adjust.assert_awaited_once()
     assert adjust.await_args is not None
@@ -887,8 +890,9 @@ async def test_partial_stream_closes_when_billing_db_is_down(
                 max_cost_for_model=500,
                 reservation_snapshot=snapshot,
             )
-        async for _ in response.body_iterator:
-            pass
+        with pytest.raises(httpx.RemoteProtocolError):
+            async for _ in response.body_iterator:
+                pass
 
     upstream_response.aclose.assert_awaited_once()
 
@@ -1582,10 +1586,11 @@ async def test_cross_key_reservation_snapshot_is_rejected_without_mutation() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("client_leaves", [False, True])
 @pytest.mark.parametrize("reported_output", [50, 0])
-@pytest.mark.parametrize("api", ["chat", "responses"])
-async def test_completed_stream_keeps_reported_usage_after_transport_error(
-    api: str, reported_output: int
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+async def test_completed_stream_bills_reported_usage_after_transport_error(
+    api: str, reported_output: int, client_leaves: bool
 ) -> None:
     engine = await _engine()
     async with AsyncSession(engine, expire_on_commit=False) as session:
@@ -1595,19 +1600,25 @@ async def test_completed_stream_keeps_reported_usage_after_transport_error(
         await pay_for_request(key, 500, session)
         snapshot = await get_reservation_snapshot(key, session)
 
-    events = (
-        [
+    events = {
+        "chat": [
             b'data: {"model":"m","choices":[{"delta":{"content":"hi"},'
             b'"finish_reason":"stop"}],"usage":{"prompt_tokens":100,'
             b'"completion_tokens":%d}}\n\n' % reported_output
-        ]
-        if api == "chat"
-        else [
+        ],
+        "responses": [
             b'data: {"type":"response.output_text.delta","delta":"hi"}\n\n',
             b'data: {"type":"response.completed","response":{"status":"completed",'
             b'"usage":{"input_tokens":100,"output_tokens":%d}}}\n\n' % reported_output,
-        ]
-    )
+        ],
+        "messages": [
+            b'data: {"type":"message_start","message":{"model":"m","usage":'
+            b'{"input_tokens":100,"output_tokens":0}}}\n\n',
+            b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+            b'"usage":{"output_tokens":%d}}\n\n' % reported_output,
+            b'data: {"type":"message_stop"}\n\n',
+        ],
+    }[api]
 
     async def aiter_bytes() -> AsyncGenerator[bytes, None]:
         for event in events:
@@ -1639,6 +1650,14 @@ async def test_completed_stream_keeps_reported_usage_after_transport_error(
         base_url="https://api.example.com", api_key="test-key", provider_fee=1.0
     )
     record_outcome = MagicMock()
+    reading: asyncio.Task[None]
+
+    async def bill_while_client_leaves(*args: Any) -> Any:
+        if client_leaves:
+            reading.cancel()
+            await asyncio.sleep(0)
+        return await calculate_cost(*args)
+
     try:
         with (
             patch(
@@ -1649,6 +1668,7 @@ async def test_completed_stream_keeps_reported_usage_after_transport_error(
                 "routstr.upstream.base.adjust_payment_for_tokens",
                 auth_module.adjust_payment_for_tokens,
             ),
+            patch("routstr.auth.calculate_cost", bill_while_client_leaves),
             patch("routstr.auth.record_terminal_outcome", record_outcome),
             patch("routstr.upstream.count_tokens._count_with_litellm", return_value=3),
             patch(
@@ -1670,15 +1690,21 @@ async def test_completed_stream_keeps_reported_usage_after_transport_error(
                 request_body=json.dumps({"model": model.id, "messages": []}).encode(),
                 terminal_outcome=TerminalOutcomeContext(f"{api}-outcome", model.id),
             )
-            async for _ in response.body_iterator:
-                pass
+
+            async def read() -> None:
+                async for _ in response.body_iterator:
+                    pass
+
+            reading = asyncio.create_task(read())
+            await asyncio.wait({reading})
+            assert reading.cancelled() is client_leaves
     finally:
         await auth_module._stop_reservation_heartbeat(snapshot.release_id)
 
     async with AsyncSession(engine, expire_on_commit=False) as session:
         charged = await session.get(ApiKey, key.hashed_key)
-    # Billing keeps its fallback estimate: 3 input x 10 + 2 output x 20 msats.
-    assert charged is not None and charged.total_spent == 70
+    assert charged is not None
+    assert charged.total_spent == 100 * 10 + reported_output * 20
     record_outcome.assert_called_once()
     context = record_outcome.call_args.args[0]
     counted = normalize_usage(record_outcome.call_args.kwargs["usage"])

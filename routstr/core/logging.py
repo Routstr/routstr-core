@@ -418,6 +418,19 @@ class ClientAppFilter(logging.Filter):
         return True
 
 
+class AnswerCutFilter(logging.Filter):
+    """Drop uvicorn's error about a response the node left unfinished on purpose."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Import here to avoid circular imports
+        from .lifecycle import answer_cut
+
+        return not (
+            answer_cut.get()
+            and record.msg == "ASGI callable returned without completing response."
+        )
+
+
 # Standard ``LogRecord`` attributes that are never user-supplied ``extra``
 # fields; skipped when redacting structured extras (``msg``/``message`` are
 # handled separately above).
@@ -603,6 +616,7 @@ def setup_logging() -> None:
             "request_id_filter": {"()": RequestIdFilter},
             "client_app_filter": {"()": ClientAppFilter},
             "security_filter": {"()": SecurityFilter},
+            "answer_cut_filter": {"()": AnswerCutFilter},
         },
         "handlers": {
             "console": console_handler,
@@ -688,6 +702,7 @@ def setup_logging() -> None:
             "uvicorn.error": {
                 "level": log_level,
                 "handlers": handlers,
+                "filters": ["answer_cut_filter"],
                 "propagate": False,
             },
             "watchfiles.main": {"level": "WARNING", "handlers": [], "propagate": False},

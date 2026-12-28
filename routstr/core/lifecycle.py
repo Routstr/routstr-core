@@ -6,6 +6,7 @@ import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import get_logger
@@ -16,6 +17,22 @@ logger = get_logger(__name__)
 
 class DownstreamTerminated(OSError):
     """Raised by downstream_send after disconnect; expected, not a server error."""
+
+
+class AnswerCut(Exception):
+    """The provider broke off in the middle of an answer. Raised so that the
+    connection closes without an end marker and the client sees the cut too.
+
+    ``node_fault`` marks a break the node itself caused."""
+
+    def __init__(self, message: str, *, node_fault: bool = False) -> None:
+        super().__init__(message)
+        self.node_fault = node_fault
+
+
+# Set once an answer was cut on purpose: the server then reports the unfinished
+# response as an error of the app, and logging drops that record.
+answer_cut: ContextVar[bool] = ContextVar("answer_cut", default=False)
 
 
 @dataclass
@@ -87,6 +104,10 @@ class RequestLifecycleMiddleware:
         async def downstream_send(message: Message) -> None:
             nonlocal response_started
             if disconnected.is_set() or lifetime.stopped:
+                if message["type"] == "http.response.start" and not lifetime.stopped:
+                    # Let the body begin: the usage its first event reports is
+                    # what a client that left while waiting still owes.
+                    return
                 raise DownstreamTerminated("Downstream request terminated")
             async with asyncio.timeout(settings.downstream_send_timeout_seconds):
                 await send(message)
@@ -119,7 +140,10 @@ class RequestLifecycleMiddleware:
             if work in done:
                 try:
                     await work
-                except DownstreamTerminated:
+                except AnswerCut:
+                    # Returning now makes the server drop the open response.
+                    answer_cut.set(True)
+                except (DownstreamTerminated, ClientDisconnect):
                     if not disconnected.is_set():
                         raise
                     logger.debug("Client disconnected before response completed")

@@ -1,14 +1,14 @@
 import time
 import uuid
 from contextvars import ContextVar
-from typing import AsyncIterator, Callable
 from urllib.parse import urlsplit
 
-from fastapi import Request, Response
+from fastapi import Request
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .lifecycle import AnswerCut, DownstreamTerminated
 from .logging import get_logger
 from .settings import settings
 
@@ -183,11 +183,18 @@ def _request_content_length(headers: Headers) -> int | None:
     return value if value >= 0 else None
 
 
-class LoggingMiddleware(BaseHTTPMiddleware):
+class LoggingMiddleware:
     """Middleware to log proxy interactions and page navigation.
 
     Skips logging for static assets and Next.js chunks to avoid noise.
+
+    Plain ASGI on purpose: ``BaseHTTPMiddleware`` ends the response properly
+    before it re-raises a failure from the body, so the client would take an
+    answer that was cut for a complete one.
     """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
 
     def _log_completion(
         self,
@@ -235,55 +242,18 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         )
         log("Request completed", extra=extra)
 
-    async def _timed_body(
-        self,
-        body_iterator: AsyncIterator[bytes],
-        *,
-        request: Request,
-        request_id: str,
-        client_app: str,
-        path: str,
-        status_code: int,
-        stage_start: float,
-        stage_marks: dict[str, float],
-        headers_duration: float,
-        incoming_logged: bool,
-    ) -> AsyncIterator[bytes]:
-        try:
-            async for chunk in body_iterator:
-                yield chunk
-        finally:
-            duration = time.monotonic() - stage_start
-            # dispatch() has already reset both context vars by now, and the
-            # logging filters read request_id/client_app from them.
-            request_token = request_id_context.set(request_id)
-            app_token = client_app_context.set(client_app)
-            try:
-                self._log_completion(
-                    request=request,
-                    request_id=request_id,
-                    path=path,
-                    status_code=status_code,
-                    duration=duration,
-                    headers_duration=headers_duration,
-                    stage_start=stage_start,
-                    stage_marks=stage_marks,
-                    incoming_logged=incoming_logged,
-                )
-            finally:
-                request_id_context.reset(request_token)
-                client_app_context.reset(app_token)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        # Generate request ID
+        request = Request(scope)
         request_id = str(uuid.uuid4())
         request.state.request_id = request_id
-
-        # Set request ID in context for logging
         token = request_id_context.set(request_id)
-
-        client_app = client_app_from_headers(request.headers)
-        client_app_token = client_app_context.set(client_app)
+        client_app_token = client_app_context.set(
+            client_app_from_headers(request.headers)
+        )
 
         path = request.url.path
         should_log = _should_log(request.method, path)
@@ -293,6 +263,8 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         stage_start = time.monotonic()
         stage_marks: dict[str, float] = {}
         request.state.stage_marks = stage_marks
+        status_code: int | None = None
+        headers_duration: float | None = None
 
         if should_log:
             logger.info(
@@ -307,64 +279,48 @@ class LoggingMiddleware(BaseHTTPMiddleware):
                 },
             )
 
-        # Process request
-        try:
-            response = await call_next(request)
-
-            headers_duration = time.monotonic() - stage_start
-
-            if hasattr(response, "headers"):
-                _strip_upstream_account_headers(response.headers)
-                response.headers["x-routstr-request-id"] = request_id
+        async def send_with_headers(message: Message) -> None:
+            nonlocal status_code, headers_duration
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                headers_duration = time.monotonic() - stage_start
+                headers = MutableHeaders(scope=message)
+                _strip_upstream_account_headers(headers)
+                headers["x-routstr-request-id"] = request_id
                 # Headers are already on the wire before a streamed body ends,
                 # so this can only ever be time-to-headers.
-                response.headers["x-routstr-duration-ms"] = str(
+                headers["x-routstr-duration-ms"] = str(
                     round(headers_duration * 1000, 2)
                 )
+            await send(message)
 
-            body_iterator = getattr(response, "body_iterator", None)
-            if body_iterator is None:
-                self._log_completion(
-                    request=request,
-                    request_id=request_id,
-                    path=path,
-                    status_code=response.status_code,
-                    duration=headers_duration,
-                    headers_duration=None,
-                    stage_start=stage_start,
-                    stage_marks=stage_marks,
-                    incoming_logged=should_log,
-                )
-                return response
-
-            # A StreamingResponse is barely started here: most of the time a
-            # slow completion spends in the node is spent relaying its body, so
-            # the completion log has to wait for the iterator to drain.
-            response.body_iterator = self._timed_body(
-                body_iterator,
-                request=request,
-                request_id=request_id,
-                client_app=client_app,
-                path=path,
-                status_code=response.status_code,
-                stage_start=stage_start,
-                stage_marks=stage_marks,
-                headers_duration=headers_duration,
-                incoming_logged=should_log,
+        try:
+            await self.app(scope, receive, send_with_headers)
+        except (DownstreamTerminated, ClientDisconnect):
+            raise
+        except AnswerCut as cut:
+            error = cut.__cause__ or cut
+            logger.warning(
+                "An answer broke off",
+                extra={
+                    "request_id": request_id,
+                    "path": path,
+                    "error": str(error),
+                    "error_type": type(error).__name__,
+                    **_attribution(request),
+                },
+                exc_info=cut.node_fault,
             )
-
-            return response
-
+            raise
         except Exception as e:
             # Always log failures, even for skipped paths, so we don't lose errors.
-            duration = time.monotonic() - stage_start
             logger.error(
                 "Request failed",
                 extra={
                     "request_id": request_id,
                     "method": request.method,
                     "path": path,
-                    "duration_ms": round(duration * 1000, 2),
+                    "duration_ms": round((time.monotonic() - stage_start) * 1000, 2),
                     "error": str(e),
                     "error_type": type(e).__name__,
                     **_attribution(request),
@@ -373,7 +329,18 @@ class LoggingMiddleware(BaseHTTPMiddleware):
             )
             raise
         finally:
-            # Reset context
+            if status_code is not None:
+                self._log_completion(
+                    request=request,
+                    request_id=request_id,
+                    path=path,
+                    status_code=status_code,
+                    duration=time.monotonic() - stage_start,
+                    headers_duration=headers_duration,
+                    stage_start=stage_start,
+                    stage_marks=stage_marks,
+                    incoming_logged=should_log,
+                )
             request_id_context.reset(token)
             client_app_context.reset(client_app_token)
 

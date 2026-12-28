@@ -121,6 +121,19 @@ Outside the paid inference settlement failure above, node faults (unreachable
 mint, database failure, internal exception) answer `500` with **no**
 `X-Routstr-Error-Scope` header.
 
+### Broken streams
+
+A streamed answer keeps status `200` even when the provider fails halfway. The
+node then closes the connection without ending the response (no final chunk on
+HTTP/1.1, a stream reset on HTTP/2), so HTTP clients report an incomplete read.
+Treat what arrived as partial: it is billed, and a retry is a new paid request.
+
+- `/v1/messages` sends an `event: error` before the connection breaks.
+- An error event from the provider is passed on, and a stalled provider is
+  reported with `error.code = UPSTREAM_TIMEOUT`, before the connection breaks.
+- An answer whose last event arrived ends normally, even if the provider's
+  connection drops afterwards.
+
 ## Error Types
 
 ### Authentication Errors
