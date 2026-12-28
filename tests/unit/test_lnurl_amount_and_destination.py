@@ -11,6 +11,7 @@ import socket
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import ExitStack, asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -956,22 +957,35 @@ async def test_fee_payout_spaces_invoice_request_outside_the_wallet_lock() -> No
 async def _refund(
     cycle: _PayoutCycle,
     *coins: list[int],
-    expiries: list[float | None] | None = None,
+    start: list[int] | None = None,
+    lifetimes: list[float | None] | None = None,
+    lock_wait: float = 0,
     on_melt_quote: AsyncMock | None = None,
 ) -> int:
-    """Refund 1000 sat; ``coins`` is what each lock finds left in the wallet
-    and ``expiries`` the expiry of each melt quote."""
+    """Refund 1000 sat; the wallet holds ``start`` (one coin of 1000 by
+    default) when the refund begins and ``coins`` is what each lock then finds
+    left in it. Each melt quote lives as many seconds as ``lifetimes`` says
+    (None or 0 is its expiry: it does not expire), and each wait for the
+    wallet lock takes ``lock_wait`` seconds."""
     wallet, _ = _wallet()
-    found = iter([[1000], *coins])
-    expiry = iter(expiries or [])
+    found = iter([start or [1000], *coins])
+    lifetime = iter(lifetimes or [])
+    clock = [time.time()]
 
     def quote(invoice: str) -> MagicMock:
+        life = next(lifetime, None)
         return MagicMock(
             fee_reserve=1,
             quote=f"q{len(cycle.amounts)}",
             amount=int(cycle.amounts[-1]) / 1000,
-            expiry=next(expiry, None),
+            expiry=clock[0] + life if life else life,
         )
+
+    @asynccontextmanager
+    async def guard() -> AsyncIterator[None]:
+        clock[0] += lock_wait
+        async with cycle.guard():
+            yield
 
     def melt(**_: object) -> MagicMock:
         cycle.events.append("melt")
@@ -988,6 +1002,9 @@ async def _refund(
             ],
         }.items():
             stack.enter_context(patch(f"routstr.wallet.{name}", replacement))
+        stack.enter_context(patch("routstr.wallet.wallet_operation_guard", guard))
+        lnurl_time = SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic)
+        stack.enter_context(patch.object(lnurl_module, "time", lnurl_time))
         return await send_to_lnurl(
             1000, "sat", wallet.url, "user@ln.tld", on_melt_quote=on_melt_quote
         )
@@ -1038,7 +1055,8 @@ async def test_refund_asks_for_a_new_invoice_when_its_quote_expired_meanwhile() 
         [1000],
         [1000],
         [1000],
-        expiries=[time.time() + 1, None, 0],
+        lifetimes=[20, None, 0],
+        lock_wait=15,
         on_melt_quote=record_quote,
     )
 
@@ -1055,7 +1073,6 @@ async def test_refund_asks_for_a_new_invoice_when_its_quote_expired_meanwhile() 
 async def test_refund_gives_up_before_recording_quotes_that_keep_expiring() -> None:
     cycle = _PayoutCycle([200, 200, 200])
     record_quote = AsyncMock()
-    soon = time.time() + 1
 
     with pytest.raises(LNURLError, match="expired"):
         await _refund(
@@ -1063,12 +1080,116 @@ async def test_refund_gives_up_before_recording_quotes_that_keep_expiring() -> N
             [1000],
             [1000],
             [1000],
-            expiries=[soon, soon, soon],
+            lifetimes=[20, 20, 20],
+            lock_wait=15,
             on_melt_quote=record_quote,
         )
 
     refused = ["invoice", "lock", "unlock"]
     assert cycle.events == ["lock", "unlock", *refused, *refused, *refused]
+    record_quote.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_refund_melts_at_once_on_a_mint_whose_quotes_outlive_no_margin() -> None:
+    """Quotes of 4 seconds are meant for an immediate melt."""
+    cycle = _PayoutCycle([200, 200])
+
+    paid = await _refund(cycle, [1000], [1000], lifetimes=[4, 4])
+
+    assert paid == 999_000
+    assert cycle.events[-4:] == ["invoice", "lock", "melt", "unlock"]
+
+
+@pytest.mark.asyncio
+async def test_refund_requotes_a_short_quote_once_waiting_took_half_its_life() -> None:
+    cycle = _PayoutCycle([200, 200, 200])
+
+    with pytest.raises(LNURLError, match="expired"):
+        await _refund(cycle, [1000], [1000], [1000], lifetimes=[4, 4, 4], lock_wait=3)
+
+    assert "melt" not in cycle.events
+
+
+@pytest.mark.asyncio
+async def test_refund_pays_the_fees_coins_that_arrived_meanwhile_save() -> None:
+    # A hundred coins of 10 cost 10 in fees; one of 1000 arrives meanwhile.
+    cycle = _PayoutCycle([200, 200])
+    paid = await _refund(cycle, [1000], [1000], start=[10] * 100)
+
+    assert paid == 999_000
+    look = ["lock", "unlock"]
+    refused = ["invoice", "lock", "unlock"]
+    paying = ["invoice", "lock", "melt", "unlock"]
+    assert cycle.events == [*look, *refused, *paying]
+    assert cycle.amounts == ["990000", "999000"]
+    # As much as when that coin was there from the start.
+    assert paid == await _refund(_PayoutCycle([200, 200]), [1000], [1000])
+
+
+@pytest.mark.asyncio
+async def test_refund_follows_coins_that_cost_more_then_less_in_fees() -> None:
+    cycle = _PayoutCycle([200, 200, 200])
+
+    paid = await _refund(cycle, [10] * 100, [1000], [1000])
+
+    assert paid == 999_000
+    assert cycle.amounts == ["1000000", "989000", "999000"]
+    assert cycle.events.count("melt") == 1
+
+
+@pytest.mark.asyncio
+async def test_refund_gets_back_all_that_dearer_coins_took_off_the_invoice() -> None:
+    # Coins of 2 cost 52 in fees for an invoice of 1000, but 49 for the 947 left.
+    cycle = _PayoutCycle([200, 200, 200])
+
+    paid = await _refund(cycle, [2] * 600, [1000], [1000])
+
+    assert paid == 999_000
+    assert cycle.amounts == ["1000000", "947000", "999000"]
+
+
+@pytest.mark.asyncio
+async def test_refund_asks_no_new_invoice_for_less_than_the_fee_reserve() -> None:
+    # Ten coins of 100 cost 1 in fees, as much as the reserve.
+    cycle = _PayoutCycle([200, 200])
+
+    paid = await _refund(cycle, [100] * 10, [1000], start=[100] * 10)
+
+    assert paid == 998_000
+    assert cycle.amounts == ["999000", "998000"]
+
+
+@pytest.mark.asyncio
+async def test_refund_pays_when_the_node_clock_runs_ahead_of_the_mint() -> None:
+    cycle = _PayoutCycle([200, 200])
+
+    paid = await _refund(cycle, [1000], [1000], lifetimes=[-30, -30])
+
+    assert paid == 999_000
+
+
+@pytest.mark.asyncio
+async def test_refund_fails_rather_than_underpay_when_coins_keep_changing() -> None:
+    cycle = _PayoutCycle([200] * 5)
+    record_quote = AsyncMock()
+    cheap, dear = [1000], [10] * 100
+
+    with pytest.raises(LNURLError, match="kept changing"):
+        await _refund(
+            cycle,
+            cheap,
+            dear,
+            cheap,
+            dear,
+            cheap,
+            start=dear,
+            on_melt_quote=record_quote,
+        )
+
+    refused = ["invoice", "lock", "unlock"]
+    assert cycle.events == ["lock", "unlock", *refused * 5]
+    assert cycle.amounts == ["990000", "999000", "989000", "999000", "989000"]
     record_quote.assert_not_awaited()
 
 

@@ -16,7 +16,11 @@ from cashu.core.base import MeltQuote, MeltQuoteState
 from cashu.core.settings import settings as cashu_settings
 from cashu.wallet.wallet import Proof, Wallet
 
-from ..cashu_compat import install_cashu_httpx_shim, install_cashu_mint_compat
+from ..cashu_compat import (
+    install_cashu_httpx_shim,
+    install_cashu_melt_quote_expiry,
+    install_cashu_mint_compat,
+)
 from ..mint import (
     is_mint_rate_limited,
     run_mint_operation,
@@ -26,6 +30,7 @@ from ..mint import (
 # Installed at import so no mint call can run before the patches.
 install_cashu_httpx_shim()
 install_cashu_mint_compat()
+install_cashu_melt_quote_expiry()
 
 try:
     from bech32 import bech32_decode, convertbits  # type: ignore
@@ -97,6 +102,8 @@ _LAST_INVOICE_REQUEST: dict[str, float] = {}
 # A melt is not sent on a quote that expires sooner: the payment needs time.
 _MELT_QUOTE_EXPIRY_MARGIN_SECONDS = 10
 _MAX_EXPIRED_MELT_QUOTES = 3
+# New invoices asked for because coins that arrived meanwhile cost less in fees.
+_MAX_INVOICE_RAISES = 2
 
 # Last melt quote per mint as (amount, fee_reserve), to size the next invoice
 # so a payout normally needs a single invoice request.
@@ -393,6 +400,28 @@ def _select_melt_proofs(
     return None, max(1, required - min(selected_amount, gross_budget))
 
 
+def _melt_input_fees(
+    wallet: Wallet, proofs: list[Proof], *, quote_amount: int, fee_reserve: int
+) -> int:
+    """Input fees of the proofs ``_select_melt_proofs`` takes for a quote,
+    whatever the budget; of every input a melt may take if they fall short."""
+    # No covering selection can exceed the proofs' total.
+    selected, _ = _select_melt_proofs(
+        wallet,
+        proofs,
+        quote_amount=quote_amount,
+        fee_reserve=fee_reserve,
+        gross_budget=sum(proof.amount for proof in proofs),
+    )
+    if selected is None:
+        selected = [
+            proof
+            for proof in sorted(proofs, key=lambda item: item.amount, reverse=True)
+            if getattr(proof, "reserved", False) is not True
+        ][: cashu_settings.mint_max_request_length]
+    return int(wallet.get_fees_for_proofs(selected)) if selected else 0
+
+
 def _estimate_payable_amount(
     wallet: Wallet, proofs: list[Proof], budget: int, *, scale_fee_reserve: bool
 ) -> int:
@@ -498,6 +527,9 @@ async def raw_send_to_lnurl(
 
     # Find the largest amount covered by the budget after reserve and input fees.
     expired_quotes = 0
+    raises = 0
+    # The proofs whose input fees sized the current invoice.
+    sized_with = proofs
     for _ in range(8):
         if final_amount < lnurl_data["min_sendable"]:
             raise LNURLError("Cashu melt fees leave no payable LNURL amount")
@@ -531,10 +563,12 @@ async def raw_send_to_lnurl(
                 int(melt_quote_resp.fee_reserve),
             )
 
+        quoted_at = time.time()
+
         async with lock_proofs() if lock_proofs else nullcontext(proofs) as available:
             # Waiting for the lock can outlast the quote. Ask for a new invoice
             # rather than record a quote whose melt would leave the outcome open.
-            if lock_proofs and _melt_quote_expires_soon(melt_quote_resp):
+            if lock_proofs and _melt_quote_expires_soon(melt_quote_resp, quoted_at):
                 expired_quotes += 1
                 if expired_quotes >= _MAX_EXPIRED_MELT_QUOTES:
                     raise LNURLError("Melt quotes expired while waiting for the wallet")
@@ -546,6 +580,30 @@ async def raw_send_to_lnurl(
                 fee_reserve=int(melt_quote_resp.fee_reserve),
                 gross_budget=amount,
             )
+            if selected_proofs is not None and lock_proofs:
+                fee_reserve = int(melt_quote_resp.fee_reserve)
+                input_fees = int(wallet.get_fees_for_proofs(selected_proofs))
+                sized_fees = _melt_input_fees(
+                    wallet,
+                    sized_with,
+                    quote_amount=quoted_amount,
+                    fee_reserve=fee_reserve,
+                )
+                unpaid = amount - (quoted_amount + fee_reserve + input_fees)
+                # Coins that arrived since the invoice was sized can need fewer
+                # inputs; what they save in fees belongs to the user. No more
+                # than the reserve is not worth another request: address servers
+                # rate limit, and a refused request fails the refund.
+                if input_fees < sized_fees and unpaid > fee_reserve:
+                    # Failing restores the balance; paying would keep it short.
+                    if raises >= _MAX_INVOICE_RAISES:
+                        raise LNURLError(
+                            "Wallet coins kept changing while sizing the invoice"
+                        )
+                    raises += 1
+                    final_amount += unpaid * (1000 if unit == "sat" else 1)
+                    sized_with = available
+                    continue
             if selected_proofs is not None:
                 return await _pay_invoice(
                     wallet,
@@ -555,16 +613,22 @@ async def raw_send_to_lnurl(
                     final_amount,
                     on_melt_quote,
                 )
+        sized_with = available
         final_amount -= shortfall * (1000 if unit == "sat" else 1)
     raise LNURLError("Cashu melt fees exceed the requested gross amount")
 
 
-def _melt_quote_expires_soon(quote: MeltQuote) -> bool:
-    """An expiry of None or 0 means the quote does not expire."""
-    expiry = getattr(quote, "expiry", None)
-    if not isinstance(expiry, (int, float)) or expiry <= 0:
+def _melt_quote_expires_soon(quote: MeltQuote, quoted_at: float) -> bool:
+    """An expiry of None or 0 means the quote does not expire.
+
+    A mint whose quotes live shorter than the margin expects an immediate
+    melt; such a quote is refused once waiting has taken half its life. One
+    that had expired on arrival means the clocks disagree: it says nothing.
+    """
+    if not quote.expiry or quote.expiry <= quoted_at:
         return False
-    return expiry < time.time() + _MELT_QUOTE_EXPIRY_MARGIN_SECONDS
+    margin = min(_MELT_QUOTE_EXPIRY_MARGIN_SECONDS, (quote.expiry - quoted_at) / 2)
+    return quote.expiry - time.time() <= margin
 
 
 async def _pay_invoice(
