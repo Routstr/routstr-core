@@ -7,20 +7,24 @@ fallback's configured rate, carry the fallback's model id in the forwarded
 request body, and echo the fallback's model id to the client.
 """
 
+import base64
 import json
+from io import BytesIO
 from typing import Any, AsyncGenerator
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from fastapi.responses import JSONResponse
 from httpx import AsyncClient
+from PIL import Image
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from routstr.core.db import ReservationRelease
+from routstr.core.db import ApiKey, ReservationRelease
 from routstr.core.error_scope import ERROR_SCOPE_HEADER, ERROR_SCOPE_NODE
-from routstr.payment.models import Architecture, Model, Pricing
+from routstr.core.settings import settings
+from routstr.payment.models import Architecture, Model, Pricing, TopProvider
 from routstr.proxy import refresh_model_maps
 from routstr.upstream.base import BaseUpstreamProvider
 
@@ -1157,6 +1161,125 @@ async def _post_with_transport(
         response = await client.post(url, json=payload)
         content = await response.aread()
     return response, content
+
+
+@pytest.fixture
+async def vision_key(
+    authenticated_client: AsyncClient, integration_session: AsyncSession
+) -> AsyncGenerator[ApiKey, None]:
+    key_hash = authenticated_client._test_api_key.removeprefix("sk-")  # type: ignore[attr-defined]
+    key = await integration_session.get(ApiKey, key_hash)
+    assert key is not None
+    providers = []
+    for name, base_url, prompt, completion in (
+        ("gpt-4o", EXPENSIVE_BASE_URL, 0.005, 0.02),
+        ("gpt-4o-mini", CHEAP_BASE_URL, 0.0003, 0.0012),
+    ):
+        model = _make_model(name, prompt, completion)
+        model.architecture.input_modalities = ["text", "image"]
+        model.context_length = 128_000
+        model.top_provider = TopProvider(
+            context_length=128_000, max_completion_tokens=16_384
+        )
+        model.sats_pricing = Pricing(
+            prompt=prompt,
+            completion=completion,
+            max_prompt_cost=111_616 * prompt,
+            max_completion_cost=16_384 * completion,
+            max_cost=111_616 * prompt + 16_384 * completion,
+        )
+        model.pricing = Pricing(prompt=prompt * 0.0005, completion=completion * 0.0005)
+        providers.append(_StaticProvider(base_url, "test", 1.0, model))
+
+    with (
+        patch.object(settings, "fixed_pricing", False),
+        patch.object(settings, "min_request_msat", 1),
+        patch.object(settings, "tolerance_percentage", 0),
+    ):
+        async for _ in _install_providers(providers):
+            yield key
+
+
+def _low_detail_request(model: str, side: int, *, stream: bool) -> dict[str, Any]:
+    buffer = BytesIO()
+    Image.new("1", (side, side)).save(buffer, format="PNG")
+    url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+    image = {"type": "input_image", "image_url": url, "detail": "low"}
+    return {
+        "model": model,
+        "input": [{"role": "user", "content": [image]}],
+        "max_output_tokens": 16,
+        "stream": stream,
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_interrupted_responses_stream_bills_gpt_4o_low_detail_once(
+    authenticated_client: AsyncClient,
+    integration_session: AsyncSession,
+    vision_key: ApiKey,
+) -> None:
+    before = vision_key.balance
+    payload = _low_detail_request("gpt-4o", 2048, stream=True)
+    # The stream ends without response.completed or usage, forcing local settlement.
+    upstream = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n',
+        )
+    )
+    response, _ = await _post_with_transport(
+        authenticated_client, upstream, "/v1/responses", payload
+    )
+
+    assert response.status_code == 200
+    upstream.assert_awaited_once()
+    assert upstream.await_args is not None
+    assert json.loads(upstream.await_args.args[0].content)["input"] == payload["input"]
+    await integration_session.refresh(vision_key)
+    assert vision_key.reserved_balance == 0
+    record = (
+        await integration_session.exec(
+            select(ReservationRelease).where(
+                ReservationRelease.key_hash == vision_key.hashed_key
+            )
+        )
+    ).one()
+    assert record.status == "charged"
+    # 5 msat/input token and 20 msat/output token. Allow for the request envelope
+    # and the full output cap, but not a second low-detail image or original patches.
+    image_msats = 85 * 5
+    max_msats = image_msats + 64 * 5 + 16 * 20
+    charged_msats = before - vision_key.balance
+    assert image_msats <= charged_msats <= max_msats
+    assert charged_msats <= record.reserved_msats <= max_msats
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_responses_rejects_underfunded_gpt_4o_mini_low_detail_before_forwarding(
+    authenticated_client: AsyncClient,
+    integration_session: AsyncSession,
+    vision_key: ApiKey,
+) -> None:
+    # The image alone costs 2,833 * 0.3 = 849.9 msat, even at 256x256.
+    vision_key.balance = 500
+    await integration_session.commit()
+    upstream = AsyncMock(return_value=_successful_responses_api_response())
+    response, _ = await _post_with_transport(
+        authenticated_client,
+        upstream,
+        "/v1/responses",
+        _low_detail_request("gpt-4o-mini", 256, stream=False),
+    )
+
+    assert response.status_code == 402
+    upstream.assert_not_awaited()
+    await integration_session.refresh(vision_key)
+    assert vision_key.balance == 500
+    assert vision_key.reserved_balance == 0
 
 
 @pytest.mark.integration

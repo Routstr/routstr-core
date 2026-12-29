@@ -30,6 +30,7 @@ from ..payment.helpers import (
     estimate_prompt_tokens,
     estimate_tokens,
 )
+from ..payment.inline_images import inline_pictures
 from ..payment.models import Model
 
 logger = get_logger(__name__)
@@ -264,12 +265,17 @@ class MissingUsageEstimator:
             # litellm counts only messages, so {state, questions} would be ~0.
             self._input_tokens = _estimate_decision_input_tokens(self.body)
             return self._input_tokens
+        # LiteLLM's generic image counter uses 85 low-detail tokens even for
+        # 4o-mini. Use the same model-specific rules as the reservation.
+        if next(inline_pictures(self.body), None) is not None:
+            self._input_tokens = estimate_prompt_tokens(self.body, self.model_name)
+            return self._input_tokens
         try:
             self._input_tokens = _count_with_litellm(
                 self.model_name, self.body, include_legacy_prompt=True
             )
         except Exception as exc:
-            self._input_tokens = estimate_prompt_tokens(self.body)
+            self._input_tokens = estimate_prompt_tokens(self.body, self.model_name)
             logger.debug(
                 "litellm request token count failed; using local estimator",
                 extra={

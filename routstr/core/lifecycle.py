@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -39,6 +39,8 @@ answer_cut: ContextVar[bool] = ContextVar("answer_cut", default=False)
 class RequestLifetime:
     deadline: float = 0
     stopped: bool = False
+    # Streaming settlement may outlive the proxy's reservation context.
+    picture_sizes: dict[bytes, tuple[int, int] | None] = field(default_factory=dict)
 
 
 request_lifetime: ContextVar[RequestLifetime | None] = ContextVar(

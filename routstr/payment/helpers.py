@@ -1,10 +1,11 @@
 import asyncio
-import base64
+import hashlib
 import json
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from io import BytesIO
+from itertools import islice
 from typing import TYPE_CHECKING, Any, Iterator
 
 import httpx
@@ -24,6 +25,7 @@ from ..core.error_scope import (
 )
 from ..core.errors import build_payment_required_error
 from ..core.exceptions import UpstreamError
+from ..core.lifecycle import request_lifetime
 from ..core.redaction import redact_org_ids
 from ..core.settings import settings
 from ..net_guard import validated_fetch_target as _validated_fetch_target
@@ -34,6 +36,7 @@ from ..wallet import (
     is_trusted_source_mint,
 )
 from .image_pricing import image_reservation_msats
+from .inline_images import inline_pictures, picture_size
 from .responses_input import (
     FILE_ID_URL_PREFIX,
     count_input_images,
@@ -41,6 +44,7 @@ from .responses_input import (
     responses_input_to_messages,
 )
 from .usage_multipliers import pricing_dimensions, usage_multiplier
+from .vision_tokens import tile_tokens, vision_tokens
 
 if TYPE_CHECKING:
     from ..upstream.base import BaseUpstreamProvider
@@ -225,19 +229,27 @@ async def get_max_cost_for_model(
     return max(settings.min_request_msat, settings.fixed_cost_per_request * 1000)
 
 
+# Dimensions, requested detail and whether the picture was inline.
+_Image = tuple[tuple[int, int] | None, str, bool]
+
+
 class RequestBodyEstimateCache:
     """Request-local memoization for candidate-independent body estimates."""
 
     def __init__(self, body: dict) -> None:
         self._body = body
-        self._estimate_task: asyncio.Task[tuple[int, int]] | None = None
+        self._estimate_task: asyncio.Task[tuple[int, list[_Image]]] | None = None
 
-    async def get(self) -> tuple[int, int]:
+    async def get(self, model: str) -> tuple[int, int]:
         if self._estimate_task is None:
             self._estimate_task = asyncio.create_task(
                 _estimate_request_prompt_and_image_tokens(self._body)
             )
-        return await self._estimate_task
+        text, pictures = await self._estimate_task
+        images = sum(
+            _image_tokens(model, picture, reserve=True) for picture in pictures
+        )
+        return text + images, images
 
 
 _request_body_estimates: ContextVar[RequestBodyEstimateCache | None] = ContextVar(
@@ -341,7 +353,12 @@ async def calculate_discounted_max_cost(
     request_estimates = _request_body_estimates.get()
     if request_estimates is None:
         request_estimates = RequestBodyEstimateCache(body)
-    prompt_tokens, image_tokens = await request_estimates.get()
+    forwarded = getattr(model_obj, "forwarded_model_id", None) or getattr(
+        model_obj, "id", None
+    )
+    prompt_tokens, image_tokens = await request_estimates.get(
+        forwarded if isinstance(forwarded, str) else str(model)
+    )
     if image_tokens > 0:
         logger.debug(
             "Found images in request",
@@ -562,8 +579,7 @@ def _sum_string_chars(node: Any) -> int:
     Nothing is excluded. Keys count because JSON-schema property names are
     forwarded to the provider, and no exclusion rule can be trusted here: every
     part of the body is caller-controlled, so any carve-out (by key name or by
-    value shape) is a place to hide prompt weight for free. Inline image data is
-    therefore counted as text too, which only makes the discount smaller.
+    value shape) is a place to hide prompt weight for free.
     """
     if isinstance(node, str):
         return len(node)
@@ -584,38 +600,82 @@ def _count_prompt_token_ids(node: Any) -> int:
     return 0
 
 
-def estimate_prompt_tokens(body: dict) -> int:
-    """Conservatively estimate prompt tokens for the whole provider-bound body.
+_MAX_MEASURED_PICTURES = 1000
 
-    Every string counts, as do token IDs in legacy ``prompt`` and embeddings
-    ``input`` arrays, so no forwarded field can hide prompt weight and shrink
-    its reservation.
-    """
-    return (
-        _sum_string_chars(body) // 3
-        + _count_prompt_token_ids(body.get("prompt"))
-        + _count_prompt_token_ids(body.get("input"))
+
+def _measure_prompt(body: dict) -> tuple[int, list[_Image], int]:
+    """Keep every string in the text estimate except a measured inline picture."""
+    chars = _sum_string_chars(body)
+    pictures: list[_Image] = []
+    lifetime = request_lifetime.get()
+    sizes = lifetime.picture_sizes if lifetime else {}
+    for data, detail in islice(inline_pictures(body), _MAX_MEASURED_PICTURES):
+        # Avoid keeping another copy of a large request alive during streaming.
+        if not data.isascii():
+            continue
+        key = hashlib.sha256(data.encode()).digest()
+        if key not in sizes:
+            if len(sizes) >= _MAX_MEASURED_PICTURES:
+                continue
+            sizes[key] = picture_size(data)
+        size = sizes[key]
+        if size is not None:
+            chars -= len(data)
+            pictures.append((size, detail, True))
+    ids = _count_prompt_token_ids(body.get("prompt")) + _count_prompt_token_ids(
+        body.get("input")
+    )
+    return chars // 3 + ids, pictures, _MAX_MEASURED_PICTURES - len(sizes)
+
+
+def _image_tokens(model: str, picture: _Image, *, reserve: bool) -> int:
+    size, detail, inline = picture
+    known = vision_tokens(model, size, detail)
+    if known is not None:
+        return known
+    if size is None:
+        return _worst_case_image_tokens(detail)
+    if not inline:
+        return _calculate_image_tokens(*size, detail)
+    # Keep the existing cross-provider allowance only for unknown model holds.
+    patches = _calculate_original_image_tokens(*size)
+    if reserve and detail != "original":
+        patches += _calculate_image_tokens(*size, detail)
+    return patches
+
+
+def estimate_prompt_tokens(body: dict, model: str | None = None) -> int:
+    """Estimate usage without the extra allowance used for authorization."""
+    text, pictures, _ = _measure_prompt(body)
+    name = model or str(body.get("model", ""))
+    return text + sum(
+        _image_tokens(name, picture, reserve=False) for picture in pictures
     )
 
 
-async def _estimate_request_prompt_and_image_tokens(body: dict) -> tuple[int, int]:
-    """Return candidate-independent prompt and image token estimates."""
-    prompt_tokens = estimate_prompt_tokens(body)
-    image_tokens = 0
-
+async def _estimate_request_prompt_and_image_tokens(
+    body: dict,
+) -> tuple[int, list[_Image]]:
+    """Measure once, then price separately for each candidate upstream."""
+    text, pictures, remaining = _measure_prompt(body)
     messages = body.get("messages")
-    if isinstance(messages, list):
-        image_tokens += await estimate_image_tokens_in_messages(messages)
-
+    remote_messages = list(messages) if isinstance(messages, list) else []
     input_data = body.get("input")
     if isinstance(input_data, list):
         converted = responses_input_to_messages(input_data)
         if converted is None:
-            image_tokens += count_input_images(input_data) * _MAX_ORIGINAL_IMAGE_TOKENS
+            pictures.extend(
+                [(None, "original", False)]
+                * count_input_images(input_data, include_inline=False)
+            )
         else:
-            image_tokens += await estimate_image_tokens_in_messages(converted)
-
-    return prompt_tokens + image_tokens, image_tokens
+            remote_messages.extend(converted)
+    pictures.extend(
+        await _message_images(
+            remote_messages, include_inline=False, remaining=remaining
+        )
+    )
+    return text, pictures
 
 
 IMAGE_FETCH_TIMEOUT_SECONDS = 10.0
@@ -700,35 +760,9 @@ def _calculate_image_tokens(width: int, height: int, detail: str = "auto") -> in
     For high detail/auto: 85 base tokens + 170 tokens per 512px tile
     For original detail: patch-based pricing at the original resolution
     """
-    if detail == "low":
-        return 85
-
     if detail == "original":
         return _calculate_original_image_tokens(width, height)
-
-    if width > 2048 or height > 2048:
-        aspect_ratio = width / height
-        if width > height:
-            width = 2048
-            height = int(width / aspect_ratio)
-        else:
-            height = 2048
-            width = int(height * aspect_ratio)
-
-    if width > 768 or height > 768:
-        aspect_ratio = width / height
-        if width > height:
-            width = 768
-            height = int(width / aspect_ratio)
-        else:
-            height = 768
-            width = int(height * aspect_ratio)
-
-    tiles_width = (width + 511) // 512
-    tiles_height = (height + 511) // 512
-    num_tiles = tiles_width * tiles_height
-
-    return 85 + (170 * num_tiles)
+    return tile_tokens(width, height, detail, 85, 170)
 
 
 async def estimate_image_tokens_in_messages(messages: list) -> int:
@@ -736,7 +770,14 @@ async def estimate_image_tokens_in_messages(messages: list) -> int:
 
     Supports both base64 encoded images and image URLs.
     """
-    total_image_tokens = 0
+    pictures = await _message_images(messages, include_inline=True)
+    return sum(_image_tokens("", picture, reserve=True) for picture in pictures)
+
+
+async def _message_images(
+    messages: list, *, include_inline: bool, remaining: int = _MAX_MEASURED_PICTURES
+) -> list[_Image]:
+    pictures: list[_Image] = []
     fetches = 0
 
     for message in messages:
@@ -776,27 +817,34 @@ async def estimate_image_tokens_in_messages(messages: list) -> int:
             else:
                 continue
 
-            if not url:
+            if not isinstance(url, str) or not url:
                 continue
 
-            if url.startswith("data:image/"):
-                total_image_tokens += _data_url_image_tokens(url, detail)
-            elif url.startswith(FILE_ID_URL_PREFIX):
-                total_image_tokens += _worst_case_image_tokens(detail)
-            elif fetches >= IMAGE_FETCH_MAX_PER_REQUEST:
-                logger.warning(
-                    "Skipping image URL fetch above per-request limit",
-                    extra={"url": url[:100], "limit": IMAGE_FETCH_MAX_PER_REQUEST},
-                )
-                total_image_tokens += _worst_case_image_tokens(detail)
-            else:
+            size = None
+            if url.startswith("data:"):
+                if not include_inline:
+                    continue
+                if remaining > 0:
+                    remaining -= 1
+                    size = picture_size(url)
+            elif (
+                remaining > 0
+                and not url.startswith(FILE_ID_URL_PREFIX)
+                and fetches < IMAGE_FETCH_MAX_PER_REQUEST
+            ):
                 fetches += 1
-                image_bytes_or_none = await _fetch_image_from_url(url)
-                total_image_tokens += _image_bytes_tokens(
-                    image_bytes_or_none, detail, source=url[:100]
-                )
-
-    return total_image_tokens
+                raw = await _fetch_image_from_url(url)
+                if raw:
+                    remaining -= 1
+                    try:
+                        with Image.open(BytesIO(raw)) as image:
+                            size = image.size
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to read image dimensions", extra={"error": str(exc)}
+                        )
+            pictures.append((size, detail, False))
+    return pictures
 
 
 def _worst_case_image_tokens(detail: str) -> int:
@@ -804,41 +852,6 @@ def _worst_case_image_tokens(detail: str) -> int:
     if detail == "original":
         return _MAX_ORIGINAL_IMAGE_TOKENS
     return _calculate_image_tokens(2048, 2048, detail)
-
-
-def _data_url_image_tokens(url: str, detail: str) -> int:
-    try:
-        _, base64_data = url.split(",", 1)
-        image_bytes = base64.b64decode(base64_data, validate=True)
-    except Exception as e:
-        logger.warning("Failed to decode base64 image", extra={"error": str(e)})
-        return _worst_case_image_tokens(detail)
-    return _image_bytes_tokens(image_bytes, detail, source="data-url")
-
-
-def _image_bytes_tokens(image_bytes: bytes | None, detail: str, source: str) -> int:
-    if not image_bytes:
-        return _worst_case_image_tokens(detail)
-    try:
-        width, height = Image.open(BytesIO(image_bytes)).size
-    except Exception as e:
-        logger.warning(
-            "Failed to read image dimensions",
-            extra={"error": str(e), "source": source},
-        )
-        return _worst_case_image_tokens(detail)
-    tokens = _calculate_image_tokens(width, height, detail)
-    logger.debug(
-        "Calculated image tokens",
-        extra={
-            "source": source,
-            "width": width,
-            "height": height,
-            "detail": detail,
-            "tokens": tokens,
-        },
-    )
-    return tokens
 
 
 def create_error_response(

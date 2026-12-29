@@ -47,12 +47,19 @@ def input_image_part_to_image_url(part: dict[str, Any]) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": url, "detail": detail}}
 
 
-def count_input_images(input_data: Any) -> int:
+def count_input_images(input_data: Any, *, include_inline: bool = True) -> int:
     if isinstance(input_data, dict):
-        own = 1 if input_data.get("type") == "input_image" else 0
-        return own + count_input_images(input_data.get("content"))
+        if input_data.get("type") == "input_image":
+            url, _ = _flatten_input_image(input_data)
+            return int(include_inline or not url.startswith("data:"))
+        return count_input_images(
+            input_data.get("content"), include_inline=include_inline
+        )
     if isinstance(input_data, list):
-        return sum(count_input_images(item) for item in input_data)
+        return sum(
+            count_input_images(item, include_inline=include_inline)
+            for item in input_data
+        )
     return 0
 
 

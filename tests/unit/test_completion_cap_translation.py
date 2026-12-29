@@ -122,7 +122,7 @@ async def _hold(
         patch.object(settings, "min_request_msat", 1),
         patch(
             "routstr.payment.helpers._estimate_request_prompt_and_image_tokens",
-            return_value=(prompt_tokens, 0),
+            return_value=(prompt_tokens, []),
         ),
     ):
         envelope = await get_max_cost_for_model(model.id, None, model)  # type: ignore[arg-type]
