@@ -313,11 +313,13 @@ Notes on reachability (verified against the upstream classes):
   limit as the formula above multiplied by `tolerance_percentage`.
 - `completion_delta_msats` is the same computation for the largest of
   `max_tokens`, `max_completion_tokens`, and `max_output_tokens` against
-  `max_completion_allowed_sats`. On a model without an output limit, and when
-  `max_completion_tokens` is credited because the node sends it upstream as
-  `max_tokens`, the delta is limited so the hold still covers the estimated
-  prompt (without an output limit at most the whole context) plus the capped
-  completion.
+  `max_completion_allowed_sats`. Without a published output limit, the two
+  discounts share one context. For an enforced cap, the node trims the
+  completion discount first and then the prompt discount to cover the estimated
+  prompt (at most the whole context) plus the requested answer, up to the
+  tolerance-adjusted model maximum. With a published output limit, only the
+  completion discount is trimmed, and only when the node translates
+  `max_completion_tokens` to `max_tokens`.
 - Final `required_msats = max(min_request_msat, adjusted)`.
 
 When `settings.fixed_pricing` is on, `calculate_discounted_max_cost()` returns
