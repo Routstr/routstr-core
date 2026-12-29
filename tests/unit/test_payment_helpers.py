@@ -3,6 +3,8 @@ import os
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
 # Set required env vars before importing
 os.environ["UPSTREAM_BASE_URL"] = "http://test"
 os.environ["UPSTREAM_API_KEY"] = "test"
@@ -189,18 +191,23 @@ def test_estimate_prompt_tokens_counts_every_string_in_the_body() -> None:
     assert estimate_prompt_tokens({"prompt": [[1, 2], [3, 4, 5]]}) >= 5
 
 
-def test_a_picture_counts_by_its_pixels_only_where_a_model_sees_it() -> None:
+@pytest.fixture
+def picture_url() -> str:
     import base64
     from io import BytesIO
 
     from PIL import Image
 
-    from routstr.payment.helpers import estimate_prompt_tokens
-
     buffer = BytesIO()
     Image.effect_noise((256, 256), 90).save(buffer, format="PNG")
-    data = base64.b64encode(buffer.getvalue()).decode()
-    url = f"data:image/png;base64,{data}"
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_a_picture_counts_by_its_pixels(picture_url: str) -> None:
+    from routstr.payment.helpers import estimate_prompt_tokens
+
+    url = picture_url
+    data = url.split(",")[1]
     chat = {"type": "image_url", "image_url": {"url": url}}
     responses = {"type": "input_image", "image_url": url}
     source = {"type": "base64", "media_type": "image/png", "data": data}
@@ -225,12 +232,23 @@ def test_a_picture_counts_by_its_pixels_only_where_a_model_sees_it() -> None:
         # 8x8 patches of 32px, 1.2 tokens each, and a few words around it.
         assert 77 <= estimate_prompt_tokens(body) < 150, body.keys()
 
+
+def test_picture_data_outside_image_parts_counts_as_text(picture_url: str) -> None:
+    from routstr.payment.helpers import estimate_prompt_tokens
+
+    url = picture_url
+    data = url.split(",")[1]
+    chat = {"type": "image_url", "image_url": {"url": url}}
+    responses = {"type": "input_image", "image_url": url}
+    source = {"type": "base64", "media_type": "image/png", "data": data}
+    messages = {"type": "image", "source": source}
     broken = {"type": "image_url", "image_url": {"url": url.replace("iVBOR", "word/")}}
     call = {"type": "tool_use", "name": "f", "input": {"content": [messages]}}
     text = {**messages, "source": {**source, "media_type": "text/plain"}}
     text_url = {**responses, "image_url": url.replace("image/png", "text/plain")}
     for hidden in (
         {"tools": [messages]},
+        {"input": [{"type": "function_call", "output": [responses]}]},
         {"system": [messages]},
         {"messages": [{"role": "user", "content": [{"type": "text", "text": url}]}]},
         {"messages": [{"role": "user", "content": [{**chat, "text": url}]}]},
@@ -415,6 +433,92 @@ async def test_discount_cannot_be_dodged_by_hiding_prompt_in_tools() -> None:
             assert cost > 1000, where
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail,full,mini", [("low", 85, 2833), ("high", 255, 8500)])
+async def test_inline_image_hold_and_missing_usage_use_serving_model(
+    picture_url: str, detail: str, full: int, mini: int
+) -> None:
+    import json
+
+    from routstr.payment.helpers import (
+        RequestBodyEstimateCache,
+        calculate_discounted_max_cost,
+        use_request_body_estimates,
+    )
+    from routstr.payment.models import Pricing
+    from routstr.upstream.count_tokens import MissingUsageEstimator
+
+    body = {"model": "alias", "input": _responses_image(picture_url, detail)}
+    pricing = Pricing(prompt=0.001, completion=0, max_prompt_cost=100.0)
+    with (
+        use_request_body_estimates(RequestBodyEstimateCache(body)),
+        patch.object(settings, "tolerance_percentage", 0),
+        patch.object(settings, "fixed_pricing", False),
+        patch.object(settings, "min_request_msat", 1),
+    ):
+        for name, tokens in (("gpt-4o", full), ("openai/gpt-4o-mini-2024-07-18", mini)):
+            model = Mock(
+                forwarded_model_id=name,
+                sats_pricing=pricing,
+                top_provider=None,
+                context_length=None,
+            )
+            trail: dict[str, Any] = {"discounts": {}}
+            hold = await calculate_discounted_max_cost(
+                100_000, body, model, pricing_trail=trail
+            )
+            assert trail["discounts"]["image_tokens_estimated"] == tokens
+            assert tokens <= hold < tokens + 50
+            estimate = MissingUsageEstimator(json.dumps(body).encode(), model)
+            assert estimate.response_data()["usage"]["input_tokens"] == pytest.approx(
+                hold, abs=1
+            )
+
+
+def test_missing_chat_usage_counts_mini_image_at_its_own_rate(picture_url: str) -> None:
+    import json
+
+    from routstr.upstream.count_tokens import MissingUsageEstimator
+
+    part = {"type": "image_url", "image_url": {"url": picture_url, "detail": "low"}}
+    body = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": [part]}]}
+    estimator = MissingUsageEstimator(json.dumps(body).encode(), None)
+    assert 2833 <= estimator.response_data()["usage"]["input_tokens"] < 2883
+
+
+@pytest.mark.asyncio
+async def test_responses_fallback_counts_inline_image_once(picture_url: str) -> None:
+    from routstr.payment.helpers import RequestBodyEstimateCache
+
+    body = {
+        "input": _responses_image(picture_url)
+        + _responses_image("https://x.test/i.jpg")
+    }
+    with patch(
+        "routstr.payment.helpers.responses_input_to_messages", return_value=None
+    ):
+        _, images = await RequestBodyEstimateCache(body).get("gpt-5.4")
+    assert images == 77 + 36_000
+
+
+@pytest.mark.asyncio
+async def test_inline_measurement_limit_counts_remaining_data_as_text(
+    picture_url: str,
+) -> None:
+    from routstr.payment.helpers import RequestBodyEstimateCache
+
+    part = {
+        "type": "image_url",
+        "image_url": {"url": picture_url, "detail": "original"},
+    }
+    body = {"messages": [{"role": "user", "content": [part, part]}]}
+    with patch("routstr.payment.helpers._MAX_MEASURED_PICTURES", 1):
+        total, images = await RequestBodyEstimateCache(body).get("gpt-5.4")
+    assert images == 77
+    assert len(picture_url) // 3 < total < len(picture_url) // 3 + 150
+
+
+@pytest.mark.asyncio
 async def test_discounted_max_cost_counts_responses_input_images() -> None:
     import base64
     from io import BytesIO
@@ -468,9 +572,8 @@ async def test_discounted_max_cost_counts_responses_input_images() -> None:
             100_000, with_image, model_obj
         )
 
-    # The 512x512 high-detail image (85 + 170 = 255 tokens) is billed as prompt
-    # weight, so it reserves strictly more than the identical text-only body.
-    assert cost_with_image > cost_no_image
+    # 256 patches plus the normal-detail tile allowance and part metadata.
+    assert 308 + 255 <= cost_with_image - cost_no_image < 308 + 255 + 50
 
 
 def _responses_image(url: str, detail: str | None = "original") -> list[dict[str, Any]]:

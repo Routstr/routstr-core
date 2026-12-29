@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.token_counter import calculate_img_tokens
 from ..core import get_logger
 from ..payment.helpers import (
     _count_prompt_token_ids,
+    _inline_pictures,
     estimate_prompt_tokens,
     estimate_tokens,
 )
@@ -264,12 +265,18 @@ class MissingUsageEstimator:
             # litellm counts only messages, so {state, questions} would be ~0.
             self._input_tokens = _estimate_decision_input_tokens(self.body)
             return self._input_tokens
+        # LiteLLM counts mini's low-detail chat images at 85 rather than 2,833.
+        if self.model_name.rsplit("/", 1)[-1].startswith("gpt-4o-mini") and any(
+            _inline_pictures(self.body.get("messages"))
+        ):
+            self._input_tokens = estimate_prompt_tokens(self.body, self.model_name)
+            return self._input_tokens
         try:
             self._input_tokens = _count_with_litellm(
                 self.model_name, self.body, include_legacy_prompt=True
             )
         except Exception as exc:
-            self._input_tokens = estimate_prompt_tokens(self.body)
+            self._input_tokens = estimate_prompt_tokens(self.body, self.model_name)
             logger.debug(
                 "litellm request token count failed; using local estimator",
                 extra={

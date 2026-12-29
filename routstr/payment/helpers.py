@@ -226,19 +226,24 @@ async def get_max_cost_for_model(
     return max(settings.min_request_msat, settings.fixed_cost_per_request * 1000)
 
 
+_Picture = tuple[int, int, str]  # width, height, detail
+
+
 class RequestBodyEstimateCache:
-    """Request-local memoization for candidate-independent body estimates."""
+    """Share image reads across candidates, not their model-specific prices."""
 
     def __init__(self, body: dict) -> None:
         self._body = body
-        self._estimate_task: asyncio.Task[tuple[int, int]] | None = None
+        self._estimate_task: asyncio.Task[tuple[int, int, list[_Picture]]] | None = None
 
-    async def get(self) -> tuple[int, int]:
+    async def get(self, model: str) -> tuple[int, int]:
         if self._estimate_task is None:
             self._estimate_task = asyncio.create_task(
                 _estimate_request_prompt_and_image_tokens(self._body)
             )
-        return await self._estimate_task
+        text, images, pictures = await self._estimate_task
+        images += sum(_picture_tokens(pic, model, reserve=True) for pic in pictures)
+        return text + images, images
 
 
 _request_body_estimates: ContextVar[RequestBodyEstimateCache | None] = ContextVar(
@@ -336,13 +341,15 @@ async def calculate_discounted_max_cost(
 
     adjusted = max_cost_for_model
 
-    # Prompt and image estimates depend only on the provider-bound request body.
-    # Candidate pricing remains below, but remote image fetches must share the
-    # proxy request's single fetch budget rather than restarting per candidate.
     request_estimates = _request_body_estimates.get()
     if request_estimates is None:
         request_estimates = RequestBodyEstimateCache(body)
-    prompt_tokens, image_tokens = await request_estimates.get()
+    serving_model = getattr(model_obj, "forwarded_model_id", None) or getattr(
+        model_obj, "id", None
+    )
+    prompt_tokens, image_tokens = await request_estimates.get(
+        serving_model if isinstance(serving_model, str) else model
+    )
     if image_tokens > 0:
         logger.debug(
             "Found images in request",
@@ -589,7 +596,7 @@ _PICTURE_PARTS = ("image_url", "input_image", "image", "computer_screenshot")
 _MAX_MEASURED_PICTURES = 1000
 
 
-def _inline_pictures(content: Any) -> Iterator[str]:
+def _inline_pictures(content: Any) -> Iterator[tuple[str, str]]:
     """Yield the picture data in chat, Messages and Responses content.
 
     Only from where providers read a picture, and only if it is declared as one.
@@ -599,73 +606,106 @@ def _inline_pictures(content: Any) -> Iterator[str]:
     for part in content if isinstance(content, list) else [content]:
         if not isinstance(part, dict):
             continue
-        if part.get("type") in _PICTURE_PARTS:
-            source = part.get("image_url") or part.get("source")
+        kind = part.get("type")
+        if kind in _PICTURE_PARTS:
+            source = part.get("source" if kind == "image" else "image_url")
+            detail = part.get("detail")
             if isinstance(source, dict):
-                data = source.get("url") or source.get("data")
-                declared = source.get("url") or source.get("media_type")
-            else:
-                data = declared = source
-            if isinstance(data, str) and str(declared).startswith(
-                ("data:image/", "image/")
-            ):
-                yield data
-        else:
+                detail = detail or source.get("detail")
+                if source.get("type") == "base64" and str(
+                    source.get("media_type")
+                ).startswith("image/"):
+                    data = source.get("data")
+                    if isinstance(data, str):
+                        yield data, "original"
+                    continue
+                source = source.get("url")
+            if isinstance(source, str) and source.startswith("data:image/"):
+                yield source, detail or "auto"
+        elif kind in ("message", "tool_result") or (kind is None and "role" in part):
             yield from _inline_pictures(part.get("content"))
+        elif kind in ("function_call_output", "computer_call_output"):
             yield from _inline_pictures(part.get("output"))
 
 
-def _picture_tokens(data: str) -> int:
-    """Tokens of a base64 picture at full size, or as text if it is no picture."""
-    try:
-        picture = Image.open(
-            BytesIO(base64.b64decode(data[data.find(",") + 1 :])),
-            formats=("PNG", "JPEG", "GIF", "WEBP"),
-        )
-        return _calculate_original_image_tokens(*picture.size)
-    except Exception:
-        return len(data) // 3
-
-
-def estimate_prompt_tokens(body: dict) -> int:
-    """Conservatively estimate prompt tokens for the whole provider-bound body.
-
-    Every string counts, as do token IDs in legacy ``prompt`` and embeddings
-    ``input`` arrays, so no forwarded field can hide prompt weight and shrink
-    its reservation. Only a picture counts by its pixels, not by its data.
-    """
-    pictures = chain(
+def _prompt_parts(body: dict) -> tuple[int, list[_Picture]]:
+    chars = _sum_string_chars(body)
+    pictures = []
+    inline = chain(
         _inline_pictures(body.get("messages")), _inline_pictures(body.get("input"))
     )
-    return (
-        _sum_string_chars(body) // 3
-        + sum(
-            _picture_tokens(data) - len(data) // 3
-            for data in islice(pictures, _MAX_MEASURED_PICTURES)
-        )
-        + _count_prompt_token_ids(body.get("prompt"))
-        + _count_prompt_token_ids(body.get("input"))
-    )
+    for data, detail in islice(inline, _MAX_MEASURED_PICTURES):
+        try:
+            raw = base64.b64decode(data[data.find(",") + 1 :], validate=True)
+            with Image.open(
+                BytesIO(raw), formats=("PNG", "JPEG", "GIF", "WEBP")
+            ) as picture:
+                pictures.append((*picture.size, detail))
+        except Exception:
+            continue  # Unreadable pictures retain their full text weight.
+        chars -= len(data)
+    tokens = chars // 3 + _count_prompt_token_ids(body.get("prompt"))
+    return tokens + _count_prompt_token_ids(body.get("input")), pictures
 
 
-async def _estimate_request_prompt_and_image_tokens(body: dict) -> tuple[int, int]:
-    """Return candidate-independent prompt and image token estimates."""
-    prompt_tokens = estimate_prompt_tokens(body)
+def _picture_tokens(pic: _Picture, model: str, *, reserve: bool = False) -> int:
+    width, height, detail = pic
+    if detail == "original":
+        return _calculate_original_image_tokens(width, height)
+    # OpenAI's tile-based models bill low detail at a fixed base, not by area.
+    name = model.rsplit("/", 1)[-1] if isinstance(model, str) else ""
+    if (
+        name == "gpt-4o"
+        or name.startswith("gpt-4o-")
+        or name == "gpt-4.1"
+        or name.startswith("gpt-4.1-20")
+    ):
+        base, tile = (2833, 5667) if name.startswith("gpt-4o-mini") else (85, 170)
+        if detail == "low":
+            return base
+        scale = min(1.0, 2048 / max(width, height), 768 / min(width, height))
+        columns = max(1, math.ceil(int(width * scale) / 512))
+        rows = max(1, math.ceil(int(height * scale) / 512))
+        return base + tile * columns * rows
+    tokens = _calculate_original_image_tokens(width, height)
+    # Keep the cross-provider tile allowance out of estimated settlement.
+    if reserve:
+        tokens += _calculate_image_tokens(width, height, detail)
+    return tokens
+
+
+def estimate_prompt_tokens(body: dict, model: str | None = None) -> int:
+    text, pictures = _prompt_parts(body)
+    name = model or body.get("model", "")
+    return text + sum(_picture_tokens(pic, name) for pic in pictures)
+
+
+async def _estimate_request_prompt_and_image_tokens(
+    body: dict,
+) -> tuple[int, int, list[_Picture]]:
+    prompt_tokens, pictures = _prompt_parts(body)
     image_tokens = 0
 
     messages = body.get("messages")
     if isinstance(messages, list):
-        image_tokens += await estimate_image_tokens_in_messages(messages)
+        image_tokens += await estimate_image_tokens_in_messages(
+            messages, include_inline=False
+        )
 
     input_data = body.get("input")
     if isinstance(input_data, list):
         converted = responses_input_to_messages(input_data)
         if converted is None:
-            image_tokens += count_input_images(input_data) * _MAX_ORIGINAL_IMAGE_TOKENS
+            image_tokens += (
+                count_input_images(input_data, include_inline=False)
+                * _MAX_ORIGINAL_IMAGE_TOKENS
+            )
         else:
-            image_tokens += await estimate_image_tokens_in_messages(converted)
+            image_tokens += await estimate_image_tokens_in_messages(
+                converted, include_inline=False
+            )
 
-    return prompt_tokens + image_tokens, image_tokens
+    return prompt_tokens, image_tokens, pictures
 
 
 IMAGE_FETCH_TIMEOUT_SECONDS = 10.0
@@ -781,7 +821,9 @@ def _calculate_image_tokens(width: int, height: int, detail: str = "auto") -> in
     return 85 + (170 * num_tiles)
 
 
-async def estimate_image_tokens_in_messages(messages: list) -> int:
+async def estimate_image_tokens_in_messages(
+    messages: list, *, include_inline: bool = True
+) -> int:
     """Estimate total tokens for all images in messages.
 
     Supports both base64 encoded images and image URLs.
@@ -830,7 +872,8 @@ async def estimate_image_tokens_in_messages(messages: list) -> int:
                 continue
 
             if url.startswith("data:image/"):
-                total_image_tokens += _data_url_image_tokens(url, detail)
+                if include_inline:
+                    total_image_tokens += _data_url_image_tokens(url, detail)
             elif url.startswith(FILE_ID_URL_PREFIX):
                 total_image_tokens += _worst_case_image_tokens(detail)
             elif fetches >= IMAGE_FETCH_MAX_PER_REQUEST:
