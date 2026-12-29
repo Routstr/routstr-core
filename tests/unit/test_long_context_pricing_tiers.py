@@ -426,7 +426,7 @@ async def test_reservation_ignores_tiers_and_matches_untiered_twin(
     }
     with patch(
         "routstr.payment.helpers._estimate_request_prompt_and_image_tokens",
-        return_value=(prompt_tokens, 0),
+        return_value=(prompt_tokens, []),
     ):
         tiered = await _reserve(model, body)
         untiered = await _reserve(twin, body)

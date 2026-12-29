@@ -1,7 +1,12 @@
+import base64
 import math
 import os
+from io import BytesIO
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from PIL import Image
 
 # Set required env vars before importing
 os.environ["UPSTREAM_BASE_URL"] = "http://test"
@@ -189,57 +194,103 @@ def test_estimate_prompt_tokens_counts_every_string_in_the_body() -> None:
     assert estimate_prompt_tokens({"prompt": [[1, 2], [3, 4, 5]]}) >= 5
 
 
-def test_a_picture_counts_by_its_pixels_only_where_a_model_sees_it() -> None:
-    import base64
-    from io import BytesIO
+def _png_data_url(width: int, height: int) -> str:
+    buffer = BytesIO()
+    Image.effect_noise((width, height), 90).save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
 
-    from PIL import Image
 
+@pytest.fixture
+def png_url() -> str:
+    return _png_data_url(512, 512)
+
+
+def _messages_image(url: str) -> dict[str, Any]:
+    return {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": url.split(",", 1)[1],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "patch_tokens"),
+    [(256, 256, 77), (513, 257, 184)],  # 8x8 and 17x9 patches, 1.2 tokens each.
+)
+def test_estimate_prompt_tokens_counts_visible_pictures_by_dimensions(
+    width: int, height: int, patch_tokens: int
+) -> None:
     from routstr.payment.helpers import estimate_prompt_tokens
 
-    buffer = BytesIO()
-    Image.effect_noise((256, 256), 90).save(buffer, format="PNG")
-    data = base64.b64encode(buffer.getvalue()).decode()
-    url = f"data:image/png;base64,{data}"
-    chat = {"type": "image_url", "image_url": {"url": url}}
-    responses = {"type": "input_image", "image_url": url}
-    source = {"type": "base64", "media_type": "image/png", "data": data}
-    messages = {"type": "image", "source": source}
+    url = _png_data_url(width, height)
+    chat = {"type": "image_url", "image_url": {"url": url, "detail": "low"}}
+    responses = {"type": "input_image", "image_url": url, "detail": "low"}
+    image = _messages_image(url)
     screenshot = {"type": "computer_screenshot", "image_url": url}
+    result = {"type": "tool_result", "content": [image]}
 
-    for body in (
-        {"messages": [{"role": "user", "content": [chat]}]},
-        {"input": [{"role": "user", "content": [responses]}]},
-        {"input": [{"type": "function_call_output", "output": [responses]}]},
-        {"input": [{"type": "computer_call_output", "output": screenshot}]},
-        {"messages": [{"role": "user", "content": [messages]}]},
-        {
+    # Without a known model, even low-detail images use the original patch count.
+    cases: dict[str, dict[str, Any]] = {
+        "chat": {"messages": [{"role": "user", "content": [chat]}]},
+        "responses": {"input": [{"role": "user", "content": [responses]}]},
+        "function": {
+            "input": [{"type": "function_call_output", "output": [responses]}]
+        },
+        "computer": {"input": [{"type": "computer_call_output", "output": screenshot}]},
+        "messages": {"messages": [{"role": "user", "content": [image]}]},
+        "tool result": {"messages": [{"role": "user", "content": [result]}]},
+    }
+    for label, body in cases.items():
+        assert patch_tokens <= estimate_prompt_tokens(body) < patch_tokens + 48, label
+
+
+def test_estimate_prompt_tokens_counts_hidden_picture_data_as_text(
+    png_url: str,
+) -> None:
+    from routstr.payment.helpers import estimate_prompt_tokens
+
+    image = _messages_image(png_url)
+    call = {"type": "tool_use", "name": "f", "input": {"content": [image]}}
+    chat = {"type": "image_url", "image_url": {"url": png_url, "detail": "low"}}
+    for label, body in {
+        "tools": {"tools": [image]},
+        "system": {"system": [image]},
+        "text": {
             "messages": [
-                {
-                    "role": "user",
-                    "content": [{"type": "tool_result", "content": [messages]}],
-                }
+                {"role": "user", "content": [{"type": "text", "text": png_url}]}
             ]
         },
-    ):
-        # 8x8 patches of 32px, 1.2 tokens each, and a few words around it.
-        assert 77 <= estimate_prompt_tokens(body) < 150, body.keys()
+        "extra text": {
+            "messages": [{"role": "user", "content": [{**chat, "text": png_url}]}]
+        },
+        "tool input": {"messages": [{"role": "assistant", "content": [call]}]},
+    }.items():
+        assert estimate_prompt_tokens(body) >= len(image["source"]["data"]) // 3, label
 
-    broken = {"type": "image_url", "image_url": {"url": url.replace("iVBOR", "word/")}}
-    call = {"type": "tool_use", "name": "f", "input": {"content": [messages]}}
-    text = {**messages, "source": {**source, "media_type": "text/plain"}}
-    text_url = {**responses, "image_url": url.replace("image/png", "text/plain")}
-    for hidden in (
-        {"tools": [messages]},
-        {"system": [messages]},
-        {"messages": [{"role": "user", "content": [{"type": "text", "text": url}]}]},
-        {"messages": [{"role": "user", "content": [{**chat, "text": url}]}]},
-        {"messages": [{"role": "user", "content": [broken]}]},
-        {"messages": [{"role": "assistant", "content": [call]}]},
-        {"messages": [{"role": "user", "content": [text]}]},
-        {"input": [{"role": "user", "content": [text_url]}]},
-    ):
-        assert estimate_prompt_tokens(hidden) >= len(data) // 3
+
+def test_estimate_prompt_tokens_counts_invalid_pictures_as_text(png_url: str) -> None:
+    from routstr.payment.helpers import estimate_prompt_tokens
+
+    broken = {
+        "type": "image_url",
+        "image_url": {"url": png_url.replace("iVBOR", "word/"), "detail": "low"},
+    }
+    image = _messages_image(png_url)
+    image["source"]["media_type"] = "text/plain"
+    text_url = {
+        "type": "input_image",
+        "image_url": png_url.replace("image/png", "text/plain"),
+        "detail": "low",
+    }
+    for label, body in {
+        "broken PNG": {"messages": [{"role": "user", "content": [broken]}]},
+        "text source": {"messages": [{"role": "user", "content": [image]}]},
+        "text URL": {"input": [{"role": "user", "content": [text_url]}]},
+    }.items():
+        assert estimate_prompt_tokens(body) >= len(image["source"]["data"]) // 3, label
 
 
 async def test_discount_counts_legacy_token_id_prompt() -> None:
@@ -415,46 +466,34 @@ async def test_discount_cannot_be_dodged_by_hiding_prompt_in_tools() -> None:
             assert cost > 1000, where
 
 
-async def test_discounted_max_cost_counts_responses_input_images() -> None:
-    import base64
-    from io import BytesIO
-
-    from PIL import Image
-
+@pytest.mark.parametrize(
+    ("model", "detail", "image_tokens"),
+    [
+        ("gpt-4o", "low", 85),
+        ("gpt-4o", "high", 85 + 170),
+        ("gpt-4o-mini", "low", 2833),
+        ("gpt-4o-mini", "high", 2833 + 5667),
+        # Only unknown-model holds keep a cross-provider allowance on top of
+        # the 16x16 original patches. Usage estimates still count patches alone.
+        ("test-model", "low", 308 + 85),
+    ],
+)
+async def test_discounted_max_cost_counts_responses_input_images(
+    png_url: str, model: str, detail: str, image_tokens: int
+) -> None:
     from routstr.payment.helpers import calculate_discounted_max_cost
+    from routstr.payment.models import Pricing
 
-    pricing = Mock()
-    pricing.prompt = 0.001
-    pricing.completion = 0.001
-    pricing.max_prompt_cost = 100.0
-    pricing.max_completion_cost = 0.0
-
-    model_obj = Mock()
-    model_obj.sats_pricing = pricing
-    model_obj.top_provider = None
-    model_obj.context_length = None
-
-    image = Image.new("RGB", (512, 512), "red")
-    buffer = BytesIO()
-    image.save(buffer, format="JPEG")
-    data_url = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
-
-    no_image = {
-        "model": "test-model",
-        "input": [{"role": "user", "content": "hi"}],
-    }
-    with_image = {
-        "model": "test-model",
-        "input": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "hi"},
-                    {"type": "input_image", "image_url": data_url, "detail": "high"},
-                ],
-            }
-        ],
-    }
+    model_obj = Mock(
+        id=model,
+        sats_pricing=Pricing(prompt=0.001, completion=0.001, max_prompt_cost=100.0),
+        top_provider=None,
+        context_length=None,
+    )
+    text = {"type": "input_text", "text": "hi"}
+    image = {"type": "input_image", "image_url": png_url, "detail": detail}
+    no_image = {"model": model, "input": [{"role": "user", "content": [text]}]}
+    with_image = {"model": model, "input": [{"role": "user", "content": [text, image]}]}
 
     with (
         patch.object(settings, "fixed_pricing", False),
@@ -462,15 +501,15 @@ async def test_discounted_max_cost_counts_responses_input_images() -> None:
         patch.object(settings, "min_request_msat", 1),
     ):
         cost_no_image = await calculate_discounted_max_cost(
-            100_000, no_image, model_obj
+            100_000, no_image, model_obj, path="/v1/responses"
         )
         cost_with_image = await calculate_discounted_max_cost(
-            100_000, with_image, model_obj
+            100_000, with_image, model_obj, path="/v1/responses"
         )
 
-    # The 512x512 high-detail image (85 + 170 = 255 tokens) is billed as prompt
-    # weight, so it reserves strictly more than the identical text-only body.
-    assert cost_with_image > cost_no_image
+    # At 1 msat/token, only image metadata and rounding can increase this delta.
+    # Known models must not also reserve for the image's original patches.
+    assert image_tokens <= cost_with_image - cost_no_image <= image_tokens + 16
 
 
 def _responses_image(url: str, detail: str | None = "original") -> list[dict[str, Any]]:
