@@ -16,17 +16,25 @@ global httpx behaviour is untouched, and the shim is a no-op on httpx<0.28.
 ``install_cashu_mint_compat`` separately bridges cashu 0.21 wallets to older
 mints (cdk-mintd 0.17, Nutshell <0.20.2); see its docstring.
 
+``install_cashu_melt_quote_expiry`` keeps the expiry the mint sends on a melt
+quote, which cashu 0.21 drops when converting the response.
+
 Removal: drop the httpx shim once cashu ships a release that passes ``proxy=``;
 drop the mint compat once every supported mint verifies the new NUT-20 message
 and sends ``method`` on quote responses (Nutshell >=0.20.2, and cdk-mintd
-releases past 0.17 that do both).
+releases past 0.17 that do both); drop the expiry fix once cashu's
+``MeltQuote.from_resp_wallet`` copies ``expiry``.
 """
 
 from typing import Any
 
 import httpx
 
-__all__ = ["install_cashu_httpx_shim", "install_cashu_mint_compat"]
+__all__ = [
+    "install_cashu_httpx_shim",
+    "install_cashu_melt_quote_expiry",
+    "install_cashu_mint_compat",
+]
 
 _ALL_SCHEMES = "all://"
 
@@ -165,3 +173,28 @@ def install_cashu_mint_compat() -> None:
 
     mint_with_legacy_nut20_fallback._routstr_legacy_nut20 = True  # type: ignore[attr-defined]
     v1_api.LedgerAPI.mint = mint_with_legacy_nut20_fallback  # type: ignore[method-assign]
+
+
+def install_cashu_melt_quote_expiry() -> None:
+    """Keep the mint's ``expiry`` on melt quotes cashu converts from responses.
+
+    cashu 0.21's ``MeltQuote.from_resp_wallet`` leaves it None, so a wallet
+    cannot tell that a quote it holds is about to expire. An expiry cashu
+    already set is kept. Safe to call repeatedly.
+    """
+    from cashu.core.base import MeltQuote
+
+    convert = MeltQuote.from_resp_wallet
+    if getattr(convert, "_routstr_keeps_expiry", False):
+        return
+
+    def from_resp_wallet(
+        cls: type[MeltQuote], melt_quote_resp: Any, *args: Any, **kwargs: Any
+    ) -> MeltQuote:
+        quote = convert.__func__(cls, melt_quote_resp, *args, **kwargs)  # type: ignore[attr-defined]
+        if quote.expiry is None:
+            quote.expiry = getattr(melt_quote_resp, "expiry", None)
+        return quote
+
+    from_resp_wallet._routstr_keeps_expiry = True  # type: ignore[attr-defined]
+    MeltQuote.from_resp_wallet = classmethod(from_resp_wallet)  # type: ignore[method-assign, assignment]

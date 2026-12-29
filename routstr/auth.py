@@ -35,6 +35,7 @@ from .payment.cost_calculation import (
     unpriced_cost,
 )
 from .payment.usage import UsageFieldPresence, usage_field_presence
+from .payment.x_cashu_settlement import await_to_completion
 from .redemption_cache import (
     TERMINAL_REDEMPTION_CODES,
     CachedRedemptionFailure,
@@ -1757,18 +1758,21 @@ async def adjust_payment_for_tokens(
     key_log_hash = key.hashed_key[:8] + "..."
     succeeded = False
     try:
-        result = await _adjust_payment_for_tokens(
-            key,
-            response_data,
-            session,
-            deducted_max_cost,
-            model_obj,
-            provider_fee,
-            reservation_snapshot,
-            terminal_outcome,
-            usage_presence,
-            terminal_usage,
-            precomputed_cost,
+        # A client may hang up while its answer is being billed.
+        result = await await_to_completion(
+            _adjust_payment_for_tokens(
+                key,
+                response_data,
+                session,
+                deducted_max_cost,
+                model_obj,
+                provider_fee,
+                reservation_snapshot,
+                terminal_outcome,
+                usage_presence,
+                terminal_usage,
+                precomputed_cost,
+            )
         )
         succeeded = True
         return result

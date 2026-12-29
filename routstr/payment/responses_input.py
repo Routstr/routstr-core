@@ -51,7 +51,7 @@ def count_input_images(input_data: Any, *, include_inline: bool = True) -> int:
     if isinstance(input_data, dict):
         if input_data.get("type") == "input_image":
             url, _ = _flatten_input_image(input_data)
-            return int(include_inline or not url.startswith("data:image/"))
+            return int(include_inline or not url.startswith("data:"))
         return count_input_images(
             input_data.get("content"), include_inline=include_inline
         )

@@ -126,7 +126,7 @@ async def test_sse_heartbeats_do_not_reset_idle_timeout(
 
     failures = MagicMock()
     stream = await open_guarded_stream(
-        _response(chunks()), "test", sse=True, on_idle_timeout=failures
+        _response(chunks()), "test", sse=True, on_failure=failures
     )
     assert [chunk async for chunk in stream] == [b'data: {"delta":"first"}\n\n']
     assert stream.timed_out is True

@@ -1642,7 +1642,8 @@ async def get_wallet(
     global _wallets, _wallet_last_load, _wallet_last_mint_load, _wallet_load_locks
     id = f"{mint_url}_{unit}"
     lock = _wallet_load_locks.setdefault(id, asyncio.Lock())
-    async with lock:
+    # A deposit may wait for this lock with the wallet lock in hand.
+    async with lock, fail_fast_mint_operations():
         if id not in _wallets:
             _wallets[id] = await Wallet.with_db(mint_url, db=".wallet", unit=unit)
 
@@ -2928,6 +2929,20 @@ async def send_to_lnurl(
         mint = await find_trusted_mint_with_funds(amount, unit, mint, force_reload=True)
         wallet = await get_wallet(mint, unit)
         available = get_proofs_per_mint_and_unit(wallet, mint, unit, not_reserved=True)
+
+    @asynccontextmanager
+    async def lock_proofs() -> AsyncGenerator[list[Proof], None]:
+        async with wallet_operation_guard():
+            await get_wallet(mint, unit, force_reload_proofs=True)
+            left = get_proofs_per_mint_and_unit(wallet, mint, unit, not_reserved=True)
+            # With less than the amount the user would be paid less. A melt
+            # takes at most mint_max_request_length inputs, largest first.
+            largest = sorted((proof.amount for proof in left), reverse=True)
+            if sum(largest[: cashu_settings.mint_max_request_length]) < amount:
+                raise NoSpendableMint(f"{mint} no longer has {amount} {unit}")
+            yield left
+
+    async with fail_fast_mint_operations():
         # Hand over unreserved proofs: raw_send_to_lnurl reserves only once the
         # destination, the invoice amount and the melt quote have all been
         # accepted, so a rejected refund cannot strand locked proofs.
@@ -2940,6 +2955,7 @@ async def send_to_lnurl(
             on_melt_quote=(
                 None if on_melt_quote is None else _quote_callback(on_melt_quote, mint)
             ),
+            lock_proofs=lock_proofs,
         )
 
 

@@ -25,6 +25,7 @@ from .core.db import (
 )
 from .core.logging import get_logger
 from .core.settings import settings
+from .mint import is_mint_rate_limited, mint_retry_after
 from .payment.lnurl import (
     LNURLError,
     MeltOutcomeAmbiguousError,
@@ -587,6 +588,18 @@ async def execute(
                 REFUND_LIQUIDITY_UNAVAILABLE,
                 503,
                 headers={"Retry-After": str(REFUND_LIQUIDITY_RETRY_AFTER_SECONDS)},
+            )
+        if is_mint_rate_limited(e):
+            retry_after = mint_retry_after(e)
+            raise HTTPException(
+                status_code=503,
+                detail="The mint or the Lightning address is rate limiting; "
+                "balance restored. Retry later.",
+                headers=(
+                    None
+                    if retry_after is None
+                    else {"Retry-After": str(max(1, retry_after))}
+                ),
             )
         if is_mint_connection_error(e):
             raise HTTPException(status_code=503, detail="Mint service unavailable")

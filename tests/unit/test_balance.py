@@ -859,13 +859,17 @@ async def test_apikey_refund_clean_failure_still_restores_balance() -> None:
 
     session = _refund_session(key)
 
+    async def resolve(address: str) -> None:
+        # That server may be slow: it is asked without a database connection.
+        session.commit.assert_awaited()
+
     with (
         patch(
             "routstr.refund.send_to_lnurl",
             AsyncMock(side_effect=RuntimeError("mint rejected melt")),
         ),
         patch("routstr.refund.release", AsyncMock()) as mock_restore,
-        patch("routstr.refund.get_lnurl_data", AsyncMock()),
+        patch("routstr.refund.get_lnurl_data", resolve),
     ):
         with pytest.raises(HTTPException):
             await refund_wallet_endpoint(
