@@ -26,6 +26,8 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, Callable, NamedTuple, cast
 
 import litellm
+from litellm.types.utils import LlmProviders
+from litellm.utils import ProviderConfigManager
 
 from ..core import get_logger
 from ..core.exceptions import UpstreamError
@@ -562,6 +564,23 @@ def upstream_error_from_exception(
     )
 
 
+def translates_web_search(provider_prefix: str, model: str) -> bool:
+    """Whether litellm forwards an Anthropic web-search tool on this route,
+    natively or as ``web_search_options``, rather than dropping it."""
+    if provider_prefix == "openai/":
+        return False
+    provider = provider_prefix.rstrip("/")
+    if provider in {p.value for p in LlmProviders} and (
+        ProviderConfigManager.get_provider_anthropic_messages_config(
+            model=model, provider=LlmProviders(provider)
+        )
+    ):
+        return True
+    supported = litellm.get_supported_openai_params(model, custom_llm_provider=provider)
+    # None means litellm does not know the provider, and then it drops nothing.
+    return supported is None or "web_search_options" in supported
+
+
 async def dispatch_anthropic_messages(
     *,
     request_body: bytes | None,
@@ -628,26 +647,33 @@ async def dispatch_anthropic_messages(
 
     # LiteLLM turns Anthropic's server-side web_search tool into the OpenAI
     # `web_search_options` parameter. Generic OpenAI-compatible chat endpoints
-    # (including those serving Claude through a proxy) may reject that field.
+    # (including those serving Claude through a proxy) may reject that field, and
+    # for some providers litellm drops it, so the model invents the results.
     # Only a provider with an explicit adaptation (e.g. Venice's model suffix)
     # can preserve search semantics; do not silently remove the tool and return
     # an answer that never searched. Native /v1/messages providers bypass this
     # dispatcher and receive the original tool unchanged.
     tools = body.get("tools")
-    if provider_prefix == "openai/" and isinstance(tools, list) and any(
-        isinstance(tool, dict)
-        and (
-            (
-                isinstance(tool.get("type"), str)
-                and tool["type"].startswith("web_search")
+    if (
+        isinstance(tools, list)
+        and any(
+            isinstance(tool, dict)
+            and (
+                (
+                    isinstance(tool.get("type"), str)
+                    and tool["type"].startswith("web_search")
+                )
+                or tool.get("name") == "web_search"
             )
-            or tool.get("name") == "web_search"
+            for tool in tools
         )
-        for tool in tools
+        and not translates_web_search(
+            provider_prefix, transform_model_name(model_obj.id)
+        )
     ):
         raise UpstreamError(
             "This upstream does not support Anthropic web search through "
-            "OpenAI-compatible /v1/messages translation",
+            "/v1/messages translation",
             status_code=400,
             code="UNSUPPORTED_WEB_SEARCH",
         )
