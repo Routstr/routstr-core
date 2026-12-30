@@ -198,7 +198,10 @@ foreign mint, swapped back net of fees. Safeguards:
   refused with `cashu_foreign_mint_swap_failed` and stays spendable.
 - Every swap is journaled in `cashu_swaps` before the Lightning leg. A timeout
   answers `cashu_swap_pending`; a background reconciler credits or fails the row
-  once the mint confirms the outcome.
+  once the mint confirms the outcome. After a failed row the same token can be
+  resent. An interrupted payment is only checked after
+  `REFUND_CLAIM_TIMEOUT_SECONDS` (5 minutes by default), so that a payment still
+  on its way is not mistaken for one that never happened.
 
 Lightning routing fees and the mint's input fees are deducted from the amount
 credited (and from the refund). Following Cashu NUT-08 wallet behavior, any
