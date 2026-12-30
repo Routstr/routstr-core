@@ -826,13 +826,15 @@ async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
     """Mint for a paid quote; recover proofs the mint already signed once."""
     quote_id = str(swap.mint_quote_id)
     amount = swap.destination_amount
-    await wallet.load_proofs(reload=True)
+    await wallet.load_proofs(reload=True, include_reserved=True)
     # A prior attempt may have completed remotely and in the wallet DB before
     # the swap journal commit. Cashu records the quote id on every minted proof,
     # which is the idempotency key we need to resume without minting or crediting
     # a different set of proofs.
     if sum(p.amount for p in wallet.proofs if p.mint_id == quote_id) == amount:
         return
+    # Taken now: another reload of this shared wallet leaves the reserved ones out.
+    stored = {p.secret: p for p in wallet.proofs}
 
     journal = json.loads(swap.mint_outputs or "{}")
     amounts = amount_split(amount)
@@ -906,7 +908,6 @@ async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
         raise SwapPendingError("Unexpected destination signatures")
 
     # A worker may have stored or spent the proofs before the journal commit.
-    stored = {p.secret: p for p in wallet.proofs}
     missing = []
     async with wallet.db.connect() as conn:
         for i, secret in enumerate(secrets_):

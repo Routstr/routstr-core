@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Generator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -577,30 +577,110 @@ async def test_owner_send_requires_surplus_for_amount_and_split_fee(
 
 
 @pytest.mark.asyncio
-async def test_release_token_reservation_unreserves_local_proofs() -> None:
+async def test_handed_out_coins_stay_unloaded_until_released(tmp_path: Path) -> None:
+    from cashu.wallet.crud import store_proof
+
+    from routstr.wallet import Wallet as RoutstrWallet
     from routstr.wallet import release_token_reservation
 
-    token_proof = Mock(secret="proof-secret", reserved=True)
-    cached_proof = Mock(secret="proof-secret", reserved=True)
-    token = Mock(mint="http://mint:3338", unit="sat", proofs=[token_proof])
-    wallet = Mock(
-        proofs=[cached_proof],
-        load_proofs=AsyncMock(),
-        set_reserved_for_send=AsyncMock(),
+    wallet = await RoutstrWallet.with_db("http://mint:3338", str(tmp_path))
+    kept, sent = (
+        Proof(id="00" * 8, amount=8, secret=secret, C="02" + "11" * 32)
+        for secret in ("kept", "sent")
     )
+    for proof in (kept, sent):
+        await store_proof(proof, db=wallet.db)
+    await wallet.set_reserved_for_send([sent], reserved=True)
+
+    async def loaded(**kwargs: bool) -> set[str]:
+        await wallet.load_proofs(reload=True, **kwargs)
+        return {proof.secret for proof in wallet.proofs}
+
+    token = Mock(mint="http://mint:3338", unit="sat", proofs=[sent])
     with (
+        patch.object(wallet, "load_keysets_from_db", AsyncMock()),
+        patch.object(wallet, "keysets", {kept.id: Mock()}),
         patch("routstr.wallet.deserialize_token_from_string", return_value=token),
         patch(
             "routstr.wallet.get_wallet", AsyncMock(return_value=wallet)
         ) as get_wallet,
     ):
+        assert await loaded() == {"kept"}
+        assert await loaded(include_reserved=True) == {"kept", "sent"}
         await release_token_reservation("cashu-token")
 
-    get_wallet.assert_awaited_once_with("http://mint:3338", "sat", load=False)
-    wallet.load_proofs.assert_awaited_once_with(reload=True)
-    wallet.set_reserved_for_send.assert_awaited_once_with(token.proofs, reserved=False)
-    assert token_proof.reserved is False
-    assert cached_proof.reserved is False
+        get_wallet.assert_awaited_once_with("http://mint:3338", "sat", load=False)
+        assert {proof.secret for proof in wallet.proofs} == {"kept", "sent"}
+        assert wallet.available_balance.amount == 16
+
+
+@asynccontextmanager
+async def refresh_after_full_loads(wallet: Wallet) -> AsyncIterator[list[int]]:
+    """Reload the spendable proofs, as a balance refresh does, right after each
+    read that includes reserved proofs and again when the next connection opens.
+
+    Yields the number of proofs each refresh left in ``wallet.proofs``.
+    """
+    connect = wallet.db.connect
+    refreshed: list[int] = []
+    due = False
+
+    async def refresh() -> None:
+        nonlocal due
+        due = False
+        await wallet.load_proofs(reload=True)
+        refreshed.append(len(wallet.proofs))
+
+    @asynccontextmanager
+    async def connect_then_refresh(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        nonlocal due
+        if due:
+            await refresh()
+        full = False
+        async with connect(*args, **kwargs) as conn:
+            fetchall = conn.fetchall
+
+            async def watched(query: str, *a: Any, **k: Any) -> Any:
+                nonlocal full
+                words = " ".join(query.lower().split())
+                if words.startswith("select * from proofs where id"):
+                    full = full or "reserved" not in words
+                return await fetchall(query, *a, **k)
+
+            conn.fetchall = watched
+            yield conn
+        if full:
+            await refresh()
+            due = True
+
+    with patch.object(wallet.db, "connect", connect_then_refresh):
+        yield refreshed
+
+
+@pytest.mark.asyncio
+async def test_full_load_survives_a_refresh_before_it_returns(tmp_path: Path) -> None:
+    from cashu.wallet.crud import store_proof
+
+    from routstr.wallet import Wallet as RoutstrWallet
+
+    wallet = await RoutstrWallet.with_db("http://mint:3338", str(tmp_path))
+    kept, sent = (
+        Proof(id="00" * 8, amount=8, secret=secret, C="02" + "11" * 32)
+        for secret in ("kept", "sent")
+    )
+    for proof in (kept, sent):
+        await store_proof(proof, db=wallet.db)
+    await wallet.set_reserved_for_send([sent], reserved=True)
+
+    with (
+        patch.object(wallet, "load_keysets_from_db", AsyncMock()),
+        patch.object(wallet, "keysets", {kept.id: Mock()}),
+    ):
+        async with refresh_after_full_loads(wallet) as refreshed:
+            await wallet.load_proofs(reload=True, include_reserved=True)
+            assert {proof.secret for proof in wallet.proofs} == {"kept", "sent"}
+
+    assert refreshed == [1]
 
 
 @pytest.mark.asyncio

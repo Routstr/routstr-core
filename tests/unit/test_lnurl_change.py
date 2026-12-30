@@ -20,8 +20,9 @@ def empty_cross_wallet_proofs() -> Iterator[None]:
     """No other wallet holds proofs and no platform fee is owed, so only this
     wallet's own bound applies."""
     with (
-        patch("routstr.wallet.get_cashu_keysets", AsyncMock(return_value=[])),
-        patch("routstr.wallet.get_cashu_proofs", AsyncMock(return_value=[])),
+        patch(
+            "routstr.wallet._other_wallets_unreserved_msats", AsyncMock(return_value=0)
+        ),
         patch(
             "routstr.wallet.db.get_routstr_fee",
             AsyncMock(

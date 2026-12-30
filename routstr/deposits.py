@@ -194,14 +194,28 @@ async def _receive(
 
     promises = [BlindedSignature(**p) for p in journal["promises"]]
     await wallet.load_proofs(reload=True)
-    stored = {p.secret for p in wallet.proofs}
+    token_proofs = deserialize_token_from_string(str(swap.token)).proofs
     missing = []
+    # `wallet.proofs` leaves out coins that this wallet has handed out.
     async with wallet.db.connect() as conn:
         for i, secret in enumerate(secrets):
-            if secret not in stored and not await conn.fetchone(
-                "SELECT 1 FROM proofs_used WHERE secret = :secret", {"secret": secret}
+            if not await conn.fetchone(
+                "SELECT 1 FROM proofs WHERE secret = :secret"
+                " UNION ALL SELECT 1 FROM proofs_used WHERE secret = :secret",
+                {"secret": secret},
             ):
                 missing.append(i)
+        returned = [
+            Proof.from_dict(dict(row))
+            for p in token_proofs
+            if (
+                row := await conn.fetchone(
+                    "SELECT * FROM proofs WHERE secret = :secret", {"secret": p.secret}
+                )
+            )
+            # Other mints and units share this table.
+            and row["id"] in wallet.keysets
+        ]
     if missing:
         await wallet._construct_proofs(
             [promises[i] for i in missing],
@@ -210,8 +224,7 @@ async def _receive(
             [paths[i] for i in missing],
         )
     # A token originally sent by this wallet can still be in its reserved set.
-    spent = {p.secret for p in deserialize_token_from_string(str(swap.token)).proofs}
-    await wallet.invalidate([p for p in wallet.proofs if p.secret in spent])
+    await wallet.invalidate(returned)
 
 
 async def reconcile_deposit(swap_id: str) -> None:

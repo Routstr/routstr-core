@@ -18,7 +18,6 @@ from cashu.core.base import MeltQuote, Proof, Token
 from cashu.core.mint_info import MintInfo as _CashuMintInfo
 from cashu.core.settings import settings as cashu_settings
 from cashu.wallet.crud import get_keysets as get_cashu_keysets
-from cashu.wallet.crud import get_proofs as get_cashu_proofs
 from cashu.wallet.crud import update_proof
 from cashu.wallet.helpers import deserialize_token_from_string
 from cashu.wallet.wallet import Wallet as _CashuWallet
@@ -246,6 +245,36 @@ class Wallet(_CashuWallet):
             # refetch keysets on every call.
             _mint_metadata_last_load[mint_url] = time.monotonic()
             await self.activate_keyset(keyset_id)
+
+    async def load_proofs(
+        self,
+        reload: bool = False,
+        all_keysets: bool = False,
+        *,
+        include_reserved: bool = False,
+    ) -> None:
+        """Skip reserved coins unless a recovery asks for them.
+
+        A coin handed out in a token stays reserved in the table for good, so
+        building all of them froze the node longer with every refund it paid.
+        """
+        if all_keysets:
+            await super().load_proofs(reload, all_keysets)
+            return
+        if self.proofs and not reload:
+            return
+        await self.load_keysets_from_db()
+        # Swapped in once at the end: a concurrent reload must not leave a
+        # recovery reading another load's half-built or spendable-only list.
+        query = "SELECT * FROM proofs WHERE id = :id"
+        if not include_reserved:
+            query += " AND reserved IS NOT TRUE"
+        proofs = []
+        async with self.db.connect() as conn:
+            for keyset_id in self.keysets:
+                rows = await conn.fetchall(query, {"id": keyset_id})
+                proofs += [Proof.from_dict(dict(row)) for row in rows]
+        self.proofs: list[Proof] = proofs
 
 
 class MintConnectionError(Exception):
@@ -767,8 +796,6 @@ async def _send_locked(
         wallet, effective_mint_url, unit, not_reserved=True
     )
     proofs_for_mint = sum(proof.amount for proof in proofs)
-    all_proofs = get_proofs_per_mint_and_unit(wallet, effective_mint_url, unit)
-    reserved_for_mint = sum(p.amount for p in all_proofs if p.reserved)
 
     all_mint_urls = list({k.mint_url for k in wallet.keysets.values()})
     proof_summary = {
@@ -785,7 +812,6 @@ async def _send_locked(
     logger.info(
         f"send: proof inventory | mint={effective_mint_url} unit={unit} amount={amount} "
         f"primary_mint={settings.primary_mint} liquid_proofs_for_mint={proofs_for_mint} "
-        f"reserved_proofs_for_mint={reserved_for_mint} "
         f"all_mints={all_mint_urls} by_keyset={proof_summary} "
         f"raw_proofs_by_keyset_id={raw_proofs_by_keyset} "
         f"total_wallet_proofs={sum(p.amount for p in wallet.proofs)}"
@@ -996,13 +1022,15 @@ async def _other_wallets_unreserved_msats(mint_url: str, unit: str) -> int:
             continue
         if keyset.mint_url in trusted and keyset_unit in ("sat", "msat"):
             origins[keyset.id] = origin
-    total = 0
-    for proof in await get_cashu_proofs(db=wallet.db):
-        proof_origin = origins.get(proof.id)
-        if proof_origin is None or proof.reserved:
-            continue
-        total += _to_msats(proof.amount, proof_origin[1])
-    return total
+    rows = await wallet.db.fetchall(
+        "SELECT id, SUM(amount) AS amount FROM proofs"
+        " WHERE reserved IS NOT TRUE GROUP BY id"
+    )
+    return sum(
+        _to_msats(row["amount"], origins[row["id"]][1])
+        for row in rows
+        if row["id"] in origins
+    )
 
 
 def _routstr_fee_owed_msats(fee: db.RoutstrFee) -> int:
@@ -1318,15 +1346,8 @@ async def release_token_reservation(token: str) -> None:
         wallet = await get_wallet(token_obj.mint, token_obj.unit, load=False)
         # This is a local wallet-DB refresh; reservation release must still work
         # while the mint is unavailable or cooling down.
-        await wallet.load_proofs(reload=True)
         await wallet.set_reserved_for_send(token_obj.proofs, reserved=False)
-
-        secrets = {proof.secret for proof in token_obj.proofs}
-        for proof in token_obj.proofs:
-            proof.reserved = False
-        for proof in wallet.proofs:
-            if proof.secret in secrets:
-                proof.reserved = False
+        await wallet.load_proofs(reload=True)
 
 
 def token_mint_url(token: str, fallback: str | None = None) -> str:
