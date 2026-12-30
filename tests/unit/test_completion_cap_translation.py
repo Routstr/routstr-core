@@ -234,18 +234,21 @@ async def test_no_credit_without_an_enforced_cap() -> None:
 @pytest.mark.parametrize("cap", [1, 300, 40_000, 2**62])
 @pytest.mark.parametrize("extra", [{}, {"n": 3}, {"best_of": 4}])
 @pytest.mark.parametrize("prompt_tokens", [0, 100, 1_000_000])
-async def test_credited_hold_stays_between_worst_case_and_uncredited(
+@pytest.mark.asyncio
+async def test_credited_hold_is_bounded_by_the_applicable_envelope(
     max_output: int | None, cap: int, extra: dict[str, Any], prompt_tokens: int
 ) -> None:
     model = _model(max_output=max_output)
     body = _body(max_completion_tokens=cap, **extra)
     uncredited = await _hold(body, model, None, prompt_tokens=prompt_tokens)
     credited = await _hold(body, model, _generic(), prompt_tokens=prompt_tokens)
-    assert credited <= uncredited
     output = min(cap, max_output or cap)
     choices = extra.get("n") or extra.get("best_of") or 1
     worst = prompt_tokens * 1.15 + choices * output * 4.6
-    assert credited >= min(worst, uncredited) - 1
+    ceiling = uncredited
+    if not max_output:
+        ceiling = await _hold(body, model, None, prompt_tokens=0)
+    assert min(worst, ceiling) - 1 <= credited <= ceiling
 
 
 async def test_extra_choices_multiplier_and_searches_are_added_to_the_floor() -> None:
@@ -264,15 +267,83 @@ async def test_extra_choices_multiplier_and_searches_are_added_to_the_floor() ->
     assert doubled == 2 * single
 
 
-async def test_max_tokens_and_reading_upstreams_get_no_floor() -> None:
-    """Lifting the overlap for these is a separate, SDK-gated change (#815)."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,path",
+    [
+        ("max_tokens", CHAT),
+        ("max_completion_tokens", CHAT),
+        ("max_output_tokens", "v1/responses"),
+    ],
+)
+@pytest.mark.parametrize(
+    "rate,cap,expected", [(0.003, 16_000, 63_000), (0.015, 210_000, 3_165_000)]
+)
+async def test_prompt_discount_leaves_room_for_the_answer(
+    field: str, path: str, rate: float, cap: int, expected: int
+) -> None:
+    model = _model(context=256_000, prompt=0.003, completion=rate)
+    trail: dict[str, Any] = {"discounts": {}}
+    hold = await _hold(
+        _body(**{field: cap}),
+        model,
+        _generic(),
+        path=path,
+        prompt_tokens=5_000,
+        trail=trail,
+    )
+    assert hold == expected
+    discounts = trail["discounts"]
+    assert hold == (
+        int(256_000 * rate * 1000 * 0.99)
+        - discounts["prompt_delta_msats"]
+        - discounts["completion_delta_msats"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_every_credited_cap_keeps_the_worst_case() -> None:
+    """A short prompt and a small cap once left a hold of 1 msat."""
     model = _model()
+    translated = await _hold(_body(max_completion_tokens=300), model, _generic())
+    assert translated == pytest.approx(100 * 1.15 + 300 * 4.6, abs=2)
     for body, upstream in (
         (_body(max_tokens=300), _generic()),
         (_body(max_tokens=300, max_completion_tokens=200), _generic()),
         (_body(max_completion_tokens=300), OpenAIUpstreamProvider(api_key="k")),
     ):
-        assert await _hold(body, model, upstream) == 1
+        assert await _hold(body, model, upstream) == translated
+
+
+@pytest.mark.asyncio
+async def test_the_context_bounds_the_prompt_in_the_worst_case() -> None:
+    """A file inside the request counts as text, often more than the context."""
+    body = _body(max_tokens=300)
+    model = _model()
+    for prompt_tokens in (model.context_length, 10**8):
+        hold = await _hold(body, model, _generic(), prompt_tokens=prompt_tokens)
+        assert hold == pytest.approx(model.context_length * 1.15 + 300 * 4.6, abs=2)
+
+
+@pytest.mark.asyncio
+async def test_an_output_limit_keeps_the_hold_as_it_was() -> None:
+    model = _model(max_output=32_000)
+    room = (model.context_length - 32_000) * 0.99
+    hold = await _hold(_body(max_tokens=300), model, _generic(), prompt_tokens=10**8)
+    assert hold == pytest.approx(room * 1.15 + 300 * 4.6, abs=2)
+
+
+@pytest.mark.asyncio
+async def test_output_limit_without_context_keeps_the_translated_hold() -> None:
+    model = _model(max_output=32_000)
+    assert model.top_provider and model.sats_pricing
+    model.context_length = 0
+    model.top_provider.context_length = None
+    model.sats_pricing.max_prompt_cost = 32_000 * 0.00115
+    model.sats_pricing.max_cost = 32_000 * 0.0046
+    body = _body(max_completion_tokens=300)
+    hold = await _hold(body, model, _generic(), prompt_tokens=40_000)
+    assert hold == pytest.approx(40_000 * 1.15 + 300 * 4.6, abs=2)
 
 
 # Recovery from an upstream that rejects max_tokens

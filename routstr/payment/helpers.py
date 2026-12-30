@@ -405,28 +405,27 @@ async def calculate_discounted_max_cost(
 
     discounts["completion_cap_used"] = max_tokens_int
     if max_tokens_int is not None:
-        estimated_completion_delta_sats = (
-            max_completion_allowed_sats - max_tokens_int * model_pricing.completion
+        completion_sats = max_tokens_int * model_pricing.completion
+        delta = max(
+            0, math.floor((max_completion_allowed_sats - completion_sats) * 1000)
         )
-        if estimated_completion_delta_sats > 0:
-            delta = math.floor(estimated_completion_delta_sats * 1000)
-            if translated:
-                # Without a published output limit both discounts are taken off
-                # one shared context, so together they can remove more than the
-                # request may cost. Keep its worst case. Other caps still
-                # overlap: clients mirror that hold (see #815).
-                top_provider = model_obj.top_provider if model_obj else None
-                limit = top_provider.max_completion_tokens if top_provider else None
-                output = max_tokens_int
-                if limit and limit > 0:
-                    output = min(output, limit)
-                worst_case_sats = (
-                    prompt_tokens * model_pricing.prompt
-                    + output * model_pricing.completion
-                )
-                delta = max(0, min(delta, adjusted - math.ceil(worst_case_sats * 1000)))
-            discounts["completion_delta_msats"] = delta
-            adjusted = adjusted - delta
+        top_provider = model_obj.top_provider if model_obj else None
+        limit = top_provider.max_completion_tokens if top_provider else None
+        if translated or not limit:
+            prompt_sats = prompt_tokens * model_pricing.prompt
+            if limit and limit > 0:
+                completion_sats = min(max_tokens_int, limit) * model_pricing.completion
+            else:
+                # Both discounts draw on one context. Even the prompt discount
+                # alone can spend the answer's share at similar token rates.
+                prompt_sats = min(prompt_sats, model_pricing.max_prompt_cost)
+            floor = math.ceil((prompt_sats + completion_sats) * 1000)
+            if not limit and floor > adjusted:
+                adjusted = min(max_cost_for_model, floor)
+                discounts["prompt_delta_msats"] = max_cost_for_model - adjusted
+            delta = min(delta, max(0, adjusted - floor))
+        discounts["completion_delta_msats"] = delta
+        adjusted -= delta
 
     # ``n`` and ``best_of`` make the upstream generate (and bill) one completion
     # per choice. Legacy /completions additionally generates that set once for
