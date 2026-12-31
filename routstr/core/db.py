@@ -4,9 +4,10 @@ import hashlib
 import os
 import pathlib
 import sqlite3
+import tempfile
 import time
 import uuid
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date
 from enum import Enum
 from typing import Any, AsyncGenerator, Generator
@@ -15,7 +16,6 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from alembic.util.exc import CommandError
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -29,12 +29,13 @@ from sqlalchemy import (
     cast,
     delete,
     event,
+    inspect,
     or_,
     text,
 )
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.engine import Engine, create_engine, make_url
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio.engine import create_async_engine
 from sqlmodel import Field, Relationship, SQLModel, col, func, select, update
@@ -1858,15 +1859,17 @@ def fix_cashu_migrations() -> None:
 
 
 def _sync_sqlite_engine() -> Engine:
-    return create_engine(DATABASE_URL.replace("+aiosqlite", ""))
+    return create_engine(
+        DATABASE_URL.replace("+aiosqlite", ""),
+        connect_args={"timeout": settings.database_busy_timeout},
+    )
 
 
 @contextmanager
 def _sqlite_migration_lock() -> Generator[None, None, None]:
     """Let one process at a time migrate a SQLite database.
 
-    Otherwise a second one starting at the same moment takes the steps the first
-    is just running for old ones and skips a step that nobody has run.
+    Otherwise a second one starting at the same moment runs the same steps.
     PostgreSQL queues in migrations/env.py instead.
     """
     eng = _sync_sqlite_engine()
@@ -1882,18 +1885,130 @@ def _sqlite_migration_lock() -> Generator[None, None, None]:
         yield
 
 
-def _skip_next_migration(alembic_cfg: Config) -> None:
-    """Stamp a SQLite database as if the next pending migration had run."""
+def _clear_interrupted_rebuilds() -> None:
+    """Remove the empty copies an older version left when killed in a rebuild.
+
+    Alembic rebuilds a SQLite table by filling ``_alembic_tmp_<table>``, dropping
+    the table and renaming the copy. A copy without its table may hold the only
+    balances there are, and ``init_db`` would put an empty table next to it.
+    """
+    prefix = "_alembic_tmp_"
+    eng = _sync_sqlite_engine()
+    try:
+        tables = inspect(eng).get_table_names()
+        for copy in (name for name in tables if name.startswith(prefix)):
+            table = copy.removeprefix(prefix)
+            if table not in tables:
+                raise RuntimeError(
+                    f"table {table} is missing and {copy} may be the only copy of its"
+                    f" rows; renaming {copy} to {table} may bring them back"
+                )
+            with eng.begin() as conn:
+                # A copy with rows is left alone: the rebuild then refuses to run.
+                if not conn.execute(text(f'SELECT 1 FROM "{copy}" LIMIT 1')).first():
+                    logger.warning("Removing an empty leftover table: %s", copy)
+                    conn.execute(text(f'DROP TABLE "{copy}"'))
+    finally:
+        eng.dispose()
+
+
+def _schema_names(eng: Engine) -> set[str]:
+    """Name every column and index of a SQLite database."""
+    with eng.connect() as conn:
+        names = conn.exec_driver_sql(
+            "SELECT t.name || '.' || c.name FROM sqlite_master t"
+            " JOIN pragma_table_info(t.name) c WHERE t.type = 'table'"
+            " UNION SELECT name FROM sqlite_master WHERE type = 'index'"
+            " AND sql IS NOT NULL"
+        )
+        found = set(names.scalars())
+    eng.dispose()
+    return found
+
+
+def _migrated_schema_names(alembic_cfg: Config, *revisions: str) -> set[str]:
+    """Name what a new database has at any of these revisions."""
+    found = set()
+    with tempfile.TemporaryDirectory() as directory:
+        fresh = f"{directory}/fresh.db"
+        cfg = Config(alembic_cfg.config_file_name)
+        cfg.attributes["database_url"] = f"sqlite+aiosqlite:///{fresh}"
+        for revision in revisions:
+            command.upgrade(cfg, revision)
+            found |= _schema_names(create_engine(f"sqlite:///{fresh}"))
+    return found
+
+
+def _applied_migrations() -> set[str]:
     eng = _sync_sqlite_engine()
     with eng.connect() as conn:
         heads = MigrationContext.configure(conn).get_current_heads()
     eng.dispose()
+    return set(heads)
+
+
+def _upgrade_sqlite(alembic_cfg: Config) -> None:
+    """Apply what is pending, also after a rollback or an interrupted update."""
+    _clear_interrupted_rebuilds()
     script = ScriptDirectory.from_config(alembic_cfg)
-    steps = script.iterate_revisions("head", heads, implicit_base=True)
-    pending = [step.revision for step in steps]
-    # Up to this one (v0.3.0) they replace tables with their rows: skip them all.
-    replaces_tables = "c2d3e4f5a6b7" in pending
-    command.stamp(alembic_cfg, "head" if replaces_tables else pending[-1])
+    marks = _applied_migrations()
+    if marks == set(script.get_heads()):
+        return  # without waiting for a process that is writing
+    if not marks <= {step.revision for step in script.walk_revisions()}:
+        # A newer version migrated this database and was rolled back. This version
+        # runs on it as it is. The mark must stay: the next update continues there.
+        logger.warning(
+            "Database was migrated by another, probably newer version; "
+            "leaving it as it is",
+            extra={"marks": sorted(marks)},
+        )
+        return
+    try:
+        command.upgrade(alembic_cfg, "head")
+        return
+    except OperationalError as e:
+        # Older versions stamped a newer database back to their own head, or were
+        # killed inside a step, so this step ran before, at least in part.
+        reason = str(e.orig)
+        if "duplicate column name" not in reason and "already exists" not in reason:
+            raise
+        marks = _applied_migrations()
+        pending = [
+            step.revision
+            for step in script.iterate_revisions(
+                "head", tuple(marks), implicit_base=True
+            )
+        ]
+        # Up to this one (v0.3.0) steps replace tables with their rows, so they
+        # must not run again.
+        if "c2d3e4f5a6b7" in pending:
+            present = _schema_names(_sync_sqlite_engine())
+            interrupted = pending[-1]
+            if present <= _migrated_schema_names(alembic_cfg, *marks, interrupted):
+                # Nothing later ran: an older version was killed inside this step.
+                logger.warning(
+                    "Completing an interrupted migration", extra={"error": reason}
+                )
+                alembic_cfg.attributes["keep_existing"] = True
+                command.upgrade(alembic_cfg, interrupted)
+                del alembic_cfg.attributes["keep_existing"]
+                command.upgrade(alembic_cfg, "head")
+                return
+            if "duplicate column name" not in reason:
+                raise
+            if missing := _migrated_schema_names(alembic_cfg, "head") - present:
+                raise RuntimeError(
+                    f"{reason}, but {len(missing)} columns and indexes are missing,"
+                    f" such as {', '.join(sorted(missing)[:5])}"
+                ) from e
+            logger.warning("Database is complete; marking all migrations as applied")
+            command.stamp(alembic_cfg, "head")
+            return
+        logger.warning(
+            "Repeating migrations that were applied before", extra={"error": reason}
+        )
+    alembic_cfg.attributes["keep_existing"] = True
+    command.upgrade(alembic_cfg, "head")
 
 
 def run_migrations() -> None:
@@ -1918,35 +2033,23 @@ def run_migrations() -> None:
         # configparser interpolates "%", which %-encoded passwords and socket paths contain.
         alembic_cfg.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
-        sqlite = make_url(DATABASE_URL).get_backend_name() == "sqlite"
-        with _sqlite_migration_lock() if sqlite else nullcontext():
-            while True:
+        if make_url(DATABASE_URL).get_backend_name() == "sqlite":
+            with _sqlite_migration_lock():
                 try:
-                    command.upgrade(alembic_cfg, "head")
-                    break
-                except CommandError as e:
-                    # A newer version migrated this database and was rolled back.
-                    # This version runs on it as it is. The stamp must stay: the
-                    # next update continues from there.
-                    if not (sqlite and "Can't locate revision" in str(e)):
+                    _upgrade_sqlite(alembic_cfg)
+                except (SQLAlchemyError, RuntimeError) as e:
+                    reason = str(getattr(e, "orig", None) or e)
+                    if "database is locked" in reason:
                         raise
-                    logger.warning(
-                        "Database was migrated by another, probably newer version; "
-                        "leaving it as it is",
-                        extra={"error": str(e)},
-                    )
-                    break
-                except OperationalError as e:
-                    # Older versions stamped such a database back to their own head,
-                    # so this step ran before. Skip it alone: later ones may be new.
-                    ran_before = ("duplicate column name", "already exists")
-                    if not (sqlite and any(text in str(e.orig) for text in ran_before)):
-                        raise
-                    logger.warning(
-                        "Skipping a migration that was applied before",
-                        extra={"error": str(e)},
-                    )
-                    _skip_next_migration(alembic_cfg)
+                    marks = ", ".join(sorted(_applied_migrations())) or "none"
+                    raise RuntimeError(
+                        f"Cannot migrate the database: {reason}. Its last completed"
+                        f" migration is {marks}. Back up the database file before you"
+                        " change anything, then repair this or restore a backup from"
+                        " before the update."
+                    ) from e
+        else:
+            command.upgrade(alembic_cfg, "head")
 
         logger.info("Database migrations completed successfully")
 

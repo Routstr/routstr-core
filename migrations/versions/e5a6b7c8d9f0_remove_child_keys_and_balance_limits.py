@@ -21,27 +21,36 @@ branch_labels = None
 depends_on = None
 
 
+def _drop_present_columns(table: str, names: list[str]) -> None:
+    # Some or all are gone if an older version was started after this had run.
+    columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns(table)}
+    with op.batch_alter_table(table) as batch_op:
+        for name in names:
+            if name in columns:
+                batch_op.drop_column(name)
+
+
 def upgrade() -> None:
     columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("api_keys")}
-    if "parent_key_hash" not in columns:
-        # An older version was started in between; this ran before that.
-        return
+    if "parent_key_hash" in columns:
+        # Convert child keys into standalone keys before dropping the link.
+        # Their balance is always 0 (they spent from the parent), so this
+        # cannot strand any funds.
+        op.execute("UPDATE api_keys SET parent_key_hash = NULL")
+        op.drop_index("ix_api_keys_parent_key_hash", table_name="api_keys")
 
-    # Convert child keys into standalone keys before dropping the link.
-    # Their balance is always 0 (they spent from the parent), so this
-    # cannot strand any funds.
-    op.execute("UPDATE api_keys SET parent_key_hash = NULL")
-
-    with op.batch_alter_table("api_keys") as batch_op:
-        batch_op.drop_index("ix_api_keys_parent_key_hash")
-        batch_op.drop_column("parent_key_hash")
-        batch_op.drop_column("balance_limit")
-        batch_op.drop_column("balance_limit_reset")
-        batch_op.drop_column("balance_limit_reset_date")
-
-    with op.batch_alter_table("lightning_invoices") as batch_op:
-        batch_op.drop_column("balance_limit")
-        batch_op.drop_column("balance_limit_reset")
+    _drop_present_columns(
+        "api_keys",
+        [
+            "parent_key_hash",
+            "balance_limit",
+            "balance_limit_reset",
+            "balance_limit_reset_date",
+        ],
+    )
+    _drop_present_columns(
+        "lightning_invoices", ["balance_limit", "balance_limit_reset"]
+    )
 
 
 def downgrade() -> None:

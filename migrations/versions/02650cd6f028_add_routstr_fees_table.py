@@ -24,8 +24,11 @@ def upgrade() -> None:
         sa.Column("last_paid_at", sa.Integer(), nullable=True),
         sa.PrimaryKeyConstraint("id"),
     )
-    # Seed with a single row
-    op.execute("INSERT INTO routstr_fees (id, accumulated_msats, total_paid_msats) VALUES (1, 0, 0)")
+    # Seed with a single row; it is there if an older version was started after this ran
+    op.execute(
+        "INSERT INTO routstr_fees (id, accumulated_msats, total_paid_msats)"
+        " SELECT 1, 0, 0 WHERE NOT EXISTS (SELECT 1 FROM routstr_fees WHERE id = 1)"
+    )
 
 
 def downgrade() -> None:

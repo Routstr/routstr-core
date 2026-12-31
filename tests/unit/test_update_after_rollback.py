@@ -1,18 +1,25 @@
 """Update, roll back, update again on SQLite: every migration that has not run
 yet is applied, and a rollback leaves the mark of the newer version alone. A
-crash or a second process starting at the same moment does not change that."""
+crash or a second process starting at the same moment does not change that. A
+database that cannot be completed refuses to start with its rows untouched."""
 
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic.config import main as alembic
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 
 from routstr.core import db
+from routstr.core.settings import settings
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -184,3 +191,295 @@ db.run_migrations()
     _use(straight, monkeypatch)
     db.run_migrations()
     assert _schema(shared) == _schema(straight)
+
+
+def _write(database: Path, *statements: str) -> None:
+    with sqlite3.connect(database) as connection:
+        for statement in statements:
+            connection.execute(statement)
+
+
+def _mark(database: Path) -> list[tuple]:
+    return _read(database, "SELECT version_num FROM alembic_version")
+
+
+def _straight_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
+    straight = tmp_path / "straight.db"
+    _use(straight, monkeypatch)
+    db.run_migrations()
+    return _schema(straight)
+
+
+ADD_KEY = (
+    "INSERT INTO api_keys"
+    " (hashed_key, balance, reserved_balance, total_spent, total_requests)"
+    " VALUES ('key', 5000, 0, 0, 0)"
+)
+ADD_PROVIDER = (
+    "INSERT INTO upstream_providers"
+    " (provider_type, base_url, api_key, enabled, provider_fee)"
+    " VALUES ('custom', 'https://ai.example', 'key', 1, 1.01)"
+)
+
+
+def test_an_empty_leftover_copy_does_not_hide_pending_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    complete = _straight_schema(tmp_path, monkeypatch)
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", "b9667ffc5701"])
+    _write(database, ADD_KEY, "CREATE TABLE _alembic_tmp_api_keys (x)")
+
+    db.run_migrations()
+
+    assert _schema(database) == complete
+    assert _read(database, "SELECT balance FROM api_keys") == [(5000,)]
+
+
+@pytest.mark.parametrize("revision", ["b9667ffc5701", "head"])
+def test_the_only_copy_of_the_balances_is_never_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revision: str
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", revision])
+    _write(database, ADD_KEY, "ALTER TABLE api_keys RENAME TO _alembic_tmp_api_keys")
+    mark = _mark(database)
+
+    with pytest.raises(RuntimeError, match="may be the only copy.*Back up"):
+        db.run_migrations()
+
+    assert _read(database, "SELECT balance FROM _alembic_tmp_api_keys") == [(5000,)]
+    assert _mark(database) == mark
+
+
+def test_a_leftover_copy_with_rows_stops_the_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", "b9667ffc5701"])
+    _write(
+        database,
+        ADD_KEY,
+        "CREATE TABLE _alembic_tmp_api_keys AS SELECT * FROM api_keys",
+    )
+
+    with pytest.raises(
+        RuntimeError, match="_alembic_tmp_api_keys already exists.*Back up"
+    ):
+        db.run_migrations()
+
+    assert _read(database, "SELECT balance FROM _alembic_tmp_api_keys") == [(5000,)]
+    assert _mark(database) == [("b9667ffc5701",)]
+
+
+@pytest.mark.parametrize(
+    ("revision", "applied"),
+    [
+        (
+            "042f6b77d69d",  # v0.1.2
+            "CREATE TABLE settings (id INTEGER NOT NULL PRIMARY KEY,"
+            " data TEXT NOT NULL, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)",
+        ),
+        ("lightning_invoices", "ALTER TABLE models ADD COLUMN canonical_slug VARCHAR"),
+    ],
+)
+def test_an_interrupted_early_step_is_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revision: str, applied: str
+) -> None:
+    complete = _straight_schema(tmp_path, monkeypatch)
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", revision])
+    _write(database, ADD_KEY, applied)
+
+    db.run_migrations()
+
+    assert _schema(database) == complete
+    assert _read(database, "SELECT balance FROM api_keys") == [(5000,)]
+
+
+@pytest.mark.parametrize(
+    ("revision", "leftover", "error"),
+    [
+        (
+            "a1a1a1a1a1a1",
+            "CREATE TABLE lightning_invoices (id)",
+            "lightning_invoices exists without",
+        ),
+        (
+            "lightning_invoices",
+            "ALTER TABLE models ADD COLUMN canonical_slug VARCHAR;"
+            "ALTER TABLE models ADD COLUMN image_pricing VARCHAR",
+            "missing, such as",
+        ),
+        (
+            "042f6b77d69d",
+            "CREATE TABLE settings (id); CREATE TABLE lightning_invoices (id)",
+            "settings already exists",
+        ),
+    ],
+)
+def test_an_early_database_that_cannot_be_completed_refuses_to_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    revision: str,
+    leftover: str,
+    error: str,
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", revision])
+    _write(database, ADD_KEY, *leftover.split(";"))
+
+    with pytest.raises(RuntimeError, match=f"{error}.*Back up"):
+        db.run_migrations()
+
+    assert _mark(database) == [(revision,)]
+    assert _read(database, "SELECT balance FROM api_keys") == [(5000,)]
+
+
+@pytest.mark.parametrize(
+    ("before", "step", "index"),
+    [
+        ("a3f1b6c204de", "3a0fbd387f10", "ux_refunds_open_per_key"),
+        ("a3f1b6c204de", "424bb59871d4", "ix_cashu_swaps_token_hash"),
+    ],
+)
+def test_a_table_without_its_indexes_gets_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: str, step: str, index: str
+) -> None:
+    complete = _straight_schema(tmp_path, monkeypatch)
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", step])
+    _write(
+        database,
+        f"DROP INDEX {index}",
+        f"UPDATE alembic_version SET version_num = '{before}'",
+    )
+
+    db.run_migrations()
+
+    assert _schema(database) == complete
+
+
+def test_rows_that_break_a_missing_unique_index_refuse_to_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", "424bb59871d4"])
+    columns = _read(
+        database,
+        "SELECT name, type FROM pragma_table_info('cashu_swaps')"
+        " WHERE \"notnull\" AND dflt_value IS NULL AND name NOT IN ('id', 'token_hash')",
+    )
+    names = "".join(f", {name}" for name, _ in columns)
+    values = ", 0" * len(columns)
+    _write(
+        database,
+        "DROP INDEX ix_cashu_swaps_token_hash",
+        *(
+            f"INSERT INTO cashu_swaps (id, token_hash{names}) VALUES ({row}, 'same'{values})"
+            for row in (1, 2)
+        ),
+        "UPDATE alembic_version SET version_num = 'a3f1b6c204de'",
+    )
+
+    with pytest.raises(RuntimeError, match="cashu_swaps.token_hash.*Back up"):
+        db.run_migrations()
+
+    assert _read(database, "SELECT count(*) FROM cashu_swaps") == [(2,)]
+    assert _mark(database) != [("424bb59871d4",)]
+
+
+def test_an_up_to_date_node_starts_while_another_process_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    monkeypatch.setattr(settings, "database_busy_timeout", 0.1)
+    db.run_migrations()
+    writer = sqlite3.connect(database, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    try:
+        db.run_migrations()
+    finally:
+        writer.close()
+
+
+def test_a_pending_migration_waits_for_the_configured_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", "e5a6b7c8d9f0"])
+    monkeypatch.setattr(settings, "database_busy_timeout", 0.1)
+    writer = sqlite3.connect(database, isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    started = time.monotonic()
+    try:
+        with pytest.raises(OperationalError, match="locked"):
+            db.run_migrations()
+    finally:
+        writer.close()
+    assert time.monotonic() - started < 4  # the driver itself waits for 5 seconds
+
+
+class _Killed(Exception):
+    pass
+
+
+def test_an_older_version_killed_at_any_write_loses_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older versions run each ALTER and CREATE outside a transaction."""
+    complete = _straight_schema(tmp_path, monkeypatch)
+    before = tmp_path / "before.db"
+    _use(before, monkeypatch)
+    alembic(["upgrade", "a1a1a1a1a1a1"])  # v0.2.0
+    _write(before, ADD_KEY, ADD_PROVIDER)
+    writes_left = 0
+
+    def as_an_older_version(
+        conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any
+    ) -> tuple[str, Any]:
+        if statement != "BEGIN IMMEDIATE":
+            return statement, parameters
+        conn.connection.dbapi_connection.isolation_level = ""  # the driver's default
+        return "SELECT 1", parameters
+
+    def kill(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        nonlocal writes_left
+        if not statement.lstrip().upper().startswith(("SELECT", "PRAGMA", "BEGIN")):
+            writes_left -= 1
+            if writes_left == 0:
+                raise _Killed
+
+    kill_points = 0
+    while True:
+        killed = tmp_path / f"killed{kill_points}.db"
+        shutil.copy(before, killed)
+        _use(killed, monkeypatch)
+        writes_left = kill_points + 1
+        event.listen(Engine, "before_cursor_execute", as_an_older_version, retval=True)
+        event.listen(Engine, "after_cursor_execute", kill)
+        try:
+            alembic(["upgrade", "head"])
+            break
+        except _Killed:
+            kill_points += 1
+        finally:
+            event.remove(Engine, "before_cursor_execute", as_an_older_version)
+            event.remove(Engine, "after_cursor_execute", kill)
+
+        db.run_migrations()
+
+        assert _schema(killed) == complete, f"killed after write {kill_points}"
+        assert _read(killed, "SELECT balance FROM api_keys") == [(5000,)]
+        providers = _read(killed, "SELECT base_url, api_key FROM upstream_providers")
+        assert providers == [("https://ai.example", "key")]
+    assert kill_points > 50

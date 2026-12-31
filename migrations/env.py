@@ -1,16 +1,19 @@
 import asyncio
 import pathlib
+import sqlite3
 import sys
 from typing import Any
 
 # from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import event, pool, text
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.schema import CreateTable
 from sqlmodel import SQLModel
 
 from routstr.core.db import DATABASE_URL as NODE_DATABASE_URL
+from routstr.core.settings import settings
 
 # Add the parent directory to the Python path so we can import routstr modules
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -79,10 +82,41 @@ def _make_sqlite_migrations_atomic(connectable: AsyncEngine) -> None:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
 
 
+def _keep_what_exists(connectable: AsyncEngine) -> None:
+    """Repeat steps that ran before: pass over what is there, create the rest."""
+
+    @event.listens_for(connectable.sync_engine, "do_execute")
+    def execute(cursor: Any, statement: str, parameters: Any, context: Any) -> bool:
+        try:
+            cursor.execute(statement, parameters)
+        except sqlite3.OperationalError as e:
+            exists = "duplicate column name" in str(e) or "already exists" in str(e)
+            # A leftover copy of a table is not the table; see run_migrations().
+            if not exists or "_alembic_tmp_" in str(e):
+                raise
+            ddl = context.compiled.statement if context.compiled else None
+            if isinstance(ddl, CreateTable):
+                table = ddl.element.name
+                cursor.execute("SELECT name FROM pragma_table_info(?)", (table,))
+                present = {row[0] for row in cursor.fetchall()}
+                if missing := {column.name for column in ddl.element.columns} - present:
+                    raise RuntimeError(
+                        f"Table {table} exists without {', '.join(sorted(missing))}"
+                    ) from e
+        return True
+
+
 async def run_migrations_online() -> None:
-    connectable = create_async_engine(DATABASE_URL, poolclass=pool.NullPool)
-    if connectable.dialect.name == "sqlite":
+    sqlite = make_url(DATABASE_URL).get_backend_name() == "sqlite"
+    connectable = create_async_engine(
+        DATABASE_URL,
+        poolclass=pool.NullPool,
+        connect_args={"timeout": settings.database_busy_timeout} if sqlite else {},
+    )
+    if sqlite:
         _make_sqlite_migrations_atomic(connectable)
+        if config.attributes.get("keep_existing"):
+            _keep_what_exists(connectable)
 
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)
