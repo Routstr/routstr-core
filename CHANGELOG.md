@@ -6,8 +6,8 @@
   Choosing coins sorted the whole wallet again for each coin picked, which froze
   every request for seconds to tens of seconds. Coins the mint reports as spent
   are now moved to the wallet's `proofs_used` table instead of staying in
-  `proofs` as reserved. Rows that earlier versions reserved this way stay; they
-  are no longer loaded and only take disk space.
+  `proofs` as reserved. Rows that earlier versions reserved this way stay. Only
+  the recovery of an interrupted swap or invoice still loads them.
 - Keep parallel tool calls apart in translated `/v1/messages` streams. Calls that
   arrived together were merged into one `tool_use` block with unparseable input.
 - Return Venice's web search sources on `/v1/messages` as
