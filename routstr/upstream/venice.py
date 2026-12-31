@@ -225,7 +225,7 @@ def _search_result_blocks(arguments: str) -> list[dict]:
                 "page_age": document.get("published_at"),
             }
             for document in json.loads(arguments)["documents"]
-            if document["url"]
+            if document.get("url")
         ]
     except (ValueError, KeyError, TypeError, AttributeError):
         logger.warning("Unreadable Venice search documents")
@@ -248,13 +248,15 @@ async def _surface_search_results(
     """Turn Venice's search-documents call into search result blocks.
 
     Left alone it reaches the client as a call to a tool to run. One block
-    becomes two, so later indices shift up.
+    becomes two, so later indices shift up. Venice ends such a turn as one that
+    calls a tool, which holds only if the model also called one of the client's.
     """
     encode = messages_dispatch.encode_sse
     sse_buffer = b""
     search_index: int | None = None
     arguments = ""
     searches = 0
+    client_tool_called = False
 
     try:
         async for chunk in upstream:
@@ -291,6 +293,8 @@ async def _surface_search_results(
                         searches += 1
                         search_index = None
                     continue
+                if block.get("type") == "tool_use":
+                    client_tool_called = True
                 if searches and isinstance(index, int):
                     event = {**event, "index": index + searches}
                 if searches and etype == "message_delta":
@@ -298,7 +302,13 @@ async def _surface_search_results(
                         **(event.get("usage") or {}),
                         "server_tool_use": {"web_search_requests": searches},
                     }
-                    event = {**event, "usage": usage}
+                    delta = event.get("delta") or {}
+                    if (
+                        delta.get("stop_reason") == "tool_use"
+                        and not client_tool_called
+                    ):
+                        delta = {**delta, "stop_reason": "end_turn"}
+                    event = {**event, "delta": delta, "usage": usage}
                 yield encode(event)
     finally:
         await aclose_if_needed(upstream)

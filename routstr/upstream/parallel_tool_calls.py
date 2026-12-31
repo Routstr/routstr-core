@@ -61,16 +61,36 @@ class _CallQueue:
         self._calls_seen = 0
         self._by_index: dict[int, int] = {}
         self._by_index_and_id: dict[tuple[int, str], int] = {}
+        self._repeated_headers: dict[int, Any] = {}
+
+    def _is_finished(self, number: int) -> bool:
+        if number == self._current:
+            return _is_complete_json(self._current_args)
+        if number in self._waiting:
+            return _is_complete_json(self._waiting[number].function.arguments or "")
+        return True
 
     def _identify(self, call: Any) -> int:
         """Number calls in arrival order. Neither key is enough alone: some
         servers send every call as index 0, others reuse an id across calls."""
         number = self._by_index.get(call.index)
-        if call.id and call.function.name:
+        has_header = bool(call.id and call.function.name)
+        if has_header:
             number = self._by_index_and_id.get((call.index, call.id))
-            is_open = number == self._current or number in self._waiting
-            if call.function.arguments and not is_open:
-                number = None  # That call is finished, so this is another one.
+            self._repeated_headers.pop(call.index, None)
+        if (
+            number is not None
+            and (has_header or call.index in self._repeated_headers)
+            and self._is_finished(number)
+        ):
+            # Only arguments tell another call from a repeat of this one's name.
+            if (call.function.arguments or "").strip():
+                header = self._repeated_headers.pop(call.index, call)
+                call.id, call.type = header.id, header.type
+                call.function.name = header.function.name
+                number = None
+            elif has_header:
+                self._repeated_headers[call.index] = call
         if number is None:
             number = self._calls_seen
             self._calls_seen += 1
@@ -87,6 +107,8 @@ class _CallQueue:
     def add(self, call: Any) -> list[Any]:
         next_number = self._calls_seen
         number = self._identify(call)
+        if self._repeated_headers.get(call.index) is call:
+            return []
         args = call.function.arguments or ""
         ready: list[Any] = []
         if self._current is None:
@@ -119,6 +141,7 @@ class _CallQueue:
 async def serialize_parallel_tool_calls(
     upstream: AsyncIterator[Any],
 ) -> AsyncGenerator[Any, None]:
+    """Yield ``upstream``'s chunks with each tool call finished before the next."""
     queue = _CallQueue()
     last_call_chunk: Any = None
     try:

@@ -17,6 +17,8 @@ from routstr.payment.models import Architecture, Model, Pricing
 from routstr.upstream.litellm_routing import configure_litellm
 from routstr.upstream.venice import VeniceUpstreamProvider
 
+pytestmark = pytest.mark.integration
+
 A, B = '{"file_path":"/a"}', '{"file_path":"/b"}'
 USAGE = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
 
@@ -63,6 +65,7 @@ SEARCH = _call(
                     "published_at": "2026-12-09",
                 },
                 {"id": "2", "title": None, "url": None},
+                {"id": "3", "title": "no url"},
             ]
         }
     ),
@@ -203,6 +206,17 @@ async def test_parallel_calls_stay_separate(
         ),
         pytest.param(
             [
+                _chunk(_call(0, A, "Read")),
+                _chunk(_call(0, B, "Grep", "Grep")),
+                _chunk(_call(0, "", "Read")),
+                _chunk(_call(0, B[:8])),
+                _chunk(_call(0, B[8:])),
+                END,
+            ],
+            id="every-call-index-0-name-before-arguments",
+        ),
+        pytest.param(
+            [
                 _chunk(_call(0, "", "Read"), _call(1, "", "Grep", "Grep")),
                 _chunk(_call(2, "", "Read")),
                 _chunk(_call(0, A), _call(1, B), _call(2, B)),
@@ -222,6 +236,30 @@ async def test_calls_reusing_an_id_are_all_kept(
         ("Grep", json.loads(B)),
         ("Read", json.loads(B)),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second",
+    [
+        pytest.param([_chunk(_call(0, B, "Read"))], id="whole"),
+        pytest.param(
+            [_chunk(_call(0, "", "Read")), _chunk(_call(0, B))],
+            id="name-before-arguments",
+        ),
+    ],
+)
+@pytest.mark.parametrize("first", [[], [_chunk(_call(0, "", "Now", "Now"))]])
+async def test_consecutive_calls_reusing_an_id_are_not_joined(
+    upstream: tuple[str, list[dict]], first: list[dict], second: list[dict]
+) -> None:
+    message = await _message(
+        upstream, [*first, _chunk(_call(0, A, "Read")), *second, END]
+    )
+
+    reads = [b["input"] for b in message["content"] if b["name"] == "Read"]
+    assert reads == [json.loads(A), json.loads(B)]
+    assert len(message["content"]) == len(first) + 2
 
 
 @pytest.mark.asyncio
@@ -293,6 +331,18 @@ async def test_venice_search_documents_become_search_results(
     assert text["text"] == "Found it."
     assert [first["input"], second["input"]] == [json.loads(A), json.loads(B)]
     assert message["usage"]["server_tool_use"] == {"web_search_requests": 1}
+    assert message["stop_reason"] == "tool_use"
+
+
+@pytest.mark.asyncio
+async def test_a_search_alone_does_not_ask_the_client_to_run_a_tool(
+    upstream: tuple[str, list[dict]],
+) -> None:
+    # Venice finishes with "tool_calls" because its documents are one.
+    message = await _message(upstream, [_chunk(SEARCH), _chunk(content="hi"), END])
+
+    assert "tool_use" not in [b["type"] for b in message["content"]]
+    assert message["stop_reason"] == "end_turn"
 
 
 @pytest.mark.asyncio
