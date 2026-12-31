@@ -39,7 +39,12 @@ from routstr.melt_change_sweep import (
     recover_settled_melts,
 )
 from routstr.mint import MintRateGuard
-from routstr.payment.lnurl import MeltOutcomeAmbiguousError, raw_send_to_lnurl
+from routstr.payment.lnurl import (
+    MeltOutcomeAmbiguousError,
+    MeltUnpaidError,
+    raw_send_to_lnurl,
+)
+from routstr.payment.melt_change import UNSIGNED_CHANGE_TTL_SECONDS
 
 MINT_URL = "https://mint.test"
 LIGHTNING_FEE = 1
@@ -522,7 +527,7 @@ async def test_failed_record_dispatches_nothing_and_releases_the_inputs() -> Non
                 "routstr.payment.lnurl.record_melt_change_outputs",
                 AsyncMock(side_effect=RuntimeError("database is locked")),
             ),
-            pytest.raises(RuntimeError, match="database is locked"),
+            pytest.raises(MeltUnpaidError, match="nothing was sent"),
         ):
             await _pay_owner(wallet, PAYOUT)
         assert mint.melts == {}
@@ -607,17 +612,76 @@ async def test_sweep_drops_only_old_unpaid_records() -> None:
         assert await _records() == []
 
 
-async def test_sweep_recovers_change_of_a_paid_melt_that_looked_like_a_failure() -> (
-    None
-):
+async def test_change_is_stored_when_the_paid_melt_connection_is_dropped() -> None:
     mint = FakeMint(melt_reply="dropped")
     async with node_process(mint) as wallet:
         await _fund(wallet, mint, [1024])
-        with pytest.raises(Exception, match="server disconnected"):
-            await _pay_owner(wallet, PAYOUT)
-        await _age_records(MIN_RECORD_AGE_SECONDS + 1)
-
-    async with node_process(mint):
-        await recover_settled_melts()
-        assert await _honoured(mint) == CHANGE
+        _, paid = await _pay_owner(wallet, PAYOUT)
+        assert paid == INVOICE * 1000
+        assert await _spendable(mint) == CHANGE
+        assert await _stored_total() == CHANGE
         assert await _records() == []
+
+
+async def test_change_signed_after_the_quote_is_paid_is_recovered() -> None:
+    """CDK commits the paid quote first and stores the change signatures later."""
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        mint.settle(quote_id)
+        signatures, mint.signatures = mint.signatures, {}
+
+        status = await routstr_wallet.check_bolt11_payment_status(
+            MINT_URL, "sat", quote_id
+        )
+        assert status == "paid"
+        assert await _stored_total() == 0
+
+        mint.signatures = signatures
+        await _age_records(MIN_RECORD_AGE_SECONDS + 1)
+        await recover_settled_melts()
+        assert await _spendable(mint) == CHANGE
+        assert await _records() == []
+
+
+async def test_paid_melt_without_any_change_is_dropped_once_old() -> None:
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        mint.settle(quote_id)
+        mint.signatures = {}
+
+        await _age_records(MIN_RECORD_AGE_SECONDS + 1)
+        await recover_settled_melts()
+        assert len(await _records()) == 1
+
+        await _age_records(UNSIGNED_CHANGE_TTL_SECONDS)
+        await recover_settled_melts()
+        assert await _records() == []
+
+
+async def test_leftover_record_does_not_bring_back_spent_change() -> None:
+    """The record outlived its recovery and the change was spent since."""
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        record = (await _records())[0]
+        mint.settle(quote_id)
+        await routstr_wallet.check_bolt11_payment_status(MINT_URL, "sat", quote_id)
+        async with create_session() as session:
+            session.add(MeltChangeOutputs(**record.model_dump()))
+            await session.commit()
+        wallet = await routstr_wallet.get_wallet(MINT_URL, "sat", force_reload=True)
+        change = list(wallet.proofs)
+        mint.spent |= {proof.Y for proof in change}
+        await wallet.invalidate(change)
+
+        # The mint goes away between the restore and the proof state check.
+        with patch.object(
+            wallet, "invalidate", AsyncMock(side_effect=RuntimeError("mint is down"))
+        ):
+            await routstr_wallet.check_bolt11_payment_status(MINT_URL, "sat", quote_id)
+        assert await _stored_total() == 0

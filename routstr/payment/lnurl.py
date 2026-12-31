@@ -660,9 +660,11 @@ async def _pay_invoice(
             await record_melt_change_outputs(
                 wallet, melt_quote_resp.quote, change_budget
             )
-        except Exception:
+        except Exception as error:
             await wallet.set_reserved_for_send(proofs, reserved=False)
-            raise
+            raise MeltUnpaidError(
+                "Could not record the melt's change outputs; nothing was sent"
+            ) from error
         return await _with_reserved_inputs(
             wallet.melt(
                 proofs=proofs,
@@ -679,6 +681,8 @@ async def _pay_invoice(
             mint_url=str(wallet.url),
             retry_timeouts=False,
         )
+    except MeltUnpaidError:
+        raise
     except Exception as error:
         if is_mint_rate_limited(error):
             # Cooldown failures happen before dispatch, and HTTP 429 means the
@@ -720,9 +724,7 @@ async def _pay_invoice(
 
     try:
         quote = await run_mint_operation(
-            lambda: _with_reserved_inputs(
-                wallet.get_melt_quote(melt_quote_resp.quote)
-            ),
+            lambda: _with_reserved_inputs(wallet.get_melt_quote(melt_quote_resp.quote)),
             op_name="reconcile_lnurl_melt_quote",
             mint_url=str(wallet.url),
             retry_timeouts=False,

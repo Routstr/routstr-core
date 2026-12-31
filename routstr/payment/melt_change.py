@@ -12,6 +12,8 @@ Every function here must run under ``wallet_operation_guard``.
 
 from __future__ import annotations
 
+import time
+
 from cashu.core.base import Proof
 from cashu.core.helpers import calculate_number_of_blank_outputs
 from cashu.wallet.crud import bump_secret_derivation, get_proofs
@@ -23,6 +25,10 @@ from ..core.logging import get_logger
 from ..mint import run_mint_operation
 
 logger = get_logger(__name__)
+
+# CDK commits a quote as paid before it stores the change signatures, so a paid
+# quote with nothing to restore is only believed once it is this old.
+UNSIGNED_CHANGE_TTL_SECONDS = 24 * 3600
 
 
 async def record_melt_change_outputs(
@@ -109,10 +115,28 @@ async def _recover_melt_change(wallet: Wallet, quote_id: str) -> int:
     stored = {
         proof.secret for proof in await get_proofs(db=wallet.db, id=record.keyset_id)
     }
+    # Asked before anything is stored: change that was recovered earlier and
+    # spent since must not come back, even if this attempt stops halfway.
+    unstored = [
+        Proof(id=record.keyset_id, amount=0, secret=secret)
+        for secret in secrets
+        if secret not in stored
+    ]
+    spent: set[str] = set()
+    if unstored:
+        response = await run_mint_operation(
+            lambda: wallet.check_proof_state(unstored),
+            op_name="melt_change_check_spent",
+            mint_url=mint_url,
+            retry_timeouts=False,
+            allow_during_cooldown=True,
+        )
+        spent_ys = {state.Y for state in response.states if state.spent}
+        spent = {proof.secret for proof in unstored if proof.Y in spent_ys}
     missing = [
         (secret, r, path)
         for secret, r, path in zip(secrets, rs, paths)
-        if secret not in stored
+        if secret not in stored and secret not in spent
     ]
     restored: list[Proof] = []
     if missing:
@@ -152,6 +176,17 @@ async def _recover_melt_change(wallet: Wallet, quote_id: str) -> int:
     recovered = sum(
         proof.amount for proof in restored if proof.secret in spendable_secrets
     )
+
+    change_found = bool(restored or spent or stored.intersection(secrets))
+    if (
+        not change_found
+        and record.created_at > time.time() - UNSIGNED_CHANGE_TTL_SECONDS
+    ):
+        logger.info(
+            "Paid melt has no change signatures yet; its record is kept",
+            extra={"mint_url": mint_url, "quote_id": quote_id},
+        )
+        return 0
 
     await _delete_record(mint_url, quote_id)
     logger.info(
