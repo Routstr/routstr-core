@@ -1,14 +1,15 @@
 import asyncio
+import fcntl
 import hashlib
 import os
 import pathlib
 import sqlite3
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import date
 from enum import Enum
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Generator
 
 from alembic import command
 from alembic.config import Config
@@ -32,7 +33,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy.engine import create_engine, make_url
+from sqlalchemy.engine import Engine, create_engine, make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.ext.asyncio.engine import create_async_engine
@@ -1856,9 +1857,34 @@ def fix_cashu_migrations() -> None:
             logger.warning(f"Could not check/fix Cashu database {db_file}: {e}")
 
 
+def _sync_sqlite_engine() -> Engine:
+    return create_engine(DATABASE_URL.replace("+aiosqlite", ""))
+
+
+@contextmanager
+def _sqlite_migration_lock() -> Generator[None, None, None]:
+    """Let one process at a time migrate a SQLite database.
+
+    Otherwise a second one starting at the same moment takes the steps the first
+    is just running for old ones and skips a step that nobody has run.
+    PostgreSQL queues in migrations/env.py instead.
+    """
+    eng = _sync_sqlite_engine()
+    with eng.connect() as conn:
+        # SQLite itself knows the path behind any form of URL; "" is in memory.
+        path = conn.exec_driver_sql("PRAGMA database_list").one()[2]
+    eng.dispose()
+    if not path:
+        yield
+        return
+    with open(f"{path}.migrate.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file is closed
+        yield
+
+
 def _skip_next_migration(alembic_cfg: Config) -> None:
     """Stamp a SQLite database as if the next pending migration had run."""
-    eng = create_engine(DATABASE_URL.replace("+aiosqlite", ""))
+    eng = _sync_sqlite_engine()
     with eng.connect() as conn:
         heads = MigrationContext.configure(conn).get_current_heads()
     eng.dispose()
@@ -1893,33 +1919,34 @@ def run_migrations() -> None:
         alembic_cfg.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
         sqlite = make_url(DATABASE_URL).get_backend_name() == "sqlite"
-        while True:
-            try:
-                command.upgrade(alembic_cfg, "head")
-                break
-            except CommandError as e:
-                # A newer version migrated this database and was rolled back.
-                # This version runs on it as it is. The stamp must stay: the
-                # next update continues from there.
-                if not (sqlite and "Can't locate revision" in str(e)):
-                    raise
-                logger.warning(
-                    "Database was migrated by another, probably newer version; "
-                    "leaving it as it is",
-                    extra={"error": str(e)},
-                )
-                break
-            except OperationalError as e:
-                # Older versions stamped such a database back to their own head,
-                # so this step ran before. Skip it alone: later ones may be new.
-                ran_before = ("duplicate column name", "already exists")
-                if not (sqlite and any(text in str(e.orig) for text in ran_before)):
-                    raise
-                logger.warning(
-                    "Skipping a migration that was applied before",
-                    extra={"error": str(e)},
-                )
-                _skip_next_migration(alembic_cfg)
+        with _sqlite_migration_lock() if sqlite else nullcontext():
+            while True:
+                try:
+                    command.upgrade(alembic_cfg, "head")
+                    break
+                except CommandError as e:
+                    # A newer version migrated this database and was rolled back.
+                    # This version runs on it as it is. The stamp must stay: the
+                    # next update continues from there.
+                    if not (sqlite and "Can't locate revision" in str(e)):
+                        raise
+                    logger.warning(
+                        "Database was migrated by another, probably newer version; "
+                        "leaving it as it is",
+                        extra={"error": str(e)},
+                    )
+                    break
+                except OperationalError as e:
+                    # Older versions stamped such a database back to their own head,
+                    # so this step ran before. Skip it alone: later ones may be new.
+                    ran_before = ("duplicate column name", "already exists")
+                    if not (sqlite and any(text in str(e.orig) for text in ran_before)):
+                        raise
+                    logger.warning(
+                        "Skipping a migration that was applied before",
+                        extra={"error": str(e)},
+                    )
+                    _skip_next_migration(alembic_cfg)
 
         logger.info("Database migrations completed successfully")
 

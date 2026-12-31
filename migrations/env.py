@@ -1,12 +1,13 @@
 import asyncio
 import pathlib
 import sys
+from typing import Any
 
 # from logging.config import fileConfig
 from alembic import context
-from sqlalchemy import pool, text
+from sqlalchemy import event, pool, text
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlmodel import SQLModel
 
 from routstr.core.db import DATABASE_URL as NODE_DATABASE_URL
@@ -61,8 +62,27 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
+def _make_sqlite_migrations_atomic(connectable: AsyncEngine) -> None:
+    """Run each migration in one transaction, together with its mark.
+
+    The sqlite3 driver opens a transaction only for INSERT, UPDATE and DELETE, so
+    a process killed between two ALTER TABLE left half a migration behind.
+    IMMEDIATE waits for a running writer instead of failing on the first write.
+    """
+
+    @event.listens_for(connectable.sync_engine, "connect")
+    def leave_transactions_to_us(dbapi_connection: Any, _record: Any) -> None:
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(connectable.sync_engine, "begin")
+    def begin(connection: Connection) -> None:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 async def run_migrations_online() -> None:
     connectable = create_async_engine(DATABASE_URL, poolclass=pool.NullPool)
+    if connectable.dialect.name == "sqlite":
+        _make_sqlite_migrations_atomic(connectable)
 
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)

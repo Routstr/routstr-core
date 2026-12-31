@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- SQLite nodes keep selling after an update, a rollback and another update. The
+  second update failed to start or skipped the migrations it still needed. A
+  rolled back version now leaves the newer database mark alone, and only a step
+  that already ran is skipped. Each migration is applied completely or not at
+  all, so a crash inside one no longer loses its remaining columns, and
+  processes starting at the same moment migrate one after the other (a
+  `.migrate.lock` file appears next to the database).
 - Keep parallel tool calls apart in translated `/v1/messages` streams. Calls that
   arrived together were merged into one `tool_use` block with unparseable input.
 - Return Venice's web search sources on `/v1/messages` as
