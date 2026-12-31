@@ -8,6 +8,13 @@
   `web_search_tool_result` blocks, and always search when `web_search` is the
   only tool or is named in `tool_choice`. Routes where the search tool would be
   dropped now answer `400 UNSUPPORTED_WEB_SEARCH` instead of inventing results.
+- Fix `/v1/responses` on Azure upstreams. The node called
+  `/openai/deployments/<deployment>/responses`, a route Azure does not document,
+  and an upstream that did answer it was never billed for API-key requests. The
+  node now calls `/openai/v1/responses` with the deployment name as `model`, and
+  bills by the endpoint the client called. This route takes no dated API version,
+  so a provider's configured API version still applies to chat completions and
+  embeddings but no longer to Responses.
 - Security: a top-up token from an untrusted mint could name a keyset id of a
   trusted mint and release refund proofs already handed out, so a later refund
   paid another user with spent ecash. Untrusted mints now get a throwaway wallet
