@@ -1,3 +1,4 @@
+import json
 from typing import TYPE_CHECKING, Mapping
 
 from .base import BaseUpstreamProvider
@@ -104,8 +105,18 @@ class AzureUpstreamProvider(BaseUpstreamProvider):
         self, body: bytes | None, model_obj: "Model"
     ) -> bytes | None:
         """Name the deployment in the body, since the Responses URL does not."""
-        deployment = model_obj.copy(update={"id": self._deployment_id(model_obj)})
-        return super().prepare_responses_request_body(body, deployment)
+        # The base looks up prices and tiers by model id, so it gets the real model.
+        prepared = super().prepare_responses_request_body(body, model_obj)
+        try:
+            data = json.loads(prepared or b"")
+        except ValueError:
+            return prepared
+        if not isinstance(data, dict):
+            return prepared
+        for target in (data, data.get("input")):
+            if isinstance(target, dict) and "model" in target:
+                target["model"] = self._deployment_id(model_obj)
+        return json.dumps(data).encode()
 
     def _deployment_id(self, model_obj: "Model") -> str:
         deployment_id = getattr(

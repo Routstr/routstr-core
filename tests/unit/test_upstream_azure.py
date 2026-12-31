@@ -101,3 +101,27 @@ def test_responses_use_the_v1_api_with_the_deployment_in_the_body() -> None:
     assert provider.prepare_params(path, {"api-version": "2024-02-15-preview"}) == {}
     assert body is not None and json.loads(body)["model"] == "deploy-gpt4o"
     assert model.id == "azure/gpt-4o"
+
+
+def test_responses_body_logic_sees_the_model_and_not_the_deployment() -> None:
+    """Prices and tiers are looked up by model id; a deployment name has none."""
+    seen: list[str] = []
+
+    class Provider(AzureUpstreamProvider):
+        def _apply_reasoning_effort(self, data: dict, model_obj: Model) -> bool:
+            seen.append(model_obj.id)
+            return False
+
+    provider = Provider(
+        base_url="https://example.openai.azure.com",
+        api_key="azure-key",
+        api_version="2024-02-15-preview",
+    )
+    model = create_test_model("azure/gpt-4o", canonical_slug="my-deployment")
+
+    body = provider.prepare_responses_request_body(b'{"model": "gpt-4o"}', model)
+
+    assert body is not None and json.loads(body)["model"] == "my-deployment"
+    assert seen == ["azure/gpt-4o"]
+    assert provider.prepare_responses_request_body(b"not json", model) == b"not json"
+    assert provider.prepare_responses_request_body(None, model) is None
