@@ -33,11 +33,17 @@ async def _remove_spent_proofs(wallet: Wallet, spent: list[Proof]) -> None:
     scans a list per wallet proof, so it does not suit bulk removal. The rows
     are copied inside the database because another process may have tagged them
     after this wallet loaded them. Repeating a removal changes nothing.
+
+    Rows reserved since the snapshot belong to a send or melt in progress, which
+    settles them itself: a melt that ends unpaid must find its rows to release.
     """
     for start in range(0, len(spent), _SPENT_DELETE_BATCH):
         secrets = {proof.secret for proof in spent[start : start + _SPENT_DELETE_BATCH]}
         values = {f"s{index}": secret for index, secret in enumerate(secrets)}
-        matching = f"secret IN ({', '.join(f':{name}' for name in values)})"
+        matching = (
+            f"secret IN ({', '.join(f':{name}' for name in values)})"
+            " AND reserved IS NOT TRUE"
+        )
         async with wallet.db.connect() as conn:
             await conn.execute(
                 f"""

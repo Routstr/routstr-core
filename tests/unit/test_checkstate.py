@@ -243,6 +243,31 @@ async def test_scan_removes_spent_and_leaves_pending_alone(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+async def test_scan_leaves_the_inputs_of_a_melt_in_progress(tmp_path: Path) -> None:
+    w, ps = await _stored_wallet(tmp_path, 3)
+    # A payout took the first coin after this scan's snapshot, and the mint
+    # calls it spent before the payment is final.
+    row = ps[0].model_copy()
+    await w.set_reserved_for_send([row], reserved=True)
+    await w.set_reserved_for_melt([row], reserved=True, quote_id="melt")
+    _report_states(w, {p.secret: ProofSpentState.spent for p in ps[:2]})
+
+    assert await filter_unspent_proofs(ps, w) == ps[2:]
+    assert w.proofs == ps[2:]
+    used = await get_proofs(db=w.db, table="proofs_used")
+    assert [p.secret for p in used] == [ps[1].secret]
+
+    # The payment fails: releasing it by quote id makes the coin spendable.
+    inputs = await get_proofs(db=w.db, melt_id="melt")
+    await w.set_reserved_for_melt(inputs, reserved=False, quote_id=None)
+    rows = await get_proofs(db=w.db)
+    assert [(p.secret, bool(p.reserved)) for p in rows] == [
+        (ps[0].secret, False),
+        (ps[2].secret, False),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_spent_proof_already_in_the_used_table_is_still_removed(
     tmp_path: Path,
 ) -> None:
