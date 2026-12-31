@@ -24,6 +24,7 @@ from routstr.payment.models import Architecture, Model, Pricing
 from routstr.upstream import base
 from routstr.upstream.azure import AzureUpstreamProvider
 from routstr.upstream.base import BaseUpstreamProvider
+from routstr.upstream.openrouter import OpenRouterUpstreamProvider
 
 GPT = "openai/gpt-5.4"
 STANDARD = 2000
@@ -425,6 +426,61 @@ async def test_disconnect_is_charged_at_the_served_tier(api: str) -> None:
     # OpenAI echoes the request's "auto" until a tier has been assigned.
     assert await msats("priority", "auto") == 2 * standard
     assert await msats("flex", None) == standard
+
+
+UNPRICED_HANDLERS = [
+    *(pytest.param(*handler.values, False, id=str(handler.id)) for handler in HANDLERS),
+    *(pytest.param(api, "bearer", True, True, id=f"{api}-disconnect") for api in APIS),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "payment", "stream", "disconnect"), UNPRICED_HANDLERS)
+async def test_priority_forwarded_without_a_known_price_is_charged_as_held(
+    api: str, payment: str, stream: bool, disconnect: bool
+) -> None:
+    """The upstream reports USD costs, but this response has no cost or tier."""
+    model = make_model("vendor/unlisted-model")
+    reports_cost = OpenRouterUpstreamProvider("k")
+    no_cost = BaseUpstreamProvider(base_url="https://upstream.example", api_key="k")
+
+    async def msats(
+        requested: str | None,
+        served: str | None = None,
+        provider: BaseUpstreamProvider = reports_cost,
+    ) -> int:
+        return await charge(
+            api,
+            payment,
+            stream=stream,
+            requested=requested,
+            served=(served, served),
+            measured=not disconnect,
+            disconnect=disconnect,
+            model=model,
+            provider=provider,
+        )
+
+    async def hold(tier: str) -> int:
+        body = {
+            "model": model.id,
+            "messages": [{"role": "user", "content": "hello " * 1000}],
+            "max_tokens": 500,
+            "service_tier": tier,
+        }
+        return await calculate_discounted_max_cost(
+            90_000, body, model, "v1/chat/completions", upstream=reports_cost
+        )
+
+    standard = await msats(None)
+    assert standard > 0
+    # Names of equal length, so the prompt estimates match.
+    for tier, baseline in (("priority", "standard"), ("fast", "auto")):
+        assert await hold(tier) == math.ceil(await hold(baseline) * 2.5)
+        assert await msats(tier) == math.ceil(standard * 2.5) <= await hold(tier)
+    assert await msats("priority", "default") == standard
+    # Not forwarded without a known price or a reported cost.
+    assert await msats("priority", provider=no_cost) == standard
 
 
 @pytest.mark.asyncio

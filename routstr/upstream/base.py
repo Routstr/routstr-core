@@ -82,7 +82,6 @@ from ..payment.pricing_tiers import (
 )
 from ..payment.usage import UsageFieldPresence
 from ..payment.usage_multipliers import (
-    is_billable_service_tier,
     is_forwarded_service_tier,
     pricing_dimensions,
     response_pricing_dimensions,
@@ -497,12 +496,12 @@ def _response_header_service_tier(response: httpx.Response | None) -> str | None
 
 
 def _request_service_tier(
-    request_body: bytes | None, model_obj: Model | None
+    request_body: bytes | None, model_obj: Model | None, reports_usd_cost: bool
 ) -> str | None:
-    """The requested ``service_tier``, unless it was stripped as unpriced.
+    """The requested ``service_tier``, unless it was stripped before forwarding.
 
-    ``request_body`` may be the client's original, so the price is checked here
-    as well as when forwarding.
+    ``request_body`` may be the client's original, so the forwarding check is
+    repeated here.
     """
     if not request_body:
         return None
@@ -513,7 +512,7 @@ def _request_service_tier(
     if not isinstance(parsed, dict):
         return None
     raw = parsed.get("service_tier")
-    if not is_billable_service_tier(raw, model_obj):
+    if not is_forwarded_service_tier(raw, model_obj, reports_usd_cost):
         return None
     tier = pricing_dimensions(parsed).get("service_tier")
     # An upstream that ignored ``flex`` charged the standard rate, so only a
@@ -641,7 +640,7 @@ def _billing_response_with_service_tier(
             result, request_body, model_obj, upstream
         )
 
-    req_tier = _request_service_tier(request_body, model_obj)
+    req_tier = _request_service_tier(request_body, model_obj, upstream.reports_usd_cost)
     if req_tier is not None:
         return {**result, "service_tier": req_tier}
 
