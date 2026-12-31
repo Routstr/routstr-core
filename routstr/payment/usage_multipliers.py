@@ -168,6 +168,23 @@ def is_billable_service_tier(value: object, model: Model | None = None) -> bool:
     )
 
 
+def is_forwarded_service_tier(
+    value: object, model: Model | None = None, reports_usd_cost: bool = False
+) -> bool:
+    """True for a tier this node can bill, so it may reach the upstream.
+
+    ``priority`` (alias ``fast``) needs no known price when the upstream reports
+    its own USD cost. Fixed pricing bills no multiplier, so it forwards no tier
+    that costs more than standard.
+    """
+    if settings.fixed_pricing:
+        return is_billable_service_tier(value)
+    return is_billable_service_tier(value, model) or (
+        reports_usd_cost
+        and _normalize_dimension_value(value, "service_tier") == "priority"
+    )
+
+
 def sanitize_request_service_tier(
     data: dict[str, Any],
     model: Model | None = None,
@@ -175,11 +192,8 @@ def sanitize_request_service_tier(
 ) -> bool:
     """Ensure forwarded requests never carry an unpriced ``service_tier``.
 
-    Baseline tiers, ``flex`` and tiers with a known price for ``model`` are
-    normalized and forwarded. ``priority`` (alias ``fast``) needs no known price
-    when the upstream reports its own USD cost. Anything else is stripped, so
-    the request runs, and is billed, at the standard rate. Fixed pricing bills
-    no multiplier, so it strips the priced tiers too.
+    Tiers accepted by ``is_forwarded_service_tier`` are normalized. Anything
+    else is stripped, so the request runs, and is billed, at the standard rate.
 
     Returns ``True`` if ``data`` was modified.
     """
@@ -187,13 +201,7 @@ def sanitize_request_service_tier(
         return False
     raw = data["service_tier"]
     normalized = _normalize_dimension_value(raw, "service_tier")
-    if settings.fixed_pricing:
-        billable = is_billable_service_tier(raw)
-    else:
-        billable = is_billable_service_tier(raw, model) or (
-            reports_usd_cost and normalized == "priority"
-        )
-    if billable:
+    if is_forwarded_service_tier(raw, model, reports_usd_cost):
         if raw != normalized:
             data["service_tier"] = normalized
             return True

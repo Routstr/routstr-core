@@ -215,6 +215,7 @@ async def test_stripped_priority_is_held_and_billed_as_standard() -> None:
     # Chat settlement is given the client's original body.
     billed = _billing_response_with_service_tier(
         {"usage": {}},
+        upstream=provider,
         request_body=json.dumps({"service_tier": "priority"}).encode(),
         model_obj=model,
     )

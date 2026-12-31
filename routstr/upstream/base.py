@@ -57,6 +57,7 @@ from ..payment.cost_calculation import (
     CostDataError,
     CostMetadata,
     MaxCostData,
+    _resolve_usd_cost,
     calculate_cost,
     calculate_flat_cost,
     cost_field,
@@ -82,9 +83,11 @@ from ..payment.pricing_tiers import (
 from ..payment.usage import UsageFieldPresence
 from ..payment.usage_multipliers import (
     is_billable_service_tier,
+    is_forwarded_service_tier,
     pricing_dimensions,
     response_pricing_dimensions,
     sanitize_request_service_tier,
+    service_tier_multipliers,
 )
 from ..wallet import (
     SPENT_TOKEN_CODES,
@@ -529,9 +532,72 @@ def _requested_dimensions(body: Mapping[str, object]) -> dict[str, str]:
     return dims
 
 
+# Provider and model pairs already warned about, so a deployment that always
+# runs as priority logs once per process.
+_unrequested_premium_warned: set[tuple[str, str]] = set()
+
+
+def _bill_unrequested_premium_as_standard(
+    billing: dict[str, Any],
+    request_body: bytes | None,
+    model_obj: Model | None,
+    upstream: BaseUpstreamProvider,
+) -> dict[str, Any]:
+    """Replace a served premium tier that this node did not forward.
+
+    An operator can make a tier the default at the provider (an Azure
+    deployment set to ``priority``). The client did not ask for it and the hold
+    does not cover it, so the client pays the standard rate.
+    """
+    usage = billing.get("usage")
+    if _resolve_usd_cost(usage if isinstance(usage, dict) else {}, billing) > 0:
+        return billing
+    served = response_pricing_dimensions(billing)["service_tier"]
+    model_id = model_obj.id if model_obj else str(billing.get("model") or "unknown")
+    rates = service_tier_multipliers(
+        model_obj.usage_multipliers if model_obj else None,
+        served,
+        model_id,
+        model_obj.litellm_cost_key if model_obj else None,
+    )
+    if max(rates) <= 1.0:
+        return billing
+
+    request = parse_json_body(request_body)
+    was_requested = pricing_dimensions(request).get("service_tier") == served
+    if was_requested and is_forwarded_service_tier(
+        request.get("service_tier"), model_obj, upstream.reports_usd_cost
+    ):
+        return billing
+
+    warned = (upstream.provider_type, model_id)
+    if warned not in _unrequested_premium_warned:
+        _unrequested_premium_warned.add(warned)
+        logger.warning(
+            "Upstream served a premium service_tier that was not forwarded; "
+            "billing the standard rate",
+            extra={
+                "provider": upstream.provider_type,
+                "model": model_id,
+                "service_tier": served,
+            },
+        )
+
+    standard = {**billing, "service_tier": "default"}
+    for envelope in ("response", "message"):
+        if isinstance(nested := standard.get(envelope), dict):
+            standard[envelope] = nested = {**nested, "service_tier": "default"}
+            if isinstance(nested.get("usage"), dict):
+                nested["usage"] = {**nested["usage"], "service_tier": "default"}
+    if isinstance(usage, dict):
+        standard["usage"] = {**usage, "service_tier": "default"}
+    return standard
+
+
 def _billing_response_with_service_tier(
     response_data: dict[str, Any],
     *,
+    upstream: BaseUpstreamProvider,
     response: httpx.Response | None = None,
     request_body: bytes | None = None,
     model_obj: Model | None = None,
@@ -547,6 +613,8 @@ def _billing_response_with_service_tier(
        like Fireworks that honor ``service_tier: "priority"`` without echoing
        it in responses).
 
+    A reported premium tier that was not forwarded is billed as standard.
+
     Never mutates ``response_data`` so client-visible JSON stays unchanged.
     """
     result = response_data
@@ -561,15 +629,17 @@ def _billing_response_with_service_tier(
             if missing_usage_dims:
                 result = {**result, "usage": {**usage, **missing_usage_dims}}
 
+    if "service_tier" not in response_pricing_dimensions(result):
+        reported = (observed_dimensions or {}).get(
+            "service_tier"
+        ) or _response_header_service_tier(response)
+        if reported is not None:
+            result = {**result, "service_tier": reported}
+
     if "service_tier" in response_pricing_dimensions(result):
-        return result
-
-    if observed_dimensions and "service_tier" in observed_dimensions:
-        return {**result, "service_tier": observed_dimensions["service_tier"]}
-
-    header_tier = _response_header_service_tier(response)
-    if header_tier is not None:
-        return {**result, "service_tier": header_tier}
+        return _bill_unrequested_premium_as_standard(
+            result, request_body, model_obj, upstream
+        )
 
     req_tier = _request_service_tier(request_body, model_obj)
     if req_tier is not None:
@@ -1818,6 +1888,7 @@ class BaseUpstreamProvider:
                             fresh_key,
                             _billing_response_with_service_tier(
                                 usage_estimator.response_data(last_model_seen),
+                                upstream=self,
                                 response=response,
                                 request_body=request_body,
                                 model_obj=model_obj,
@@ -2022,6 +2093,7 @@ class BaseUpstreamProvider:
                             )
                             adjustment_input = _billing_response_with_service_tier(
                                 adjustment_input,
+                                upstream=self,
                                 response=response,
                                 request_body=request_body,
                                 model_obj=model_obj,
@@ -2194,6 +2266,7 @@ class BaseUpstreamProvider:
                 key,
                 _billing_response_with_service_tier(
                     response_json,
+                    upstream=self,
                     response=response,
                     request_body=request_body,
                     model_obj=model_obj,
@@ -2352,6 +2425,7 @@ class BaseUpstreamProvider:
                             fresh_key,
                             _billing_response_with_service_tier(
                                 fallback_input,
+                                upstream=self,
                                 response=response,
                                 request_body=request_body,
                                 model_obj=model_obj,
@@ -2507,6 +2581,7 @@ class BaseUpstreamProvider:
                             )
                             adjustment_input = _billing_response_with_service_tier(
                                 adjustment_input,
+                                upstream=self,
                                 response=response,
                                 request_body=request_body,
                                 model_obj=model_obj,
@@ -2728,6 +2803,7 @@ class BaseUpstreamProvider:
                 key,
                 _billing_response_with_service_tier(
                     response_json,
+                    upstream=self,
                     response=response,
                     request_body=request_body,
                     model_obj=model_obj,
@@ -3179,6 +3255,7 @@ class BaseUpstreamProvider:
                         fresh_key,
                         _billing_response_with_service_tier(
                             billing_data,
+                            upstream=self,
                             response=response,
                             request_body=request_body,
                             model_obj=model_obj,
@@ -3483,6 +3560,7 @@ class BaseUpstreamProvider:
                                     fresh_key,
                                     _billing_response_with_service_tier(
                                         combined_data,
+                                        upstream=self,
                                         response=response,
                                         request_body=request_body,
                                         model_obj=model_obj,
@@ -3599,6 +3677,7 @@ class BaseUpstreamProvider:
                 key,
                 _billing_response_with_service_tier(
                     response_json,
+                    upstream=self,
                     response=response,
                     request_body=request_body,
                     model_obj=model_obj,
@@ -5489,6 +5568,7 @@ class BaseUpstreamProvider:
                 "model": model or "unknown",
                 **usage_estimator.envelope_cost,
             },
+            upstream=self,
             response=response,
             request_body=request_body,
             model_obj=model_obj,
@@ -5677,6 +5757,7 @@ class BaseUpstreamProvider:
             cost_data = await self.get_x_cashu_cost(
                 _billing_response_with_service_tier(
                     response_json,
+                    upstream=self,
                     response=response,
                     request_body=request_body,
                     model_obj=model_obj,
@@ -6674,6 +6755,7 @@ class BaseUpstreamProvider:
                 "model": model or "unknown",
                 **usage_estimator.envelope_cost,
             },
+            upstream=self,
             response=response,
             request_body=request_body,
             model_obj=model_obj,
@@ -6846,6 +6928,7 @@ class BaseUpstreamProvider:
             cost_data = await self.get_x_cashu_cost(
                 _billing_response_with_service_tier(
                     response_json,
+                    upstream=self,
                     response=response,
                     request_body=request_body,
                     model_obj=model_obj,

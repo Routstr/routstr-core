@@ -21,6 +21,8 @@ from routstr.core.settings import settings
 from routstr.payment.cost_calculation import CostData, calculate_cost
 from routstr.payment.helpers import calculate_discounted_max_cost
 from routstr.payment.models import Architecture, Model, Pricing
+from routstr.upstream import base
+from routstr.upstream.azure import AzureUpstreamProvider
 from routstr.upstream.base import BaseUpstreamProvider
 
 GPT = "openai/gpt-5.4"
@@ -174,10 +176,11 @@ async def charge(
     measured: bool = True,
     disconnect: bool = False,
     model: Model | None = None,
+    provider: BaseUpstreamProvider | None = None,
     **last: Any,
 ) -> int:
     """Run one handler over a faked upstream response and return its charge."""
-    provider = BaseUpstreamProvider(
+    provider = provider or BaseUpstreamProvider(
         base_url="https://upstream.example", api_key="k", provider_fee=1.0
     )
     model = model or make_model()
@@ -300,6 +303,86 @@ async def test_every_handler_charges_the_served_tier(
     assert await msats("ultrafast", None) == STANDARD
 
 
+def azure() -> AzureUpstreamProvider:
+    return AzureUpstreamProvider(
+        base_url="https://azure.example", api_key="k", api_version="2024-02-15-preview"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "payment", "stream"), HANDLERS)
+async def test_premium_tier_set_on_the_azure_deployment_is_charged_as_standard(
+    api: str, payment: str, stream: bool
+) -> None:
+    async def msats(
+        requested: str | None, *served: str | None, model_id: str = GPT
+    ) -> int:
+        return await charge(
+            api,
+            payment,
+            stream=stream,
+            requested=requested,
+            served=(served[0], served[1]),
+            model=make_model(model_id),
+            provider=azure(),
+        )
+
+    for requested in (None, "auto", "default", "flex"):
+        assert await msats(requested, None, "priority") == STANDARD
+        assert await msats(requested, "priority", "priority") == STANDARD
+        assert await msats(requested, None, "fast") == STANDARD
+    # Not forwarded, because this model has no known priority price.
+    assert await msats("priority", None, "priority", model_id="x/none") == STANDARD
+    assert await msats(None, None, "flex") == STANDARD / 2
+    # A forwarded priority request pays what was served.
+    assert await msats("priority", None, "priority") == 2 * STANDARD
+    assert await msats("fast", None, "priority") == 2 * STANDARD
+    assert await msats("priority", "priority", "default") == STANDARD
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "payment"), STREAMS)
+async def test_tier_reported_only_on_the_first_chunk_is_charged_as_standard(
+    api: str, payment: str
+) -> None:
+    assert (
+        await charge(
+            api, payment, stream=True, served=("priority", None), provider=azure()
+        )
+        == STANDARD
+    )
+
+
+@pytest.mark.asyncio
+async def test_unrequested_premium_warns_once_per_provider_and_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(base, "_unrequested_premium_warned", set())
+    warning = MagicMock()
+    monkeypatch.setattr(base.logger, "warning", warning)
+
+    async def serve(model_id: str, **last: Any) -> None:
+        await charge(
+            "chat",
+            "bearer",
+            stream=False,
+            served=(None, "priority"),
+            model=make_model(model_id),
+            provider=azure(),
+            **last,
+        )
+
+    # A reported USD cost is billed as is, so there is nothing to absorb.
+    await serve(GPT, cost=0.003)
+    warning.assert_not_called()
+    for model_id in (GPT, GPT, "openai/gpt-5.5"):
+        await serve(model_id)
+    assert [call.kwargs["extra"] for call in warning.call_args_list] == [
+        {"provider": "azure", "model": model_id, "service_tier": "priority"}
+        for model_id in (GPT, "openai/gpt-5.5")
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("api", "payment", "stream"), HANDLERS)
 async def test_missing_usage_is_charged_at_the_served_tier(
@@ -400,6 +483,7 @@ async def test_tier_price_ignores_the_public_alias(
             "chat",
             "bearer",
             stream=False,
+            requested=tier,
             served=(None, tier),
             model=make_model(model_id, alias),
         )

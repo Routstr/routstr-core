@@ -505,6 +505,7 @@ def test_unreported_flex_is_not_discounted_but_unreported_priority_is_charged() 
     def tier_billed(requested: str, model_id: str) -> object:
         return _billing_response_with_service_tier(
             {"usage": {}},
+            upstream=BaseUpstreamProvider(base_url="https://up.example", api_key="k"),
             request_body=json.dumps({"service_tier": requested}).encode(),
             model_obj=_make_model(model_id),
         ).get("service_tier")
@@ -798,6 +799,7 @@ async def test_streaming_responses_api_propagates_nested_service_tier() -> None:
             key=key,
             max_cost_for_model=5_000,
             model_obj=model,
+            request_body=b'{"service_tier":"priority"}',
         )
         async for _ in resp.body_iterator:
             pass
@@ -887,6 +889,7 @@ async def test_x_cashu_streaming_chat_and_responses_bill_priority_service_tier(
         unit="msat",
         max_cost_for_model=5_000,
         model_obj=model,
+        request_body=b'{"service_tier":"priority"}',
         _refund=refund_mock,
     )
     assert chat_resp.headers["X-Routstr-Cost-Msats"] == "1250"
@@ -909,6 +912,7 @@ async def test_x_cashu_streaming_chat_and_responses_bill_priority_service_tier(
         unit="msat",
         max_cost_for_model=5_000,
         model_obj=model,
+        request_body=b'{"service_tier":"priority"}',
         _refund=refund_mock_2,
     )
     assert responses_resp.headers["X-Routstr-Cost-Msats"] == "1250"
