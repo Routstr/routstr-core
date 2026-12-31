@@ -32,6 +32,7 @@ def upgrade() -> None:
         sa.Column("counter", sa.BigInteger(), nullable=False),
         sa.Column("count", sa.Integer(), nullable=False),
         sa.Column("created_at", sa.BigInteger(), nullable=False),
+        sa.Column("paid_seen_at", sa.BigInteger(), nullable=True),
         sa.PrimaryKeyConstraint("mint_url", "quote_id"),
     )
 

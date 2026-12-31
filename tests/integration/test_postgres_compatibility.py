@@ -222,6 +222,7 @@ def test_no_column_that_holds_money_or_time_is_int4(migrated_postgres: str) -> N
         "analytics_v2_outbox.kind",
         "lightning_invoices.mint_counter",
         "lightning_invoices.mint_outputs",
+        "melt_change_outputs.count",
         "model_paths.id",
         "model_paths.upstream_provider_id",
         "models.context_length",

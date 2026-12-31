@@ -18,7 +18,7 @@ from cashu.core.base import Proof
 from cashu.core.helpers import calculate_number_of_blank_outputs
 from cashu.wallet.crud import bump_secret_derivation, get_proofs
 from cashu.wallet.wallet import Wallet
-from sqlmodel import col, delete
+from sqlmodel import col, delete, update
 
 from ..core.db import MeltChangeOutputs, create_session
 from ..core.logging import get_logger
@@ -27,7 +27,8 @@ from ..mint import run_mint_operation
 logger = get_logger(__name__)
 
 # CDK commits a quote as paid before it stores the change signatures, so a paid
-# quote with nothing to restore is only believed once it is this old.
+# quote with nothing to restore is only believed this long after it was first
+# seen paid. A payment can be pending for longer than that.
 UNSIGNED_CHANGE_TTL_SECONDS = 24 * 3600
 
 
@@ -108,13 +109,14 @@ async def _recover_melt_change(wallet: Wallet, quote_id: str) -> int:
         record = await session.get(MeltChangeOutputs, (mint_url, quote_id))
     if record is None:
         return 0
+    paid_seen_at = record.paid_seen_at
+    if paid_seen_at is None:
+        paid_seen_at = await _record_paid_seen(mint_url, quote_id)
 
     secrets, rs, paths = await wallet.generate_secrets_from_to(
         record.counter, record.counter + record.count - 1, keyset_id=record.keyset_id
     )
-    stored = {
-        proof.secret for proof in await get_proofs(db=wallet.db, id=record.keyset_id)
-    }
+    stored = await _stored_secrets(wallet, secrets)
     # Asked before anything is stored: change that was recovered earlier and
     # spent since must not come back, even if this attempt stops halfway.
     unstored = [
@@ -177,11 +179,8 @@ async def _recover_melt_change(wallet: Wallet, quote_id: str) -> int:
         proof.amount for proof in restored if proof.secret in spendable_secrets
     )
 
-    change_found = bool(restored or spent or stored.intersection(secrets))
-    if (
-        not change_found
-        and record.created_at > time.time() - UNSIGNED_CHANGE_TTL_SECONDS
-    ):
+    change_found = bool(restored or spent or stored)
+    if not change_found and paid_seen_at > time.time() - UNSIGNED_CHANGE_TTL_SECONDS:
         logger.info(
             "Paid melt has no change signatures yet; its record is kept",
             extra={"mint_url": mint_url, "quote_id": quote_id},
@@ -199,6 +198,35 @@ async def _recover_melt_change(wallet: Wallet, quote_id: str) -> int:
         },
     )
     return recovered
+
+
+async def _stored_secrets(wallet: Wallet, secrets: list[str]) -> set[str]:
+    """Which of ``secrets`` the wallet database holds, reserved coins included.
+
+    Looked up one by one: coins handed out in tokens are never removed, and
+    ``get_proofs`` would hash every one of them on the event loop.
+    """
+    async with wallet.db.connect() as conn:
+        return {
+            secret
+            for secret in secrets
+            if await conn.fetchone(
+                "SELECT 1 FROM proofs WHERE secret = :secret", {"secret": secret}
+            )
+        }
+
+
+async def _record_paid_seen(mint_url: str, quote_id: str) -> int:
+    now = int(time.time())
+    async with create_session() as session:
+        await session.exec(  # type: ignore[call-overload]
+            update(MeltChangeOutputs)
+            .where(col(MeltChangeOutputs.mint_url) == mint_url)
+            .where(col(MeltChangeOutputs.quote_id) == quote_id)
+            .values(paid_seen_at=now)
+        )
+        await session.commit()
+    return now
 
 
 async def _delete_record(mint_url: str, quote_id: str) -> None:

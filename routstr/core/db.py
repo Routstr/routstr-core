@@ -1306,6 +1306,7 @@ class MeltChangeOutputs(SQLModel, table=True):  # type: ignore
     created_at: int = Field(
         default_factory=lambda: int(time.time()), sa_type=UnixTimestamp
     )
+    paid_seen_at: int | None = Field(default=None, sa_type=UnixTimestamp)
 
 
 class NsecState(str, Enum):

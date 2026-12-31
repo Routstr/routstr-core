@@ -44,7 +44,10 @@ from routstr.payment.lnurl import (
     MeltUnpaidError,
     raw_send_to_lnurl,
 )
-from routstr.payment.melt_change import UNSIGNED_CHANGE_TTL_SECONDS
+from routstr.payment.melt_change import (
+    UNSIGNED_CHANGE_TTL_SECONDS,
+    recover_melt_change,
+)
 
 MINT_URL = "https://mint.test"
 LIGHTNING_FEE = 1
@@ -645,21 +648,96 @@ async def test_change_signed_after_the_quote_is_paid_is_recovered() -> None:
         assert await _records() == []
 
 
-async def test_paid_melt_without_any_change_is_dropped_once_old() -> None:
+async def _age_paid_seen_at(seconds: int) -> None:
+    async with create_session() as session:
+        for record in (await session.exec(select(MeltChangeOutputs))).all():
+            assert record.paid_seen_at is not None
+            record.paid_seen_at -= seconds
+            session.add(record)
+        await session.commit()
+
+
+async def test_long_pending_melt_keeps_its_record_when_first_seen_paid() -> None:
+    """The wait for change signatures starts at the payment, not the dispatch."""
     mint = FakeMint(melt_reply="pending")
     async with node_process(mint) as wallet:
         await _fund(wallet, mint, [1024])
         quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        await _age_records(UNSIGNED_CHANGE_TTL_SECONDS + 1)
         mint.settle(quote_id)
-        mint.signatures = {}
+        signatures, mint.signatures = mint.signatures, {}
 
-        await _age_records(MIN_RECORD_AGE_SECONDS + 1)
         await recover_settled_melts()
         assert len(await _records()) == 1
 
-        await _age_records(UNSIGNED_CHANGE_TTL_SECONDS)
+        mint.signatures = signatures
+        await recover_settled_melts()
+        assert await _spendable(mint) == CHANGE
+        assert await _records() == []
+
+
+async def test_paid_melt_without_change_expires_a_day_after_first_seen_paid() -> None:
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        await _age_records(MIN_RECORD_AGE_SECONDS + 1)
+        await recover_settled_melts()
+        assert (await _records())[0].paid_seen_at is None
+
+        mint.settle(quote_id)
+        mint.signatures = {}
+        await recover_settled_melts()
+        await _age_paid_seen_at(UNSIGNED_CHANGE_TTL_SECONDS - 60)
+        # Seeing it paid again must not restart the wait.
+        await recover_settled_melts()
+        assert len(await _records()) == 1
+
+        await _age_paid_seen_at(61)
         await recover_settled_melts()
         assert await _records() == []
+
+
+async def test_recovery_finds_change_that_was_handed_out_since() -> None:
+    """Coins sent in a token stay in the table as reserved."""
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        record = (await _records())[0]
+        mint.settle(quote_id)
+        await routstr_wallet.check_bolt11_payment_status(MINT_URL, "sat", quote_id)
+        wallet = await routstr_wallet.get_wallet(MINT_URL, "sat", force_reload=True)
+        await wallet.set_reserved_for_send(list(wallet.proofs), reserved=True)
+        async with create_session() as session:
+            session.add(MeltChangeOutputs(**record.model_dump()))
+            await session.commit()
+
+        # Missing them would store the same secrets twice, which fails and keeps
+        # the record forever.
+        await routstr_wallet.check_bolt11_payment_status(MINT_URL, "sat", quote_id)
+        assert await _records() == []
+        assert await _spendable(mint) == 0
+
+
+async def test_recovery_does_not_build_the_other_coins_of_the_keyset() -> None:
+    """Building a coin hashes to the curve on the event loop, and coins handed
+    out in tokens are never removed."""
+    mint = FakeMint(melt_reply="pending")
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        quote_id, _ = await _pay_owner(wallet, PAYOUT)
+        handed_out = [mint.issue(1) for _ in range(300)]
+        await wallet._store_proofs(handed_out)
+        await wallet.set_reserved_for_send(handed_out, reserved=True)
+        mint.settle(quote_id)
+
+        with patch(
+            "cashu.core.base.hash_to_curve", wraps=b_dhke.hash_to_curve
+        ) as hashed:
+            await recover_melt_change(wallet, quote_id)
+        assert hashed.call_count < len(handed_out)
+        assert await _spendable(mint) == CHANGE
 
 
 async def test_leftover_record_does_not_bring_back_spent_change() -> None:
