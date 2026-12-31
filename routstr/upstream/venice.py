@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -118,17 +119,25 @@ def _native_image_request(request: dict, book: ImagePricing | None) -> dict | No
 
 # Venice runs search itself and reports it back through ``venice_parameters``;
 # it has no Anthropic-shaped server tool and rejects the ``web_search_options``
-# that litellm's Anthropic adapter derives from one. ``auto`` matches Anthropic
-# semantics, where declaring the tool leaves the decision to the model.
-# Citations are asked for because litellm's Anthropic response translation
-# carries no ``venice_parameters``, so the inline ``^n^`` markers Venice writes
-# into the text are the only way a caller sees that sources were used.
-_WEB_SEARCH_SUFFIX = ":enable_web_search=auto&enable_web_citations=true"
+# that litellm's Anthropic adapter derives from one. ``auto`` leaves the decision
+# to the model, as declaring the tool does at Anthropic. ``on`` is for a request
+# that can only mean a search: under ``auto`` Venice sometimes skips it and the
+# model invents the results (issue #992).
+# Sources are asked for "as documents" because Venice then opens the stream with
+# them as a tool call, which litellm passes on; it drops the ``venice_parameters``
+# they would otherwise arrive in.
+_WEB_SEARCH_SUFFIX = (
+    ":enable_web_search={mode}&enable_web_citations=true"
+    "&return_search_results_as_documents=true"
+)
+
+# The id Venice gives that tool call.
+_SEARCH_DOCUMENTS_CALL_ID = "web_search_call"
 
 # Anthropic web-search constraints with no Venice equivalent. Honouring the
 # request means enforcing them, so a request that sets one is refused rather
 # than answered by a search that ignored it. ``max_uses`` is absent on purpose:
-# ``auto`` runs at most one search per request, so any cap of 1 or more is
+# Venice runs at most one search per request, so any cap of 1 or more is
 # already met, while domain filters and location would be silently ignored.
 # Only ``max_uses: 0``, a request for no search at all, cannot be honoured.
 _UNENFORCEABLE_WEB_SEARCH_KEYS = frozenset(
@@ -199,6 +208,108 @@ async def _drop_encrypted_reasoning(
         if held is not None:
             for pending in held:
                 yield encode(shift(pending))
+    finally:
+        await aclose_if_needed(upstream)
+
+
+def _search_result_blocks(arguments: str) -> list[dict]:
+    """Venice's search documents as Anthropic's server-tool block pair."""
+    content: list[dict] | dict
+    try:
+        content = [
+            {
+                "type": "web_search_result",
+                "url": document["url"],
+                "title": document.get("title") or document["url"],
+                "encrypted_content": "",
+                "page_age": document.get("published_at"),
+            }
+            for document in json.loads(arguments)["documents"]
+            if document.get("url")
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        logger.warning("Unreadable Venice search documents")
+        content = {"type": "web_search_tool_result_error", "error_code": "unavailable"}
+    search_id = f"srvtoolu_{uuid.uuid4().hex}"
+    return [
+        # Venice does not report the query it ran.
+        {"type": "server_tool_use", "id": search_id, "name": "web_search", "input": {}},
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": search_id,
+            "content": content,
+        },
+    ]
+
+
+async def _surface_search_results(
+    upstream: AsyncIterator[Any],
+) -> AsyncGenerator[bytes, None]:
+    """Turn Venice's search-documents call into search result blocks.
+
+    Left alone it reaches the client as a call to a tool to run. One block
+    becomes two, so later indices shift up. Venice ends such a turn as one that
+    calls a tool, which holds only if the model also called one of the client's.
+    """
+    encode = messages_dispatch.encode_sse
+    sse_buffer = b""
+    search_index: int | None = None
+    arguments = ""
+    searches = 0
+    client_tool_called = False
+
+    try:
+        async for chunk in upstream:
+            events, sse_buffer = messages_dispatch.events_from_chunk(chunk, sse_buffer)
+            for event in events:
+                etype = event.get("type")
+                index = event.get("index")
+                block = event.get("content_block") or {}
+                if (
+                    etype == "content_block_start"
+                    and block.get("type") == "tool_use"
+                    and block.get("id") == _SEARCH_DOCUMENTS_CALL_ID
+                ):
+                    search_index, arguments = index, ""
+                    continue
+                if search_index is not None and index == search_index:
+                    if etype == "content_block_delta":
+                        delta = event.get("delta") or {}
+                        arguments += delta.get("partial_json") or ""
+                    elif etype == "content_block_stop":
+                        first = search_index + searches
+                        for offset, result in enumerate(
+                            _search_result_blocks(arguments)
+                        ):
+                            position = {"index": first + offset}
+                            yield encode(
+                                {
+                                    "type": "content_block_start",
+                                    **position,
+                                    "content_block": result,
+                                }
+                            )
+                            yield encode({"type": "content_block_stop", **position})
+                        searches += 1
+                        search_index = None
+                    continue
+                if block.get("type") == "tool_use":
+                    client_tool_called = True
+                if searches and isinstance(index, int):
+                    event = {**event, "index": index + searches}
+                if searches and etype == "message_delta":
+                    usage = {
+                        **(event.get("usage") or {}),
+                        "server_tool_use": {"web_search_requests": searches},
+                    }
+                    delta = event.get("delta") or {}
+                    if (
+                        delta.get("stop_reason") == "tool_use"
+                        and not client_tool_called
+                    ):
+                        delta = {**delta, "stop_reason": "end_turn"}
+                    event = {**event, "delta": delta, "usage": usage}
+                yield encode(event)
     finally:
         await aclose_if_needed(upstream)
 
@@ -499,7 +610,7 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
     def transform_messages_stream(
         self, stream: AsyncIterator[Any]
     ) -> AsyncIterator[Any]:
-        return _drop_encrypted_reasoning(stream)
+        return _surface_search_results(_drop_encrypted_reasoning(stream))
 
     def adapt_messages_request(self, body: dict, model_obj: Model) -> str:
         _merge_cache_marked_system(body)
@@ -524,7 +635,6 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
         tool_choice = body.get("tool_choice")
         search_disabled = tool_choice_disables_tools(tool_choice)
         if not search_disabled:
-            # Venice runs at most one search in auto mode.
             unenforceable = sorted(
                 {
                     key
@@ -554,18 +664,10 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
                     code="UNSUPPORTED_WEB_SEARCH_OPTION",
                     details={"unsupported_options": unenforceable},
                 )
-            if (
-                isinstance(tool_choice, dict)
-                and tool_choice.get("name") == "web_search"
-            ):
-                raise UpstreamError(
-                    "Venice web search cannot be forced through tool_choice; it is "
-                    "decided by the model",
-                    status_code=400,
-                    code="UNSUPPORTED_WEB_SEARCH_OPTION",
-                    details={"unsupported_options": ["tool_choice"]},
-                )
 
+        search_forced = (
+            isinstance(tool_choice, dict) and tool_choice.get("name") == "web_search"
+        )
         remaining = [tool for tool in tools if not _is_web_search_tool(tool)]
         if remaining:
             # A caller's ``tool_choice: any`` is kept and litellm maps it to
@@ -574,12 +676,18 @@ class VeniceUpstreamProvider(BaseUpstreamProvider):
             # Deliberate: OpenRouter never rewrites tool_choice for web search
             # either, and guessing an alternative would change caller intent.
             body["tools"] = remaining
+            if search_forced:
+                # Venice's switch does the forcing; the tool it names is gone.
+                body.pop("tool_choice", None)
         else:
             body.pop("tools", None)
             # tool_choice without tools is rejected by OpenAI-shaped upstreams.
             body.pop("tool_choice", None)
 
-        return "" if search_disabled else _WEB_SEARCH_SUFFIX
+        if search_disabled:
+            return ""
+        mode = "on" if search_forced or not remaining else "auto"
+        return _WEB_SEARCH_SUFFIX.format(mode=mode)
 
     async def _fetch_provider_models(self) -> dict:
         url = f"{self.base_url.rstrip('/')}/models"

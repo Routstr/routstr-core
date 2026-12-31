@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Keep parallel tool calls apart in translated `/v1/messages` streams. Calls that
+  arrived together were merged into one `tool_use` block with unparseable input.
+- Return Venice's web search sources on `/v1/messages` as
+  `web_search_tool_result` blocks, and always search when `web_search` is the
+  only tool or is named in `tool_choice`. Routes where the search tool would be
+  dropped now answer `400 UNSUPPORTED_WEB_SEARCH` instead of inventing results.
 - Security: a top-up token from an untrusted mint could name a keyset id of a
   trusted mint and release refund proofs already handed out, so a later refund
   paid another user with spent ecash. Untrusted mints now get a throwaway wallet

@@ -21,6 +21,8 @@ from urllib.parse import urlsplit
 
 import litellm
 
+from .parallel_tool_calls import install_parallel_tool_call_fix
+
 DEFAULT_PREFIX = "openai/"
 
 LITELLM_HOST_PREFIX_MAP: tuple[tuple[str, str], ...] = (
@@ -139,6 +141,8 @@ def configure_litellm() -> None:
       providers that don't accept them, instead of raising
       ``UnsupportedParamsError``. Set ``LITELLM_STRICT_PARAMS=1`` to opt
       out.
+    * Keeps parallel tool calls apart in translated ``/v1/messages`` streams
+      (see :mod:`parallel_tool_calls`).
     """
     global _configured
     if _configured:
@@ -158,5 +162,7 @@ def configure_litellm() -> None:
 
     if os.getenv("LITELLM_STRICT_PARAMS") != "1":
         litellm.drop_params = True
+
+    install_parallel_tool_call_fix()
 
     _configured = True

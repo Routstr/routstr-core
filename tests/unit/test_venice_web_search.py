@@ -18,6 +18,7 @@ import pytest
 from routstr.core.exceptions import UpstreamError
 from routstr.payment.models import Architecture, Model, Pricing
 from routstr.upstream.base import BaseUpstreamProvider
+from routstr.upstream.messages_dispatch import translates_web_search
 from routstr.upstream.venice import VeniceUpstreamProvider
 
 WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search"}
@@ -26,6 +27,13 @@ FUNCTION_TOOL = {
     "description": "Look something up",
     "input_schema": {"type": "object", "properties": {}},
 }
+
+
+def _suffix(mode: str) -> str:
+    return (
+        f":enable_web_search={mode}&enable_web_citations=true"
+        "&return_search_results_as_documents=true"
+    )
 
 
 def _model(model_id: str = "deepseek-v4-flash-0731") -> Model:
@@ -88,9 +96,7 @@ async def test_web_search_tool_never_reaches_venice_as_web_search_options() -> N
 
     assert "web_search_options" not in kwargs
     assert "tools" not in kwargs
-    assert kwargs["model"] == (
-        "openai/deepseek-v4-flash-0731:enable_web_search=auto&enable_web_citations=true"
-    )
+    assert kwargs["model"] == ("openai/deepseek-v4-flash-0731" + _suffix("on"))
     assert kwargs["api_base"] == "https://api.venice.ai/api/v1"
 
 
@@ -109,7 +115,7 @@ async def test_function_tools_survive_alongside_web_search() -> None:
     assert kwargs["tools"] == [FUNCTION_TOOL]
     assert kwargs["tool_choice"] == {"type": "tool", "name": "lookup"}
     assert "web_search_options" not in kwargs
-    assert kwargs["model"].endswith(":enable_web_search=auto&enable_web_citations=true")
+    assert kwargs["model"].endswith(_suffix("auto"))
 
 
 @pytest.mark.asyncio
@@ -227,19 +233,37 @@ def test_constraint_keys_stating_nothing_are_read_as_absent(
     assert provider.adapt_messages_request(_body(tools=[tool]), _model()) != ""
 
 
-def test_forcing_web_search_through_tool_choice_is_refused() -> None:
+@pytest.mark.parametrize("other_tools", [[], [FUNCTION_TOOL]])
+def test_tool_choice_naming_web_search_forces_the_search(
+    other_tools: list[dict[str, Any]],
+) -> None:
     provider = VeniceUpstreamProvider(api_key="sk-test")
     body = _body(
-        tools=[WEB_SEARCH_TOOL],
+        tools=[WEB_SEARCH_TOOL, *other_tools],
         tool_choice={"type": "tool", "name": "web_search"},
     )
 
+    assert provider.adapt_messages_request(body, _model()) == _suffix("on")
+    assert "tool_choice" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base_url", ["https://api.groq.com/openai/v1", "https://api.fireworks.ai/v1"]
+)
+async def test_search_tool_litellm_would_drop_is_refused(base_url: str) -> None:
+    provider = BaseUpstreamProvider(base_url=base_url, api_key="k")
+
     with pytest.raises(UpstreamError) as excinfo:
-        provider.adapt_messages_request(body, _model())
+        await _dispatch(provider, _body(tools=[WEB_SEARCH_TOOL]))
 
     assert excinfo.value.status_code == 400
-    assert excinfo.value.code == "UNSUPPORTED_WEB_SEARCH_OPTION"
-    assert excinfo.value.details == {"unsupported_options": ["tool_choice"]}
+    assert excinfo.value.code == "UNSUPPORTED_WEB_SEARCH"
+
+
+def test_unknown_litellm_support_does_not_refuse_search() -> None:
+    assert translates_web_search("aiml/", "m")
+    assert not translates_web_search("fireworks_ai/", "m")
 
 
 def test_web_search_only_request_drops_tool_choice() -> None:
@@ -255,7 +279,7 @@ def test_web_search_only_request_drops_tool_choice() -> None:
 
 @pytest.mark.asyncio
 async def test_claude_code_web_search_tool_is_accepted() -> None:
-    """Claude Code always sends ``max_uses: 8``; Venice's single ``auto``
+    """Claude Code always sends ``max_uses: 8``; Venice's single
     search already stays under any cap of one or more."""
     provider = VeniceUpstreamProvider(api_key="sk-test")
     tool = {
@@ -270,9 +294,7 @@ async def test_claude_code_web_search_tool_is_accepted() -> None:
 
     assert "web_search_options" not in kwargs
     assert "tools" not in kwargs
-    assert kwargs["model"] == (
-        "openai/deepseek-v4-flash-0731:enable_web_search=auto&enable_web_citations=true"
-    )
+    assert kwargs["model"] == ("openai/deepseek-v4-flash-0731" + _suffix("on"))
 
 
 @pytest.mark.parametrize("max_uses", [1, None])

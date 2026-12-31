@@ -126,6 +126,7 @@ async def test_web_search_request_reaches_venice_in_its_own_shape(
     assert "web_search_options" not in body
     assert body["model"] == (
         "deepseek-v4-flash-0731:enable_web_search=auto&enable_web_citations=true"
+        "&return_search_results_as_documents=true"
     )
     # The function tool still travels, in OpenAI's shape.
     assert [tool["function"]["name"] for tool in body["tools"]] == ["lookup"]
