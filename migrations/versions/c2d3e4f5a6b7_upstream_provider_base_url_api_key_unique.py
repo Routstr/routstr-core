@@ -30,6 +30,16 @@ def _recreate_table_sqlite(add_base_url_unique: bool) -> None:
         if "upstream_providers" in existing_tables:
             filled = conn.exec_driver_sql("SELECT 1 FROM upstream_providers LIMIT 1")
             if filled.first():
+                lost = conn.exec_driver_sql(
+                    "SELECT id, base_url, api_key FROM upstream_providers_old"
+                    " EXCEPT SELECT id, base_url, api_key FROM upstream_providers"
+                )
+                if lost.first():
+                    raise RuntimeError(
+                        "table upstream_providers_old holds providers that are not in"
+                        " upstream_providers; merge them into upstream_providers and"
+                        " drop upstream_providers_old"
+                    )
                 op.drop_table("upstream_providers_old")
             else:
                 op.drop_table("upstream_providers")

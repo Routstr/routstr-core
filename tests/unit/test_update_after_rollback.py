@@ -3,6 +3,7 @@ yet is applied, and a rollback leaves the mark of the newer version alone. A
 crash or a second process starting at the same moment does not change that. A
 database that cannot be completed refuses to start with its rows untouched."""
 
+import asyncio
 import os
 import shutil
 import sqlite3
@@ -483,3 +484,61 @@ def test_an_older_version_killed_at_any_write_loses_nothing(
         providers = _read(killed, "SELECT base_url, api_key FROM upstream_providers")
         assert providers == [("https://ai.example", "key")]
     assert kill_points > 50
+
+
+def test_a_refusal_inside_a_running_loop_keeps_its_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", "a1a1a1a1a1a1"])
+    _write(database, "CREATE TABLE lightning_invoices (id)")
+
+    async def start_node() -> None:
+        db.run_migrations()
+
+    with pytest.raises(RuntimeError, match="lightning_invoices exists without"):
+        asyncio.run(start_node())
+
+
+@pytest.mark.parametrize("new_id", [1, 3])
+def test_providers_only_in_the_old_table_are_never_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_id: int
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    alembic(["upgrade", "a86e5348850b"])
+    add = (
+        "INSERT INTO upstream_providers"
+        " (id, provider_type, base_url, api_key, enabled, provider_fee)"
+        " VALUES ({0}, 'custom', 'https://{0}{1}.example', 'key{0}{1}', 1, 1.01)"
+    )
+    _write(
+        database,
+        add.format(1, "old"),
+        add.format(2, "old"),
+        "ALTER TABLE upstream_providers RENAME TO upstream_providers_old",
+        "CREATE TABLE upstream_providers AS SELECT * FROM upstream_providers_old LIMIT 0",
+        add.format(new_id, "new"),
+    )
+
+    with pytest.raises(
+        RuntimeError, match="upstream_providers_old holds .* upstream_providers;"
+    ):
+        db.run_migrations()
+
+    old = _read(database, "SELECT api_key FROM upstream_providers_old ORDER BY id")
+    assert old == [("key1old",), ("key2old",)]
+    new = _read(database, "SELECT api_key FROM upstream_providers")
+    assert new == [(f"key{new_id}new",)]
+
+
+def test_a_lock_file_of_another_user_does_not_stop_the_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+    db.run_migrations()
+    (tmp_path / "keys.db.migrate.lock").chmod(0o444)
+
+    db.run_migrations()

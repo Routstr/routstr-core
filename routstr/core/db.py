@@ -1880,9 +1880,13 @@ def _sqlite_migration_lock() -> Generator[None, None, None]:
     if not path:
         yield
         return
-    with open(f"{path}.migrate.lock", "w") as lock:
+    # Read-only is enough to lock, also when another user created the file.
+    lock = os.open(f"{path}.migrate.lock", os.O_RDONLY | os.O_CREAT, 0o666)
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file is closed
         yield
+    finally:
+        os.close(lock)
 
 
 def _clear_interrupted_rebuilds() -> None:

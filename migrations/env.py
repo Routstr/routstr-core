@@ -129,13 +129,14 @@ if context.is_offline_mode():
 else:
     # Check if we're already in an event loop (e.g., being called from FastAPI)
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
+    except RuntimeError:
+        # No event loop running, we can use asyncio.run directly
+        asyncio.run(run_migrations_online())
+    else:
         # If we're in an existing loop, create a new thread to run migrations
         import concurrent.futures
 
         with concurrent.futures.ThreadPoolExecutor() as executor:
             future = executor.submit(asyncio.run, run_migrations_online())
             future.result()
-    except RuntimeError:
-        # No event loop running, we can use asyncio.run directly
-        asyncio.run(run_migrations_online())
