@@ -87,3 +87,29 @@ async def test_failed_proof_check_never_pays_partial_balance() -> None:
     ):
         await _payout_mint_and_unit("https://mint.test", "sat")
     send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_payout_asks_only_for_what_one_melt_can_carry() -> None:
+    # Asking for all of it first gets the second invoice refused (429), and
+    # every later payout from a wallet of small coins repeats that.
+    send = AsyncMock(return_value=0)
+    proofs = [Mock(amount=amount) for amount in (1, 8, 2, 4)]
+    with (
+        patch.object(settings, "min_payout_sat", 1),
+        patch("routstr.wallet.cashu_settings.mint_max_request_length", 3),
+        patch("routstr.wallet.get_wallet", AsyncMock()),
+        patch("routstr.wallet.get_proofs_per_mint_and_unit", return_value=proofs),
+        patch(
+            "routstr.wallet.slow_filter_spend_proofs", AsyncMock(return_value=proofs)
+        ),
+        patch(
+            "routstr.wallet._owner_balance_for_mint_and_unit",
+            AsyncMock(return_value=15),
+        ),
+        patch("routstr.wallet.asyncio.sleep", AsyncMock()),
+        patch("routstr.wallet.raw_send_to_lnurl", send),
+    ):
+        await _payout_mint_and_unit("https://mint.test", "sat")
+    assert send.await_args is not None
+    assert send.await_args.kwargs["amount"] == 14
