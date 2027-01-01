@@ -25,9 +25,26 @@ def _recreate_table_sqlite(add_base_url_unique: bool) -> None:
         ).fetchall()
     }
     if "upstream_providers_old" in existing_tables:
+        # An older version was killed in here. While the new table is empty, the
+        # old one still holds the only copy of the providers.
         if "upstream_providers" in existing_tables:
-            op.drop_table("upstream_providers_old")
-        else:
+            filled = conn.exec_driver_sql("SELECT 1 FROM upstream_providers LIMIT 1")
+            if filled.first():
+                lost = conn.exec_driver_sql(
+                    "SELECT id, base_url, api_key FROM upstream_providers_old"
+                    " EXCEPT SELECT id, base_url, api_key FROM upstream_providers"
+                )
+                if lost.first():
+                    raise RuntimeError(
+                        "table upstream_providers_old holds providers that are not in"
+                        " upstream_providers; merge them into upstream_providers and"
+                        " drop upstream_providers_old"
+                    )
+                op.drop_table("upstream_providers_old")
+            else:
+                op.drop_table("upstream_providers")
+                existing_tables.remove("upstream_providers")
+        if "upstream_providers" not in existing_tables:
             op.execute(
                 "ALTER TABLE upstream_providers_old RENAME TO upstream_providers"
             )
