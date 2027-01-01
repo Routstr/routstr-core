@@ -12,14 +12,14 @@ Routstr uses **Nostr** as a decentralized directory for service discovery. Your 
 ### When announcements are published
 
 Your node publishes an advertisement as soon as it has both a **Nsec** and at least one
-reachable endpoint (a public `HTTP_URL`, or an `.onion` address). Saving the Nsec in the
+reachable endpoint (a public `HTTP_URL`, an `.onion` address, or a `FIPS_URL`). Saving the Nsec in the
 dashboard is enough — the announcement follows within a minute, and **no restart is
 required**. After the first publish it re-announces every 24 hours, and immediately
 whenever the Nsec, endpoints, mints or relays change.
 
 A node that has no Nsec yet simply waits, and starts announcing the moment one is
 configured. Note that `HTTP_URL` defaults to `http://localhost:8000`, which is not a
-reachable endpoint: a node with the default value and no onion address has nothing to
+reachable endpoint: a node with the default value and no onion or FIPS address has nothing to
 advertise and will not publish until one is set.
 
 ### Automatic identity (no manual nsec)
@@ -199,6 +199,14 @@ Your node publishes events like:
 ## Tor Integration
 
 If you're running with Tor (see [Tor Support](tor.md)), your `.onion` address is automatically included in announcements. This allows clients to connect anonymously.
+
+## FIPS Integration
+
+If your node is reachable over a FIPS mesh, set `FIPS_URL` (or **FIPS URL** in the
+dashboard) to its `.fips` name, including the port: `http://<npub>.fips:8080`. It is
+announced next to your HTTP and onion endpoints. Loopback and private addresses are not
+announced. Clients without FIPS cannot use this address, so keep a public `HTTP_URL` or
+an onion address if you want to be reachable by everyone.
 
 ---
 
