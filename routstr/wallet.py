@@ -2395,7 +2395,12 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> bool:
             else _sats_to_msats(settings.max_payout_sat)
         )
         if available_balance > min_amount:
-            payout_amount = min(available_balance, max_amount)
+            # One melt takes a limited number of coins; the rest goes out next
+            # time. Asking for more needs a second invoice, which some servers
+            # refuse.
+            largest = sorted((proof.amount for proof in proofs), reverse=True)
+            one_melt = sum(largest[: cashu_settings.mint_max_request_length])
+            payout_amount = min(available_balance, max_amount, one_melt)
             payout_quote_id: str | None = None
 
             async def record_payout(quote_id: str, bolt11: str) -> None:
