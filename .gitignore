@@ -19,6 +19,7 @@ site/
 .*keys.db
 *.db-shm
 *.db-wal
+*.migrate.lock
 .*wallet.sqlite3
 .wallet/
 AGENTS.md
