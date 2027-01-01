@@ -17,6 +17,7 @@ import time
 from cashu.core.base import Proof
 from cashu.core.helpers import calculate_number_of_blank_outputs
 from cashu.wallet.crud import bump_secret_derivation, get_proofs
+from cashu.wallet.v1_api import LedgerAPI
 from cashu.wallet.wallet import Wallet
 from sqlmodel import col, delete, update
 
@@ -142,25 +143,31 @@ async def _recover_melt_change(wallet: Wallet, quote_id: str) -> int:
     ]
     restored: list[Proof] = []
     if missing:
-        missing_secrets = [secret for secret, _, _ in missing]
-        missing_rs = [r for _, r, _ in missing]
-        missing_paths = [path for _, _, path in missing]
         # The mint matches on the blinded message alone, so the amount is a dummy.
         outputs, _ = wallet._construct_outputs(
-            [1] * len(missing), missing_secrets, missing_rs, keyset_id=record.keyset_id
+            [1] * len(missing),
+            [secret for secret, _, _ in missing],
+            [r for _, r, _ in missing],
+            keyset_id=record.keyset_id,
         )
-        # Wallet.restore_promises stores what it restores and leaves the counter
-        # alone, unlike restore_promises_from_to, which would rewind it.
-        _, restored = await run_mint_operation(
-            lambda: wallet.restore_promises(
-                outputs, missing_secrets, missing_rs, missing_paths
-            ),
+        signed, promises = await run_mint_operation(
+            lambda: LedgerAPI.restore_promises(wallet, outputs),
             op_name="melt_change_restore",
             mint_url=mint_url,
             retry_timeouts=False,
             # A melt that timed out has just opened the transport cooldown.
             allow_during_cooldown=True,
         )
+        if signed:
+            # Paired by the outputs in the answer, which NUT-09 does not order;
+            # Wallet.restore_promises pairs by request order instead.
+            by_output = {
+                output.B_: derived for output, derived in zip(outputs, missing)
+            }
+            secrets, rs, paths = zip(*(by_output[output.B_] for output in signed))
+            # Stores the proofs and leaves the counter alone, unlike
+            # Wallet.restore_promises_from_to, which would rewind it.
+            restored = await wallet._construct_proofs(promises, secrets, rs, paths)
 
     # cashu leaves the melt's inputs reserved unless they equal amount plus fee
     # reserve exactly. Only what the mint reports as spent is removed.

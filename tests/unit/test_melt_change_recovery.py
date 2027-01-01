@@ -101,6 +101,7 @@ class FakeMint:
         self.pending: set[str] = set()
         self.rate_limited_melts = 0
         self.restore_down = False
+        self.restore_reversed = False
 
     def issue(self, amount: int) -> Proof:
         secret = os.urandom(16).hex()
@@ -227,6 +228,8 @@ class FakeMint:
             if self.restore_down:
                 raise httpx.ConnectError("mint is down")
             signed = [o for o in body["outputs"] if o["B_"] in self.signatures]
+            if self.restore_reversed:
+                signed.reverse()
             return httpx.Response(
                 200,
                 json={
@@ -623,6 +626,17 @@ async def test_change_is_stored_when_the_paid_melt_connection_is_dropped() -> No
         assert paid == INVOICE * 1000
         assert await _spendable(mint) == CHANGE
         assert await _stored_total() == CHANGE
+        assert await _records() == []
+
+
+async def test_change_restored_in_another_order_is_usable() -> None:
+    """NUT-09 pairs signatures with the outputs in the answer, not in the request."""
+    mint = FakeMint(melt_reply="dropped")
+    mint.restore_reversed = True
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        await _pay_owner(wallet, PAYOUT)
+        assert await _spendable(mint) == CHANGE
         assert await _records() == []
 
 
