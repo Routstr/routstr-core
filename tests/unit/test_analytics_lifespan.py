@@ -54,6 +54,7 @@ def isolated_lifespan(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         "periodic_refund_sweep",
         "periodic_refund_reconcile",
         "periodic_swap_reconcile",
+        "periodic_melt_change_recovery",
         "periodic_routstr_fee_payout",
         "periodic_invoice_watcher",
         "refresh_model_maps_periodically",

@@ -104,6 +104,7 @@ async def _worker(port: int, upstream_port: int) -> None:
         "periodic_refund_sweep",
         "periodic_refund_reconcile",
         "periodic_swap_reconcile",
+        "periodic_melt_change_recovery",
         "periodic_routstr_fee_payout",
         "periodic_invoice_watcher",
     ):

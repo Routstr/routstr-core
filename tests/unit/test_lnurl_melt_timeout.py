@@ -19,6 +19,17 @@ from routstr.payment.lnurl import (
 
 
 @pytest.fixture(autouse=True)
+def no_melt_change_records() -> Iterator[None]:
+    """The wallets here are mocks, with no database to record blank outputs in."""
+    with (
+        patch("routstr.payment.lnurl.record_melt_change_outputs", AsyncMock()),
+        patch("routstr.payment.lnurl.forget_melt_change_outputs", AsyncMock()),
+        patch("routstr.payment.lnurl.recover_melt_change", AsyncMock(return_value=0)),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _clear_mint_guards() -> Iterator[None]:
     MintRateGuard._guards.clear()
     yield

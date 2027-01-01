@@ -25,6 +25,11 @@ from ..mint import (
     is_mint_rate_limited,
     run_mint_operation,
 )
+from .melt_change import (
+    forget_melt_change_outputs,
+    record_melt_change_outputs,
+    recover_melt_change,
+)
 
 # cashu 0.21 compat for httpx>=0.28 and older mints; see routstr.cashu_compat.
 # Installed at import so no mint call can run before the patches.
@@ -648,20 +653,36 @@ async def _pay_invoice(
     change_budget = sum(proof.amount for proof in proofs) - quoted_amount
     await wallet.set_reserved_for_send(proofs, reserved=True)
 
+    async def melt_with_recorded_change() -> Any:
+        # cashu builds the change only when wallet.melt itself returns paid.
+        # Recorded per attempt: every wallet.melt call derives new blank outputs.
+        try:
+            await record_melt_change_outputs(
+                wallet, melt_quote_resp.quote, change_budget
+            )
+        except Exception as error:
+            await wallet.set_reserved_for_send(proofs, reserved=False)
+            raise MeltUnpaidError(
+                "Could not record the melt's change outputs; nothing was sent"
+            ) from error
+        return await _with_reserved_inputs(
+            wallet.melt(
+                proofs=proofs,
+                invoice=bolt11_invoice,
+                fee_reserve_sat=change_budget,
+                quote_id=melt_quote_resp.quote,
+            )
+        )
+
     try:
         melt_response = await run_mint_operation(
-            lambda: _with_reserved_inputs(
-                wallet.melt(
-                    proofs=proofs,
-                    invoice=bolt11_invoice,
-                    fee_reserve_sat=change_budget,
-                    quote_id=melt_quote_resp.quote,
-                ),
-            ),
+            melt_with_recorded_change,
             op_name="lnurl_melt",
             mint_url=str(wallet.url),
             retry_timeouts=False,
         )
+    except MeltUnpaidError:
+        raise
     except Exception as error:
         if is_mint_rate_limited(error):
             # Cooldown failures happen before dispatch, and HTTP 429 means the
@@ -669,6 +690,7 @@ async def _pay_invoice(
             # reserved as though a Lightning payment could still settle.
             await wallet.set_reserved_for_melt(proofs, reserved=False, quote_id=None)
             await wallet.set_reserved_for_send(proofs, reserved=False)
+            await forget_melt_change_outputs(wallet, melt_quote_resp.quote)
             raise
         if str(error) == "could not pay invoice." and error.__context__ is None:
             # Cashu raises this exact error for a direct UNPAID response.
@@ -693,16 +715,16 @@ async def _pay_invoice(
 
     melt_state = getattr(melt_response, "state", None)
     if melt_state == MeltQuoteState.paid:
+        await forget_melt_change_outputs(wallet, melt_quote_resp.quote)
         return final_amount
     if melt_state == MeltQuoteState.unpaid:
         await wallet.set_reserved_for_send(proofs, reserved=False)
+        await forget_melt_change_outputs(wallet, melt_quote_resp.quote)
         raise MeltUnpaidError("Cashu mint confirmed that the melt was unpaid")
 
     try:
         quote = await run_mint_operation(
-            lambda: _with_reserved_inputs(
-                wallet.get_melt_quote(melt_quote_resp.quote)
-            ),
+            lambda: _with_reserved_inputs(wallet.get_melt_quote(melt_quote_resp.quote)),
             op_name="reconcile_lnurl_melt_quote",
             mint_url=str(wallet.url),
             retry_timeouts=False,
@@ -716,6 +738,7 @@ async def _pay_invoice(
         ) from reconciliation_error
 
     if quote is not None and quote.state == MeltQuoteState.paid:
+        await recover_melt_change(wallet, melt_quote_resp.quote)
         return final_amount
     if quote is not None and quote.state == MeltQuoteState.unpaid:
         # A just-dispatched quote can briefly report unpaid before transitioning.

@@ -29,6 +29,7 @@ from ..lightning import (
     periodic_invoice_watcher,
     v2_lightning_router,
 )
+from ..melt_change_sweep import periodic_melt_change_recovery
 from ..nostr import (
     announce_provider,
     providers_cache_refresher,
@@ -124,6 +125,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     refund_sweep_task = None
     refund_reconcile_task = None
     swap_reconcile_task = None
+    melt_change_task = None
     routstr_fee_task = None
     invoice_watcher_task = None
     x_cashu_recovery_task = None
@@ -246,6 +248,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         refund_sweep_task = asyncio.create_task(periodic_refund_sweep())
         refund_reconcile_task = asyncio.create_task(periodic_refund_reconcile())
         swap_reconcile_task = asyncio.create_task(periodic_swap_reconcile())
+        melt_change_task = asyncio.create_task(periodic_melt_change_recovery())
         routstr_fee_task = asyncio.create_task(periodic_routstr_fee_payout())
         invoice_watcher_task = asyncio.create_task(periodic_invoice_watcher())
         x_cashu_recovery_task = asyncio.create_task(periodic_x_cashu_recovery())
@@ -296,6 +299,8 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
             refund_reconcile_task.cancel()
         if swap_reconcile_task is not None:
             swap_reconcile_task.cancel()
+        if melt_change_task is not None:
+            melt_change_task.cancel()
         if routstr_fee_task is not None:
             routstr_fee_task.cancel()
         if invoice_watcher_task is not None:
@@ -337,6 +342,8 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
                 tasks_to_wait.append(refund_reconcile_task)
             if swap_reconcile_task is not None:
                 tasks_to_wait.append(swap_reconcile_task)
+            if melt_change_task is not None:
+                tasks_to_wait.append(melt_change_task)
             if routstr_fee_task is not None:
                 tasks_to_wait.append(routstr_fee_task)
             if invoice_watcher_task is not None:

@@ -48,6 +48,11 @@ from .payment.lnurl import (
     raw_send_to_lnurl,
     wait_for_invoice_request_spacing,
 )
+from .payment.melt_change import (
+    forget_melt_change_outputs,
+    record_melt_change_outputs,
+    recover_melt_change,
+)
 
 # cashu 0.21.x passes the `proxies` kwarg httpx removed in 0.28; see the module
 # docstring. Installed at import so no mint call can run before the patch.
@@ -1248,6 +1253,16 @@ async def _execute_bolt11_payment(plan: Bolt11PaymentPlan) -> tuple[int, str, st
     except Exception as e:
         raise Bolt11PaymentNotAttempted(f"Coin selection failed: {e}") from e
 
+    # cashu builds the change only when wallet.melt itself returns paid.
+    try:
+        await record_melt_change_outputs(
+            plan.wallet, plan.quote.quote, plan.quote.fee_reserve
+        )
+    except Exception as e:
+        raise Bolt11PaymentNotAttempted(
+            f"Could not record the melt's change outputs: {e}"
+        ) from e
+
     await plan.wallet.set_reserved_for_send(selected, reserved=True)
 
     try:
@@ -1290,11 +1305,13 @@ async def _execute_bolt11_payment(plan: Bolt11PaymentPlan) -> tuple[int, str, st
         paid = sum(proof.amount for proof in selected) - sum(
             int(item.amount) for item in change
         )
+        await forget_melt_change_outputs(plan.wallet, plan.quote.quote)
         return paid, plan.mint_url, plan.unit
 
     if state == "unpaid":
         # The mint is telling us it did not pay, so the proofs are ours again.
         await plan.wallet.set_reserved_for_send(selected, reserved=False)
+        await forget_melt_change_outputs(plan.wallet, plan.quote.quote)
         raise Bolt11PaymentNotAttempted("Cashu mint reported the melt as unpaid")
 
     raise Bolt11PaymentAmbiguous(
@@ -1309,7 +1326,9 @@ async def check_bolt11_payment_status(mint_url: str, unit: str, quote_id: str) -
     the durable reconciliation path for an ambiguous payment: cashu's
     ``get_melt_quote`` also settles the wallet database — invalidating the
     proofs on ``paid`` and releasing their reservation on ``unpaid`` — so a
-    caller that sees ``"unpaid"`` may safely retry with the same funds.
+    caller that sees ``"unpaid"`` may safely retry with the same funds. cashu
+    drops the NUT-08 change of a quote it learns as paid here, so that change
+    is restored from the blank outputs recorded before the melt.
 
     Runs under ``wallet_operation_guard`` because of that side effect: it
     mutates proof state and must not race other processes' wallet operations.
@@ -1334,6 +1353,9 @@ async def _check_bolt11_payment_status_locked(
     if quote is None:
         return "unknown"
     state = str(getattr(quote, "state", "")).lower().rsplit(".", 1)[-1]
+    if state == "paid":
+        # The record outlives "unpaid": a mint can still pay after saying so.
+        await recover_melt_change(wallet, quote_id)
     if state in ("paid", "unpaid", "pending"):
         return state
     return "unknown"
