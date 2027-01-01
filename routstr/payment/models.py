@@ -136,6 +136,9 @@ class Model(BaseModel):
     # ``payment.usage_multipliers``. Kept off ``Pricing``, whose fields are all
     # scaled by the provider fee.
     usage_multipliers: dict[str, dict[str, float]] | None = None
+    # LiteLLM cost-map key of the provider serving this model. Internal: ``dict``
+    # drops it, because a field-level ``exclude`` would also drop it on ``copy``.
+    litellm_cost_key: str | None = None
 
     class Config:
         extra = "ignore"
@@ -170,6 +173,7 @@ class Model(BaseModel):
 
     def dict(self, **kwargs: object) -> dict:
         data = super().dict(**kwargs)  # type: ignore[arg-type]
+        data.pop("litellm_cost_key", None)
         if not data.get("usage_multipliers"):
             data.pop("usage_multipliers", None)
         for field_name in ("pricing_tiers", "sats_pricing_tiers"):

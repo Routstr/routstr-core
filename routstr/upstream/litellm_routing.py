@@ -85,6 +85,11 @@ LITELLM_HOST_PREFIX_MAP: tuple[tuple[str, str], ...] = (
     ("huggingface.co", "huggingface/"),
 )
 
+# Providers with a paid ``service_tier: "priority"`` of their own.
+PRIORITY_TIER_PREFIXES = frozenset(
+    {"openai/", "azure/", "fireworks_ai/", "gemini/", "vertex_ai/", "xai/"}
+)
+
 # Substrings that indicate an Ollama deployment regardless of port/scheme.
 OLLAMA_HOST_HINTS: tuple[str, ...] = (
     "localhost:11434",

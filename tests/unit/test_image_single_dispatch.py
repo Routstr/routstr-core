@@ -109,6 +109,24 @@ async def _run_proxy(
         )
 
 
+@pytest.mark.asyncio
+async def test_image_generation_forwards_no_service_tier() -> None:
+    forward = AsyncMock(return_value=MagicMock(status_code=200))
+
+    await _run_proxy(
+        "v1/images/generations",
+        [(IMAGE_MODEL, _upstream("https://a.example", forward))],
+        AsyncMock(),
+        {"model": "test-model", "prompt": "a cat", "service_tier": "priority"},
+    )
+
+    assert forward.await_args is not None
+    assert json.loads(forward.await_args.args[3]) == {
+        "model": "test-model",
+        "prompt": "a cat",
+    }
+
+
 def _gateway_502() -> UpstreamError:
     return UpstreamError("bad gateway", status_code=502, from_upstream_response=True)
 

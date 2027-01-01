@@ -1581,3 +1581,80 @@ async def test_gemini_replayed_tool_call_without_signature_reaches_upstream(
         ]
         == "skip_thought_signature_validator"
     )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "fallback_price, sent_tier, expected_msats",
+    # The fallback without a priority price is not sent the tier, so the
+    # priority it reports is its own default and is billed as standard.
+    [(None, None, 10_000), (1.5, "priority", 15_000)],
+)
+async def test_failover_bills_the_service_tier_the_serving_provider_was_sent(
+    fallback_price: float | None,
+    sent_tier: str | None,
+    expected_msats: int,
+    stream: bool,
+    authenticated_client: AsyncClient,
+    dual_provider_maps: tuple[_StaticProvider, _StaticProvider],
+) -> None:
+    cheap, expensive = dual_provider_maps
+    cheap._static_model.usage_multipliers = {"service_tier": {"priority": 2.0}}
+    if fallback_price is not None:
+        expensive._static_model.usage_multipliers = {
+            "service_tier": {"priority": fallback_price}
+        }
+    await refresh_model_maps()
+    sent: list[tuple[str, str | None]] = []
+
+    async def fake_transport(
+        request: httpx.Request, *args: Any, **kwargs: Any
+    ) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append((request.url.host, body.get("service_tier")))
+        served = _upstream_response(request, 402)
+        if served.status_code != 200:
+            return served
+        payload = {**served.json(), "service_tier": "priority"}
+        if not stream:
+            return httpx.Response(200, json=payload)
+        payload["object"] = "chat.completion.chunk"
+        payload["choices"] = [
+            {"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}
+        ]
+        return httpx.Response(
+            200,
+            content=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n".encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    record_outcome = MagicMock()
+    with (
+        patch(
+            "httpx.AsyncHTTPTransport.handle_async_request",
+            side_effect=fake_transport,
+        ),
+        patch(
+            "routstr.payment.cost_calculation.sats_usd_price",
+            return_value=0.0005,
+        ),
+        patch("routstr.auth.record_terminal_outcome", record_outcome),
+    ):
+        response = await authenticated_client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "dual-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "service_tier": "priority",
+                "stream": stream,
+            },
+        )
+
+    assert response.status_code == 200
+    assert sent == [
+        ("cheap.example.com", "priority"),
+        ("expensive.example.com", sent_tier),
+    ]
+    assert record_outcome.call_args.kwargs["revenue_msats"] == expected_msats

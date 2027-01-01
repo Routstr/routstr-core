@@ -43,7 +43,11 @@ from .responses_input import (
     input_image_part_to_image_url,
     responses_input_to_messages,
 )
-from .usage_multipliers import pricing_dimensions, usage_multiplier
+from .usage_multipliers import (
+    pricing_dimensions,
+    sanitize_request_service_tier,
+    usage_multiplier,
+)
 from .vision_tokens import tile_tokens, vision_tokens
 
 if TYPE_CHECKING:
@@ -302,8 +306,35 @@ async def calculate_discounted_max_cost(
 
     model = body.get("model", "unknown")
 
+    endpoint = path.strip("/").removeprefix("v1/")
+    # Settlement scales every token rate when the response reports fast mode,
+    # US-only inference, or a paid service tier, so the hold scales by the
+    # same factor up front.
+    dimensions = pricing_dimensions(body)
+    if (
+        endpoint == "messages"
+        and upstream is not None
+        and not upstream.supports_anthropic_messages
+    ):
+        # Translating Messages to chat completions drops the tier.
+        dimensions.pop("service_tier", None)
+    elif upstream is not None:
+        # A tier that is not forwarded is not billed either.
+        sanitize_request_service_tier(
+            dimensions, model_obj, upstream.reports_usd_cost
+        )
+    multiplier = usage_multiplier(
+        getattr(model_obj, "usage_multipliers", None),
+        dimensions,
+        model,
+        warn=False,
+    )
+
     model_pricing = model_obj.sats_pricing if model_obj else None
     if not model_pricing:
+        if multiplier != 1.0 and max_cost_for_model > 0:
+            scaled = math.ceil(max_cost_for_model * multiplier)
+            return finish(max(settings.min_request_msat, scaled), scaled)
         return finish(max_cost_for_model)
 
     image_reservation = image_reservation_msats(body, model_obj, path)
@@ -391,7 +422,6 @@ async def calculate_discounted_max_cost(
     # under-cover what the upstream could bill. For the same reason a cap
     # counts only when the upstream reads one of the names sent and every
     # value is a positive 64-bit integer (no upstream takes a larger count).
-    endpoint = path.strip("/").removeprefix("v1/")
     read_fields = _ENDPOINT_CAP_FIELDS.get(endpoint, ())
     translated = False
     if endpoint == "chat/completions" and upstream is not None and model_obj:
@@ -441,15 +471,7 @@ async def calculate_discounted_max_cost(
             )
         adjusted += math.ceil((choices - 1) * per_choice_sats * 1000)
 
-    # Settlement scales every token rate when the response reports fast mode
-    # or US-only inference, so the hold scales by the same factor up front.
-    multiplier = usage_multiplier(
-        getattr(model_obj, "usage_multipliers", None),
-        pricing_dimensions(body),
-        model,
-        warn=False,
-    )
-    if multiplier != 1.0:
+    if multiplier != 1.0 and adjusted > 0:
         adjusted = math.ceil(adjusted * multiplier)
 
     # Searches are billed per request on top of tokens, so the token ceiling

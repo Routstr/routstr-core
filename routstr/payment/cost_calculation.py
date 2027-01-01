@@ -20,7 +20,12 @@ from .usage import (
     parse_token_count,
     usage_field_presence,
 )
-from .usage_multipliers import usage_multiplier
+from .usage_multipliers import (
+    TokenRateMultipliers,
+    response_pricing_dimensions,
+    service_tier_multipliers,
+    usage_multiplier,
+)
 
 if TYPE_CHECKING:
     from .models import Model
@@ -346,12 +351,16 @@ async def calculate_cost(
             )
 
     # Fall back to token-based pricing
+    dimensions = {
+        **response_pricing_dimensions(response_data),
+        **usage.pricing_dimensions,
+    }
     try:
         pricing_rates = _get_pricing_rates(
             response_data,
             model_obj,
             provider_fee,
-            usage.pricing_dimensions,
+            dimensions,
             prompt_tokens=total_prompt_tokens,
         )
     except ValueError as e:
@@ -709,15 +718,25 @@ def _get_pricing_rates(
         )
         source = "litellm"
 
-    multiplier = usage_multiplier(
-        model_obj.usage_multipliers if model_obj else None,
-        pricing_dimensions or {},
-        response_model,
-    )
-    if multiplier != 1.0:
-        mspp_1k, mspc_1k, mscr_1k, mscw_1k = (
-            rate * multiplier for rate in (mspp_1k, mspc_1k, mscr_1k, mscw_1k)
+    dimensions = dict(pricing_dimensions or {})
+    service_tier = dimensions.pop("service_tier", None)
+    usage_multipliers = model_obj.usage_multipliers if model_obj else None
+    multiplier = usage_multiplier(usage_multipliers, dimensions, response_model)
+    tier_multipliers = TokenRateMultipliers.uniform(1.0)
+    if service_tier is not None:
+        # ``forwarded_model_id`` is the public alias; upstreams are sent ``id``.
+        tier_multipliers = service_tier_multipliers(
+            usage_multipliers,
+            service_tier,
+            model_obj.id if model_obj else response_model,
+            model_obj.litellm_cost_key if model_obj else None,
         )
+    mspp_1k, mspc_1k, mscr_1k, mscw_1k = (
+        rate * multiplier * tier_multiplier
+        for rate, tier_multiplier in zip(
+            (mspp_1k, mspc_1k, mscr_1k, mscw_1k), tier_multipliers
+        )
+    )
 
     logger.info(
         "Applied model-specific pricing",
@@ -725,6 +744,7 @@ def _get_pricing_rates(
             "model": response_model,
             "pricing_source": source,
             "usage_multiplier": multiplier,
+            "service_tier_multipliers": tier_multipliers,
             "input_price_msats_per_1k": mspp_1k,
             "output_price_msats_per_1k": mspc_1k,
             "cache_read_price_msats_per_1k": mscr_1k,

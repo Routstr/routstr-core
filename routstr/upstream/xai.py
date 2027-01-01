@@ -45,6 +45,13 @@ class XAIUpstreamProvider(BaseUpstreamProvider):
         """Strip 'xai/' prefix for XAI API compatibility."""
         return model_id.removeprefix("x-ai/")
 
+    def attach_tier_pricing(self, model: Model) -> None:
+        super().attach_tier_pricing(model)
+        # xAI bills priority at 2x on every token rate, which LiteLLM does not list:
+        # https://docs.x.ai/developers/pricing
+        if model.usage_multipliers is None:
+            model.usage_multipliers = {"service_tier": {"priority": 2.0}}
+
     async def fetch_models(self) -> list[Model]:
         """Fetch XAI models from OpenRouter API filtered by xai source."""
         models_data = await async_fetch_openrouter_models(source_filter="x-ai")

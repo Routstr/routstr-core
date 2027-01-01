@@ -12,8 +12,11 @@ import respx
 os.environ.setdefault("UPSTREAM_BASE_URL", "http://test")
 os.environ.setdefault("UPSTREAM_API_KEY", "test")
 
+import litellm  # noqa: E402
+
 from routstr.algorithm import create_model_mappings  # noqa: E402
 from routstr.core.db import ModelRow  # noqa: E402
+from routstr.payment.cost_calculation import CostData, calculate_cost  # noqa: E402
 from routstr.payment.models import Model  # noqa: E402
 from routstr.upstream.fireworks import FireworksUpstreamProvider  # noqa: E402
 
@@ -554,6 +557,61 @@ def test_manual_model_preserves_full_fireworks_id_in_request_bodies() -> None:
     assert _sent_model(provider.prepare_responses_request_body(body, model)) == (
         manual_id
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("slug", "listed", "multiplier"),
+    [
+        ("kimi-k2p6", (1.579, 1.5, 1.375), 1.579),
+        ("glm-5p2", (1.25, 1.25, 1.25), 1.25),
+    ],
+)
+async def test_override_only_model_charges_the_fireworks_priority_rate(
+    monkeypatch: pytest.MonkeyPatch,
+    slug: str,
+    listed: tuple[float, float, float],
+    multiplier: float,
+) -> None:
+    monkeypatch.setattr(
+        "routstr.payment.cost_calculation.sats_usd_price", lambda: 0.001
+    )
+    model_id = f"accounts/fireworks/models/{slug}"
+    fields = (
+        "input_cost_per_token",
+        "output_cost_per_token",
+        "cache_read_input_token_cost",
+    )
+    entry = dict.fromkeys(fields, 1e-6) | {
+        f"{field}_priority": ratio * 1e-6 for field, ratio in zip(fields, listed)
+    }
+    monkeypatch.setitem(litellm.model_cost, f"fireworks_ai/{model_id}", entry)
+    raw = _or_model(model_id, prompt=0.001)
+    raw["architecture"] = json.dumps(raw["architecture"])
+    raw["pricing"] = json.dumps(raw["pricing"])
+    override = ModelRow(**raw, upstream_provider_id=7)
+    provider = FireworksUpstreamProvider(api_key="fw-test")
+    provider.db_id = 7
+
+    _, provider_map, _ = create_model_mappings(
+        [provider],
+        overrides_by_key={(model_id, 7): (override, 1.0)},
+        disabled_model_keys=set(),
+    )
+    model, _ = provider_map[model_id][0]
+    model.sats_pricing = model.pricing
+
+    cost = await calculate_cost(
+        {
+            "model": model_id,
+            "service_tier": "priority",
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 0},
+        },
+        10**6,
+        model,
+    )
+    assert isinstance(cost, CostData)
+    assert cost.total_msats == 1000 * multiplier
 
 
 @pytest.mark.asyncio
