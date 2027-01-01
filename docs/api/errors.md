@@ -342,8 +342,9 @@ granularity) on any of them.
 
 !!! important "Retry only transient mint failures"
     Only `mint_unreachable`, `mint_rate_limited` and `mint_timeout` (503) are
-    retryable — the same token may work again later. Everything else is a
-    permanent property of the token and must not be blindly retried.
+    retryable — the same token may work again later. After a `swap_pending`
+    (409) top-up, resend the same token only as the table describes. Everything
+    else is a permanent property of the token and must not be blindly retried.
     `untrusted_mint` is permanent for bearer and X-Cashu payments; foreign
     `/v1/wallet/topup` tokens are swapped automatically. Use exponential backoff for the
     503 responses, and honor the mint's cooldown for `mint_rate_limited`. In
