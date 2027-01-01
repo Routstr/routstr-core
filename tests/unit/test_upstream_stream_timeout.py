@@ -134,6 +134,26 @@ async def test_sse_heartbeats_do_not_reset_idle_timeout(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True])
+async def test_buffered_x_cashu_stream_raises_before_returning_partial_content(
+    fast_timeouts: None, started: bool
+) -> None:
+    async def chunks() -> AsyncIterator[bytes]:
+        if started:
+            yield b'data: {"delta":"first"}\n\n'
+        async for chunk in _heartbeat_only():
+            yield chunk
+
+    provider = BaseUpstreamProvider(base_url="https://slow.example", api_key="test")
+    response = _response(chunks())
+    response.headers = {"content-type": "text/event-stream"}
+
+    with pytest.raises(UpstreamError) as exc:
+        await provider._read_x_cashu_body(response, None)
+    assert exc.value.code == "UPSTREAM_TIMEOUT"
+
+
+@pytest.mark.asyncio
 async def test_zero_first_token_timeout_disables_the_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
