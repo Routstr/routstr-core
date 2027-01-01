@@ -24,6 +24,9 @@ from routstr.payment.models import Architecture, Model, Pricing
 from routstr.upstream import base
 from routstr.upstream.azure import AzureUpstreamProvider
 from routstr.upstream.base import BaseUpstreamProvider
+from routstr.upstream.fireworks import FireworksUpstreamProvider
+from routstr.upstream.generic import GenericUpstreamProvider
+from routstr.upstream.openai import OpenAIUpstreamProvider
 from routstr.upstream.openrouter import OpenRouterUpstreamProvider
 
 GPT = "openai/gpt-5.4"
@@ -182,7 +185,7 @@ async def charge(
 ) -> int:
     """Run one handler over a faked upstream response and return its charge."""
     provider = provider or BaseUpstreamProvider(
-        base_url="https://upstream.example", api_key="k", provider_fee=1.0
+        base_url="https://api.openai.com/v1", api_key="k", provider_fee=1.0
     )
     model = model or make_model()
     make_events, usage, bearer_name, x_cashu_name = APIS[api]
@@ -481,6 +484,44 @@ async def test_priority_forwarded_without_a_known_price_is_charged_as_held(
     assert await msats("priority", "default") == standard
     # Not forwarded without a known price or a reported cost.
     assert await msats("priority", provider=no_cost) == standard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "payment", "stream", "disconnect"), UNPRICED_HANDLERS)
+@pytest.mark.parametrize(
+    ("provider", "factor"),
+    [
+        (GenericUpstreamProvider("https://proxy.example/v1", "k"), 1),
+        (GenericUpstreamProvider("https://api.fireworks.ai/inference/v1", "k"), 2),
+        (FireworksUpstreamProvider("k"), 2),
+        (OpenAIUpstreamProvider("k"), 2),
+    ],
+    ids=["unknown-host", "generic-fireworks", "fireworks", "openai"],
+)
+async def test_unreported_priority_is_charged_only_where_the_tier_is_offered(
+    provider: BaseUpstreamProvider,
+    factor: int,
+    api: str,
+    payment: str,
+    stream: bool,
+    disconnect: bool,
+) -> None:
+    async def msats(requested: str | None, served: str | None = None) -> int:
+        return await charge(
+            api,
+            payment,
+            stream=stream,
+            requested=requested,
+            served=(served, served),
+            measured=not disconnect,
+            disconnect=disconnect,
+            provider=provider,
+        )
+
+    standard = await msats(None)
+    assert standard > 0
+    assert await msats("priority") == factor * standard
+    assert await msats("priority", "priority") == 2 * standard
 
 
 @pytest.mark.asyncio

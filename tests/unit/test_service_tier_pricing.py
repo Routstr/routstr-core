@@ -505,7 +505,9 @@ def test_unreported_flex_is_not_discounted_but_unreported_priority_is_charged() 
     def tier_billed(requested: str, model_id: str) -> object:
         return _billing_response_with_service_tier(
             {"usage": {}},
-            upstream=BaseUpstreamProvider(base_url="https://up.example", api_key="k"),
+            upstream=BaseUpstreamProvider(
+                base_url="https://api.openai.com/v1", api_key="k"
+            ),
             request_body=json.dumps({"service_tier": requested}).encode(),
             model_obj=_make_model(model_id),
         ).get("service_tier")

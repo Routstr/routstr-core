@@ -111,7 +111,7 @@ from .image_generation import (
     parse_json_body,
     read_image_response,
 )
-from .litellm_routing import detect_litellm_prefix
+from .litellm_routing import PRIORITY_TIER_PREFIXES, detect_litellm_prefix
 from .model_paths import public_provider_url
 from .rate_limit import UPSTREAM_RATE_LIMIT, classify_rate_limit
 from .reasoning_effort import apply_reasoning_effort
@@ -608,9 +608,10 @@ def _billing_response_with_service_tier(
     1. ``service_tier`` reported in the response body (``usage``, top-level,
        ``response``, or ``message``) or observed on an earlier stream chunk.
     2. ``x-gemini-service-tier`` HTTP response header.
-    3. Known ``service_tier`` from the forwarded request body (for upstreams
-       like Fireworks that honor ``service_tier: "priority"`` without echoing
-       it in responses).
+    3. Known ``service_tier`` from the forwarded request body, if the upstream
+       offers the tier (Fireworks honors ``service_tier: "priority"`` without
+       echoing it in responses). Any other upstream that names no tier may have
+       ignored it, so the client pays the standard rate.
 
     A reported premium tier that was not forwarded is billed as standard.
 
@@ -641,7 +642,7 @@ def _billing_response_with_service_tier(
         )
 
     req_tier = _request_service_tier(request_body, model_obj, upstream.reports_usd_cost)
-    if req_tier is not None:
+    if req_tier is not None and upstream.offers_priority_tier():
         return {**result, "service_tier": req_tier}
 
     return result
@@ -912,6 +913,17 @@ class BaseUpstreamProvider:
         if self.__class__.litellm_provider_prefix:
             return self.__class__.litellm_provider_prefix
         return detect_litellm_prefix(self.base_url)
+
+    def offers_priority_tier(self) -> bool:
+        """Whether a forwarded ``priority`` counts as served if not reported.
+
+        An unknown OpenAI-compatible host is priced by the bare model id, which
+        does not show that it has a priority tier.
+        """
+        prefix = self.litellm_provider_prefix or detect_litellm_prefix(
+            self.base_url, default=""
+        )
+        return self.reports_usd_cost or prefix in PRIORITY_TIER_PREFIXES
 
     @classmethod
     def from_db_row(cls, provider_row: "UpstreamProviderRow") -> "Self | None":

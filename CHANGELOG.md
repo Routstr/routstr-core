@@ -39,7 +39,9 @@
   now covers the forwarded tier, settlement uses the tier the upstream served,
   and a `priority` without a known price is not forwarded. A premium tier the
   node did not forward (for example an Azure deployment set to `priority`) is
-  billed at the standard rate and logged once per provider and model.
+  billed at the standard rate and logged once per provider and model. An upstream
+  not known to offer `priority` is billed at the standard rate unless it reports
+  the tier.
 - Bill long-context requests at the provider's long-context rate on direct
   Anthropic, Gemini, OpenAI, Azure and xAI upstreams. Once total prompt tokens
   (`input + cache_read + cache_write`) cross a model's threshold (100k, 128k,
