@@ -1,3 +1,4 @@
+import json
 from typing import TYPE_CHECKING, Mapping
 
 from .base import BaseUpstreamProvider
@@ -75,6 +76,10 @@ class AzureUpstreamProvider(BaseUpstreamProvider):
     ) -> Mapping[str, str]:
         """Prepare query parameters for Azure OpenAI, adding API version."""
         params = dict(query_params or {})
+        if path.removeprefix("openai/v1/").startswith("responses"):
+            # The v1 API takes no dated version, only "v1" (default) or "preview".
+            params.pop("api-version", None)
+            return params
         version = (self.api_version or "").replace("\ufeff", "").strip()
         if not version or version.lower() == "v1":
             version = "2024-02-15-preview"
@@ -84,16 +89,40 @@ class AzureUpstreamProvider(BaseUpstreamProvider):
     def normalize_request_path(
         self, path: str, model_obj: "Model | None" = None
     ) -> str:
-        """Build Azure deployment-specific request path."""
+        """Build Azure deployment-specific request path.
+
+        Azure serves the Responses API only outside ``/deployments/``; there the
+        body's ``model`` names the deployment.
+        """
         clean_path = super().normalize_request_path(path, model_obj).lstrip("/")
         if model_obj is None:
             return clean_path
+        if clean_path.startswith("responses"):
+            return f"openai/v1/{clean_path}"
+        return f"openai/deployments/{self._deployment_id(model_obj)}/{clean_path}"
 
+    def prepare_responses_request_body(
+        self, body: bytes | None, model_obj: "Model"
+    ) -> bytes | None:
+        """Name the deployment in the body, since the Responses URL does not."""
+        # The base looks up prices and tiers by model id, so it gets the real model.
+        prepared = super().prepare_responses_request_body(body, model_obj)
+        try:
+            data = json.loads(prepared or b"")
+        except ValueError:
+            return prepared
+        if not isinstance(data, dict):
+            return prepared
+        for target in (data, data.get("input")):
+            if isinstance(target, dict) and "model" in target:
+                target["model"] = self._deployment_id(model_obj)
+        return json.dumps(data).encode()
+
+    def _deployment_id(self, model_obj: "Model") -> str:
         deployment_id = getattr(
             model_obj, "canonical_slug", None
         ) or self.transform_model_name(model_obj.id)
-        deployment_id = deployment_id.split("/")[-1]
-        return f"openai/deployments/{deployment_id}/{clean_path}"
+        return deployment_id.split("/")[-1]
 
     def get_request_base_url(
         self, path: str, model_obj: "Model | None" = None

@@ -4936,6 +4936,8 @@ class BaseUpstreamProvider:
         Returns:
             Response or StreamingResponse from upstream with cost tracking
         """
+        # Classify on the client route: providers may remap it upstream.
+        is_responses = path.removeprefix("v1/").startswith("responses")
         path = self.normalize_request_path(path, model_obj)
         terminal_outcome = terminal_outcome_context(
             getattr(request.state, "request_id", None), model_obj
@@ -5041,7 +5043,7 @@ class BaseUpstreamProvider:
                     await response_handoff.close()
                 return mapped_error
 
-            if path.removeprefix("v1/").startswith("responses"):
+            if is_responses:
                 content_type = response.headers.get("content-type", "")
                 is_streaming = "text/event-stream" in content_type
 
