@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-- Bill `service_tier` at the serving provider's price. `priority` was forwarded
-  and charged at the standard rate when the upstream reported no cost. The hold
-  now covers the forwarded tier, settlement uses the tier the upstream served,
-  and a `priority` without a known price is not forwarded. A premium tier the
-  node did not forward (for example an Azure deployment set to `priority`) is
-  billed at the standard rate and logged once per provider and model.
 - Keep parallel tool calls apart in translated `/v1/messages` streams. Calls that
   arrived together were merged into one `tool_use` block with unparseable input.
 - Return Venice's web search sources on `/v1/messages` as
@@ -40,6 +34,12 @@
   fee owed stays held until the primary mint's own surplus can pay it, and
   while a fee melt awaits reconciliation the operator payout may be held back
   by up to that amount.
+- Bill `service_tier` at the serving provider's price. `priority` was forwarded
+  and charged at the standard rate when the upstream reported no cost. The hold
+  now covers the forwarded tier, settlement uses the tier the upstream served,
+  and a `priority` without a known price is not forwarded. A premium tier the
+  node did not forward (for example an Azure deployment set to `priority`) is
+  billed at the standard rate and logged once per provider and model.
 - Bill long-context requests at the provider's long-context rate on direct
   Anthropic, Gemini, OpenAI, Azure and xAI upstreams. Once total prompt tokens
   (`input + cache_read + cache_write`) cross a model's threshold (100k, 128k,
