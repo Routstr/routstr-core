@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-- Recover the change of a Lightning payout or invoice payment that settles after
-  the melt request timed out, was dropped or was answered with `pending`. The
-  node now records the melt's change outputs in `melt_change_outputs` (new table)
-  before it sends the melt, restores the change from the mint once the quote is
-  paid, and retries every five minutes. Change lost before this update is not
-  recovered. The mint must support restore (NUT-09).
 - Keep parallel tool calls apart in translated `/v1/messages` streams. Calls that
   arrived together were merged into one `tool_use` block with unparseable input.
 - Return Venice's web search sources on `/v1/messages` as
@@ -29,6 +23,12 @@
   prompt plus the capped completion. OpenAI reasoning models keep the original
   field, and a model that rejects `max_tokens` gets it back on a retry and from
   then on.
+- Recover the change of a Lightning payout or invoice payment that settles after
+  the melt request timed out, was dropped or was answered with `pending`. The
+  node now records the melt's change outputs in `melt_change_outputs` (new table)
+  before it sends the melt, restores the change from the mint once the quote is
+  paid, and retries every five minutes. Change lost before this update is not
+  recovered. The mint must support restore (NUT-09).
 - Try the next eligible provider when an upstream returns HTTP 402. A caller's
   own insufficient balance still stops the request.
 - Reserve the whole platform fee still owed, accrued plus any payout awaiting
