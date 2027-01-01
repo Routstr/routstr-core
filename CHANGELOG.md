@@ -24,6 +24,12 @@
   payment, so it survives a crash. Refunds in progress during the upgrade finish
   without giving the trusted wallet's seed to the foreign wallet. Unused fee
   reserve of a top-up whose melt answer was lost is now recovered as well.
+- Keep the node responsive while it refunds or pays an invoice from a wallet with
+  many small coins. Choosing coins sorted the whole wallet again for each coin
+  picked, which froze every request for seconds to tens of seconds. Coins the
+  mint reports as spent are now moved to the wallet's `proofs_used` table instead
+  of staying in `proofs` as reserved. Rows that earlier versions reserved this way
+  stay. Only the recovery of an interrupted swap or invoice still loads them.
 - Enforce and credit `max_completion_tokens` on chat upstreams that read only
   `max_tokens` (Together, generic, DeepSeek, Ollama and others). The cap used to
   be forwarded under a name they may ignore, so the node held the model's whole

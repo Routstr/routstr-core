@@ -21,7 +21,44 @@ _LEARNED_TTL = 24 * 60 * 60
 _DEFAULT_BATCH_SIZE = _SDK_BATCH_LIMIT
 _SCAN_TIMEOUT_SECONDS = 60
 _MAX_REQUESTS = 128
+# Keeps each delete transaction short and below SQLite's bound-variable limit.
+_SPENT_DELETE_BATCH = 500
 _learned_sizes: dict[str, tuple[int, float]] = {}
+
+
+async def _remove_spent_proofs(wallet: Wallet, spent: list[Proof]) -> None:
+    """Move proofs the mint reports as spent from ``proofs`` to ``proofs_used``.
+
+    ``Wallet.invalidate`` commits twice per proof, hides database errors and
+    scans a list per wallet proof, so it does not suit bulk removal. The rows
+    are copied inside the database because another process may have tagged them
+    after this wallet loaded them. Repeating a removal changes nothing.
+
+    Rows reserved since the snapshot belong to a send or melt in progress, which
+    settles them itself: a melt that ends unpaid must find its rows to release.
+    """
+    for start in range(0, len(spent), _SPENT_DELETE_BATCH):
+        secrets = {proof.secret for proof in spent[start : start + _SPENT_DELETE_BATCH]}
+        values = {f"s{index}": secret for index, secret in enumerate(secrets)}
+        matching = (
+            f"secret IN ({', '.join(f':{name}' for name in values)})"
+            " AND reserved IS NOT TRUE"
+        )
+        async with wallet.db.connect() as conn:
+            await conn.execute(
+                f"""
+                INSERT INTO proofs_used
+                  (amount, C, secret, time_used, id, derivation_path, mint_id,
+                   melt_id, p2pk_e)
+                SELECT amount, C, secret, :time_used, id, derivation_path, mint_id,
+                   melt_id, p2pk_e
+                FROM proofs WHERE {matching}
+                ON CONFLICT (secret) DO NOTHING
+                """,
+                {**values, "time_used": int(time.time())},
+            )
+            await conn.execute(f"DELETE FROM proofs WHERE {matching}", values)
+        wallet.proofs = [p for p in wallet.proofs if p.secret not in secrets]
 
 
 async def filter_unspent_proofs(
@@ -114,7 +151,7 @@ async def filter_unspent_proofs(
                     # Retain PENDING proofs without making them spendable.
                 offset += len(batch)
             if spent:
-                await wallet.set_reserved_for_send(spent, reserved=True)
+                await _remove_spent_proofs(wallet, spent)
     except TimeoutError:
         if deadline.expired():
             MintRateGuard.get(mint_url).apply_cooldown(
