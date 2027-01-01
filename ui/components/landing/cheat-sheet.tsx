@@ -27,6 +27,7 @@ type NodeInfo = {
   version?: string;
   http_url?: string;
   onion_url?: string;
+  fips_url?: string;
   npub?: string;
   mints?: string[];
   token?: string;
@@ -281,6 +282,16 @@ export function CheatSheet(): JSX.Element {
                         </dt>
                         <dd className='text-base font-medium break-all'>
                           {nodeInfo.onion_url}
+                        </dd>
+                      </div>
+                    )}
+                    {nodeInfo.fips_url && (
+                      <div className='sm:col-span-2'>
+                        <dt className='text-muted-foreground text-xs tracking-wide'>
+                          FIPS
+                        </dt>
+                        <dd className='text-base font-medium break-all'>
+                          {nodeInfo.fips_url}
                         </dd>
                       </div>
                     )}

@@ -489,8 +489,17 @@ def _read_enclava_origins() -> EnclavaOrigins:
         return {}
 
 
+def _with_default_scheme(url: str, suffix: str) -> str:
+    """Prefix a bare overlay host (``<name>.onion`` / ``<name>.fips``) with http."""
+    if url.endswith(suffix) and not (
+        url.startswith("http://") or url.startswith("https://")
+    ):
+        return f"http://{url}"
+    return url
+
+
 def _resolve_endpoint_urls() -> list[str]:
-    """Endpoints to advertise: a public HTTP URL and/or an onion URL."""
+    """Endpoints to advertise: a public HTTP, onion, and/or FIPS URL."""
     endpoint_urls: list[str] = []
 
     base_url = (settings.http_url or "").strip()
@@ -505,11 +514,11 @@ def _resolve_endpoint_urls() -> list[str]:
             logger.info(f"Discovered onion URL via Tor volume: {onion_url}")
 
     if onion_url:
-        if onion_url.endswith(".onion") and not (
-            onion_url.startswith("http://") or onion_url.startswith("https://")
-        ):
-            onion_url = f"http://{onion_url}"
-        endpoint_urls.append(onion_url)
+        endpoint_urls.append(_with_default_scheme(onion_url, ".onion"))
+
+    fips_url = (settings.fips_url or "").strip()
+    if fips_url:
+        endpoint_urls.append(_with_default_scheme(fips_url, ".fips"))
 
     return endpoint_urls
 
@@ -730,7 +739,7 @@ async def announce_provider() -> None:
             endpoint_urls, enclava_origins = _resolve_announced_endpoints()
             if not endpoint_urls:
                 logger.warning(
-                    "No valid endpoints configured (HTTP_URL/ONION_URL). "
+                    "No valid endpoints configured (HTTP_URL/ONION_URL/FIPS_URL). "
                     "Skipping listing publish until one is set."
                 )
                 await asyncio.sleep(DISABLED_POLL_SECONDS)

@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     npub: str = Field(default="", env="NPUB")
     http_url: str = Field(default="", env="HTTP_URL")
     onion_url: str = Field(default="", env="ONION_URL")
+    fips_url: str = Field(default="", env="FIPS_URL")
 
     # Cashu
     # Mints a fresh node trusts out of the box. Setting CASHU_MINTS (env or

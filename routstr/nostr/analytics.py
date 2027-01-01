@@ -15,7 +15,12 @@ from typing import Any
 from ..core import get_logger
 from ..core.log_manager import log_manager
 from ..core.settings import settings
-from .listing import DEFAULT_RELAY_URLS, nsec_to_keypair, publish_to_relay
+from .listing import (
+    DEFAULT_RELAY_URLS,
+    _with_default_scheme,
+    nsec_to_keypair,
+    publish_to_relay,
+)
 from .sdk import create_signed_event
 
 logger = get_logger(__name__)
@@ -47,16 +52,16 @@ def _resolve_endpoint_urls() -> list[str]:
     urls: list[str] = []
     http_url = (settings.http_url or "").strip()
     onion_url = (settings.onion_url or "").strip()
+    fips_url = (settings.fips_url or "").strip()
 
     if http_url and http_url != "http://localhost:8000":
         urls.append(http_url)
 
     if onion_url:
-        if onion_url.endswith(".onion") and not (
-            onion_url.startswith("http://") or onion_url.startswith("https://")
-        ):
-            onion_url = f"http://{onion_url}"
-        urls.append(onion_url)
+        urls.append(_with_default_scheme(onion_url, ".onion"))
+
+    if fips_url:
+        urls.append(_with_default_scheme(fips_url, ".fips"))
 
     return urls
 
@@ -195,7 +200,9 @@ def _build_window_payload(
     summary = dashboard.get("summary", {})
     model_usage_mix = dashboard.get("model_usage_mix", {})
 
-    summary_payload = _build_summary_payload(summary if isinstance(summary, dict) else {})
+    summary_payload = _build_summary_payload(
+        summary if isinstance(summary, dict) else {}
+    )
     usage_mix_payload = model_usage_mix if isinstance(model_usage_mix, dict) else {}
     top_model_usage, others_usage = _aggregate_top_model_usage(usage_mix_payload)
 
@@ -315,7 +322,9 @@ async def publish_usage_analytics() -> None:
             nsec = (settings.nsec or "").strip()
             if not nsec:
                 if not warned_missing_nsec:
-                    logger.info("NSEC is not configured; skipping analytics sharing to Nostr")
+                    logger.info(
+                        "NSEC is not configured; skipping analytics sharing to Nostr"
+                    )
                     warned_missing_nsec = True
                 await asyncio.sleep(DISABLED_POLL_SECONDS)
                 continue

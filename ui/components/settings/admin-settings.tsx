@@ -34,6 +34,7 @@ interface SettingsData {
   upstream_api_key?: string;
   http_url?: string;
   onion_url?: string;
+  fips_url?: string;
   cashu_mints?: string[];
   relays?: string[];
   receive_ln_address?: string;
@@ -53,6 +54,7 @@ const HANDLED_KEYS = [
   'description',
   'http_url',
   'onion_url',
+  'fips_url',
   'npub',
   'nsec',
   'cashu_mints',
@@ -437,6 +439,7 @@ export function AdminSettings() {
     'description',
     'http_url',
     'onion_url',
+    'fips_url',
   ].some(hasFieldChanged);
   const nostrChanged = ['npub', 'nsec'].some(hasFieldChanged);
   const cashuMintsChanged = hasFieldChanged('cashu_mints');
@@ -465,7 +468,7 @@ export function AdminSettings() {
   };
 
   const resetBasicInfo = () =>
-    resetFields(['name', 'description', 'http_url', 'onion_url']);
+    resetFields(['name', 'description', 'http_url', 'onion_url', 'fips_url']);
   const resetNostr = () => resetFields(['npub', 'nsec']);
   const resetCashuMints = () => {
     resetFields(['cashu_mints']);
@@ -602,6 +605,15 @@ export function AdminSettings() {
                 value={settings.onion_url || ''}
                 onChange={(e) => handleInputChange('onion_url', e.target.value)}
                 placeholder='http://your-node.onion'
+              />
+            </div>
+            <div className='space-y-2'>
+              <Label htmlFor='fips_url'>FIPS URL (Optional)</Label>
+              <Input
+                id='fips_url'
+                value={settings.fips_url || ''}
+                onChange={(e) => handleInputChange('fips_url', e.target.value)}
+                placeholder='http://your-node.fips'
               />
             </div>
           </CardContent>
