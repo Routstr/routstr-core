@@ -79,6 +79,7 @@ class FakeMint:
 
     ``melt_reply`` chooses what the wallet sees of a melt request:
 
+    * ``"paid"``: the invoice is paid and the response says so.
     * ``"lost"``: the invoice is paid, but the response never arrives.
     * ``"dropped"``: likewise, with the server closing the connection. httpx does
       not class that as a network error, so callers see a plain failure.
@@ -102,6 +103,7 @@ class FakeMint:
         self.rate_limited_melts = 0
         self.restore_down = False
         self.restore_reversed = False
+        self.restore_supported = True
 
     def issue(self, amount: int) -> Proof:
         secret = os.urandom(16).hex()
@@ -180,6 +182,8 @@ class FakeMint:
         }
         self.pending |= {proof.Y for proof in inputs}
         quote["state"] = "PENDING"
+        if self.melt_reply == "paid":
+            self.settle(quote["quote"])
         if self.melt_reply == "lost":
             self.settle(quote["quote"])
             raise httpx.ReadError("connection closed before the melt response")
@@ -224,7 +228,7 @@ class FakeMint:
                 self.rate_limited_melts -= 1
                 return httpx.Response(429, text="slow down", request=request)
             return self._melt(body)
-        if path == "/v1/restore":
+        if path == "/v1/restore" and self.restore_supported:
             if self.restore_down:
                 raise httpx.ConnectError("mint is down")
             signed = [o for o in body["outputs"] if o["B_"] in self.signatures]
@@ -626,6 +630,18 @@ async def test_change_is_stored_when_the_paid_melt_connection_is_dropped() -> No
         assert paid == INVOICE * 1000
         assert await _spendable(mint) == CHANGE
         assert await _stored_total() == CHANGE
+        assert await _records() == []
+
+
+async def test_ordinary_payout_needs_no_restore_from_the_mint() -> None:
+    """Else a mint without NUT-09 leaves one record per payout, retried forever."""
+    mint = FakeMint(melt_reply="paid")
+    mint.restore_supported = False
+    async with node_process(mint) as wallet:
+        await _fund(wallet, mint, [1024])
+        _, paid = await _pay_owner(wallet, PAYOUT)
+        assert paid == INVOICE * 1000
+        assert await _spendable(mint) == CHANGE
         assert await _records() == []
 
 
