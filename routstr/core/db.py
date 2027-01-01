@@ -1880,8 +1880,13 @@ def _sqlite_migration_lock() -> Generator[None, None, None]:
     if not path:
         yield
         return
-    # Read-only is enough to lock, also when another user created the file.
-    lock = os.open(f"{path}.migrate.lock", os.O_RDONLY | os.O_CREAT, 0o666)
+    lock_path = f"{path}.migrate.lock"
+    try:
+        # NFS grants an exclusive lock only on a file that is open for writing.
+        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+    except PermissionError:
+        # Another user created the file; elsewhere read-only is enough to lock.
+        lock = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o666)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file is closed
         yield

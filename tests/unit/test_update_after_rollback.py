@@ -4,6 +4,8 @@ crash or a second process starting at the same moment does not change that. A
 database that cannot be completed refuses to start with its rows untouched."""
 
 import asyncio
+import errno
+import fcntl
 import os
 import shutil
 import sqlite3
@@ -542,3 +544,24 @@ def test_a_lock_file_of_another_user_does_not_stop_the_node(
     (tmp_path / "keys.db.migrate.lock").chmod(0o444)
 
     db.run_migrations()
+
+
+def test_a_database_on_nfs_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Linux NFS refuses an exclusive flock on a file opened read-only."""
+    flock = fcntl.flock
+
+    def nfs_flock(fd: int, operation: int) -> None:
+        mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+        if operation & fcntl.LOCK_EX and mode == os.O_RDONLY:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", nfs_flock)
+    database = tmp_path / "keys.db"
+    _use(database, monkeypatch)
+
+    db.run_migrations()
+
+    assert _mark(database)
