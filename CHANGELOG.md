@@ -52,6 +52,12 @@
   recovered. The mint must support restore (NUT-09).
 - Try the next eligible provider when an upstream returns HTTP 402. A caller's
   own insufficient balance still stops the request.
+- Book what a platform fee payout paid instead of what it meant to pay. One melt
+  takes at most 1,000 coins, so a wallet of many small coins sent part of the fee
+  while all of it was booked as paid. The part that was not sent now stays owed
+  and goes out in later rounds. The payout also asks only for what 1,000 coins
+  cover, so a Lightning address that limits invoice requests no longer blocks it.
+  Amounts booked too high by earlier versions are not corrected.
 - Reserve the whole platform fee still owed, accrued plus any payout awaiting
   reconciliation, when sizing the operator payout, and count it against the
   global owner bound for every mint, not only the primary mint's. A payout

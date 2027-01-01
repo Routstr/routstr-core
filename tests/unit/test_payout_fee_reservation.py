@@ -60,7 +60,7 @@ class _Node:
     ) -> int:
         assert unit == "sat"
         assert amount <= self.balance
-        await on_melt_quote(f"quote-{address}", "lnbc1")  # type: ignore[operator]
+        await on_melt_quote(f"quote-{address}", "lnbc1", amount, amount)  # type: ignore[operator]
         self.balance -= amount
         self.paid[address] += amount
         return amount * 1000

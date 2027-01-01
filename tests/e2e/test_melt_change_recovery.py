@@ -133,7 +133,9 @@ async def _dispatch_payout_that_outlives_the_melt_call() -> str:
 
     quote_ids: list[str] = []
 
-    async def remember_quote(quote_id: str, _bolt11: str) -> None:
+    async def remember_quote(
+        quote_id: str, _bolt11: str, _sent: int, _cost: int
+    ) -> None:
         quote_ids.append(quote_id)
 
     melt = wallet.melt
@@ -233,7 +235,7 @@ async def _dispatch_payout_and_die() -> None:
     quote = await wallet.request_mint(FUNDED)
     await wallet.mint(FUNDED, quote_id=quote.quote, split=[FUNDED])
 
-    async def die_soon(quote_id: str, _bolt11: str) -> None:
+    async def die_soon(quote_id: str, _bolt11: str, _sent: int, _cost: int) -> None:
         Path("quote_id").write_text(quote_id)
         asyncio.get_running_loop().call_later(1, os._exit, 9)
 
