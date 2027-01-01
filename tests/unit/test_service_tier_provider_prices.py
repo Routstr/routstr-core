@@ -38,6 +38,8 @@ LISTED: dict[str, dict[str, tuple[float | None, ...]]] = {
         "flex": (0.5, 0.5, 1.0),
     },
     "gemini/gemini-helium": {"priority": (1.8, 1.8, 1.8), "flex": (0.5, 0.5, 0.5)},
+    # As LiteLLM lists gemini-2.5-pro: priority at the standard rate.
+    "gemini/gemini-flat-priority": {"priority": (1.0, 1.0, None)},
     "azure/gpt-5.1-codex-mini-2025-11-13": {"priority": (1.8, 1.8, 1.8)},
     "gpt-5.4": {"priority": (2.0, 2.0, 2.0), "flex": (0.5, 0.5, 0.5)},
     "fireworks_ai/accounts/fireworks/models/kimi-k2p6": {"priority": (1.58, 1.5, 1.38)},
@@ -183,6 +185,7 @@ def _sent_tier(provider: BaseUpstreamProvider, model: Model, api: str) -> object
     ("provider", "model_id", "sent"),
     [
         (GeminiUpstreamProvider("k"), "google/gemini-helium", "priority"),
+        (GeminiUpstreamProvider("k"), "google/gemini-flat-priority", None),
         (XAIUpstreamProvider("k"), "x-ai/grok-4.7", "priority"),
         (FireworksUpstreamProvider("k"), FIREWORKS_KIMI, "priority"),
         (FireworksUpstreamProvider("k"), "accounts/fireworks/models/unlisted", None),

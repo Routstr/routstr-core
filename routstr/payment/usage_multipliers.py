@@ -330,6 +330,9 @@ def litellm_tier_multipliers(
     # The map has typos (gpt-5-nano priority at 50x); do not bill on those.
     if not known or min(known) < low or max(known) > high:
         return None
+    # A priority listed at the standard rate (gemini-2.5-pro) has no known premium.
+    if tier == "priority" and max(known) == 1.0:
+        return None
     return TokenRateMultipliers(
         *(max(known) if ratio is None else ratio for ratio in ratios)
     )

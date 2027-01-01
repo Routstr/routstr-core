@@ -697,11 +697,11 @@ async def test_non_streaming_chat_respects_header_and_request_fallback_without_m
     expected_tier: str,
 ) -> None:
     provider = GeminiUpstreamProvider(api_key="test-key")
-    model = _make_model("gemini/gemini-2.5-pro")
+    model = _make_model("gemini/gemini-3-pro-preview")
     body_payload = {
         "id": "chatcmpl-1",
         "object": "chat.completion",
-        "model": "gemini-2.5-pro",
+        "model": "gemini-3-pro-preview",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": 50},
     }
