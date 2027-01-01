@@ -17,6 +17,7 @@ from ..core.log_manager import log_manager
 from ..core.settings import settings
 from .listing import (
     DEFAULT_RELAY_URLS,
+    _resolve_fips_url,
     _with_default_scheme,
     nsec_to_keypair,
     publish_to_relay,
@@ -52,7 +53,7 @@ def _resolve_endpoint_urls() -> list[str]:
     urls: list[str] = []
     http_url = (settings.http_url or "").strip()
     onion_url = (settings.onion_url or "").strip()
-    fips_url = (settings.fips_url or "").strip()
+    fips_url = _resolve_fips_url()
 
     if http_url and http_url != "http://localhost:8000":
         urls.append(http_url)
@@ -61,7 +62,7 @@ def _resolve_endpoint_urls() -> list[str]:
         urls.append(_with_default_scheme(onion_url, ".onion"))
 
     if fips_url:
-        urls.append(_with_default_scheme(fips_url, ".fips"))
+        urls.append(fips_url)
 
     return urls
 
