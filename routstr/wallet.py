@@ -468,8 +468,9 @@ def classify_redemption_error(
         return (
             "swap_pending",
             409,
-            "Cross-mint swap was dispatched and is awaiting confirmation; do not "
-            "resend this token, the balance is credited once the mint confirms",
+            "Cross-mint swap was dispatched and is awaiting confirmation; keep "
+            "this token and resend it to the same key in a few minutes if the "
+            "balance is not credited by then, it is never credited twice",
             "cashu_swap_pending",
         )
     if isinstance(error, ForeignMintSwapError):

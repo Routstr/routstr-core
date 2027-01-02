@@ -58,7 +58,6 @@ from cashu.wallet.crud import (
     store_bolt11_mint_quote,
     store_keyset,
     update_bolt11_mint_quote,
-    update_proof,
 )
 from cashu.wallet.helpers import deserialize_token_from_string
 from cashu.wallet.utils import sanitize_url
@@ -826,15 +825,15 @@ async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
     """Mint for a paid quote; recover proofs the mint already signed once."""
     quote_id = str(swap.mint_quote_id)
     amount = swap.destination_amount
-    await wallet.load_proofs(reload=True, include_reserved=True)
+    await wallet.load_proofs(reload=True)
     # A prior attempt may have completed remotely and in the wallet DB before
     # the swap journal commit. Cashu records the quote id on every minted proof,
     # which is the idempotency key we need to resume without minting or crediting
     # a different set of proofs.
-    if sum(p.amount for p in wallet.proofs if p.mint_id == quote_id) == amount:
+    # Read from the table: `wallet.proofs` leaves out the ones already handed out.
+    minted = await get_proofs(db=wallet.db, mint_id=quote_id)
+    if sum(p.amount for p in minted) == amount:
         return
-    # Taken now: another reload of this shared wallet leaves the reserved ones out.
-    stored = {p.secret: p for p in wallet.proofs}
 
     journal = json.loads(swap.mint_outputs or "{}")
     amounts = amount_split(amount)
@@ -911,18 +910,19 @@ async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
     missing = []
     async with wallet.db.connect() as conn:
         for i, secret in enumerate(secrets_):
-            if secret not in stored and not await conn.fetchone(
-                "SELECT 1 FROM proofs_used WHERE secret = :secret", {"secret": secret}
+            if not await conn.fetchone(
+                "SELECT 1 FROM proofs WHERE secret = :secret"
+                " UNION ALL SELECT 1 FROM proofs_used WHERE secret = :secret",
+                {"secret": secret},
             ):
                 missing.append(i)
     if missing:
-        proofs = await wallet._construct_proofs(
+        await wallet._construct_proofs(
             [promises[i] for i in missing],
             [secrets_[i] for i in missing],
             [rs[i] for i in missing],
             [paths[i] for i in missing],
         )
-        stored.update((p.secret, p) for p in proofs)
     async with wallet.db.connect() as conn:
         now = int(time.time())
         await update_bolt11_mint_quote(
@@ -936,9 +936,10 @@ async def _mint_with_recovery(wallet: Wallet, swap: CashuSwap) -> None:
             conn=conn,
         )
         for secret in secrets_:
-            if secret in stored:
-                await update_proof(stored[secret], mint_id=quote_id, conn=conn)
-                stored[secret].mint_id = quote_id
+            await conn.execute(
+                "UPDATE proofs SET mint_id = :quote WHERE secret = :secret",
+                {"quote": quote_id, "secret": secret},
+            )
 
 
 async def _finish_swap_in(

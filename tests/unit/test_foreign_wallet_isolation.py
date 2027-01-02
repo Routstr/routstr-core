@@ -1299,3 +1299,59 @@ async def test_inbound_mint_survives_a_retired_keyset(
     async with db.create_session() as session:
         buyer = await session.get(db.ApiKey, "buyer")
         assert buyer is not None and buyer.balance == AMOUNT * 1000
+
+
+async def _paid_deposit() -> CashuSwap:
+    swap = CashuSwap(
+        direction="in",
+        status="melted",
+        source_mint=FOREIGN,
+        source_unit="sat",
+        source_amount=AMOUNT + 1,
+        destination_mint=TRUSTED,
+        destination_unit="sat",
+        destination_amount=AMOUNT,
+        mint_quote_id=QUOTE,
+    )
+    await fms._save(swap)
+    return swap
+
+
+@pytest.mark.asyncio
+async def test_deposit_minted_before_a_crash_is_found_after_its_coins_are_handed_out(
+    mint: FakeMint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _open(mint) as opened:
+        swap = await _paid_deposit()
+        await fms._mint_with_recovery(opened, swap)
+        minted = await get_proofs(db=opened.db, mint_id=QUOTE)
+        assert sum(p.amount for p in minted) == AMOUNT
+        await opened.set_reserved_for_send(minted, reserved=True)
+
+        never = AsyncMock(side_effect=AssertionError("must not mint the quote twice"))
+        monkeypatch.setattr(LedgerAPI, "mint", never)
+        await fms._mint_with_recovery(opened, swap)
+
+        # Loading every coin ever handed out stalls the node on each top-up.
+        assert opened.proofs == []
+
+
+@pytest.mark.asyncio
+async def test_deposit_stored_but_not_linked_keeps_its_coins_as_they_are(
+    mint: FakeMint,
+) -> None:
+    async with _open(mint) as opened:
+        swap = await _paid_deposit()
+        await fms._mint_with_recovery(opened, swap)
+        spent, handed_out, *_ = minted = await get_proofs(db=opened.db, mint_id=QUOTE)
+        async with opened.db.connect() as conn:
+            await conn.execute("UPDATE proofs SET mint_id = NULL")
+        await opened.set_reserved_for_send([handed_out], reserved=True)
+        await opened.invalidate([spent])
+
+        await fms._mint_with_recovery(opened, swap)
+
+        linked = await get_proofs(db=opened.db, mint_id=QUOTE)
+        assert {p.secret for p in linked} == {p.secret for p in minted} - {spent.secret}
+        assert [p.secret for p in linked if p.reserved] == [handed_out.secret]
+        assert len(await get_proofs(db=opened.db)) == len(linked)

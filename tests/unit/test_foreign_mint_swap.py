@@ -36,8 +36,6 @@ from routstr.wallet import (
     wallet_operation_guard,
 )
 
-from .test_wallet import refresh_after_full_loads
-
 PRIMARY = "https://trusted-first.example"
 SECONDARY = "https://trusted-second.example"
 LEGACY_PRIMARY = "https://legacy-primary.example"
@@ -816,76 +814,6 @@ async def test_stale_melted_worker_cannot_reset_and_credit_swap_twice(
 
 
 @pytest.mark.asyncio
-async def test_mint_recovery_reuses_proofs_tagged_with_quote() -> None:
-    proof = SimpleNamespace(amount=998, reserved=False, mint_id="mint-998")
-    mint = AsyncMock(side_effect=AssertionError("must not mint the quote twice"))
-    fake_wallet: Any = SimpleNamespace(
-        proofs=[proof],
-        load_proofs=AsyncMock(),
-        available_balance=SimpleNamespace(amount=998),
-        mint=mint,
-    )
-
-    await fms._mint_with_recovery(
-        fake_wallet,
-        CashuSwap(
-            direction="in",
-            destination_amount=998,
-            mint_quote_id="mint-998",
-            source_mint=FOREIGN,
-            source_unit="sat",
-            source_amount=1000,
-            destination_mint=PRIMARY,
-            destination_unit="sat",
-        ),
-    )
-
-    # A refund already set aside for the user is reserved, and must be found too.
-    fake_wallet.load_proofs.assert_awaited_once_with(reload=True, include_reserved=True)
-    mint.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_mint_recovery_finds_handed_out_proofs_while_balances_refresh(
-    tmp_path: Path,
-) -> None:
-    from cashu.wallet.crud import store_proof
-
-    destination = await wallet.Wallet.with_db(PRIMARY, str(tmp_path))
-    proof = Proof(
-        id="00" * 8, amount=998, secret="minted", C="02" + "11" * 32, mint_id="mint-998"
-    )
-    await store_proof(proof, db=destination.db)
-    await destination.set_reserved_for_send([proof], reserved=True)
-
-    with (
-        patch.object(destination, "load_keysets_from_db", AsyncMock()),
-        patch.object(destination, "keysets", {proof.id: Mock()}),
-        patch.object(
-            fms,
-            "_reserve_destination",
-            AsyncMock(side_effect=AssertionError("must not mint the quote twice")),
-        ),
-    ):
-        async with refresh_after_full_loads(destination) as refreshed:
-            await fms._mint_with_recovery(
-                destination,
-                CashuSwap(
-                    direction="in",
-                    destination_amount=998,
-                    mint_quote_id="mint-998",
-                    source_mint=FOREIGN,
-                    source_unit="sat",
-                    source_amount=1000,
-                    destination_mint=PRIMARY,
-                    destination_unit="sat",
-                ),
-            )
-
-    assert refreshed == [0]
-
-
-@pytest.mark.asyncio
 async def test_reconciler_fails_swap_the_mint_reports_unpaid(
     engine: AsyncEngine, session: AsyncSession
 ) -> None:
@@ -906,6 +834,15 @@ async def test_reconciler_fails_swap_the_mint_reports_unpaid(
     assert row.status == "failed"
     await session.refresh(key)
     assert key.balance == 0
+
+    # As the pending answer tells the client: the same token can be sent again.
+    foreign.melt_state = MeltQuoteState.paid
+    async with _swap_env(foreign, primary, _token(1000)):
+        for _ in range(2):
+            await fms.swap_in_and_credit("cashuAunpaid", key, session)
+    primary.mint.assert_awaited_once()
+    await session.refresh(key)
+    assert key.balance == row.destination_amount * 1000
 
 
 @pytest.mark.asyncio
