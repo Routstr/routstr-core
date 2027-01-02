@@ -341,7 +341,9 @@ async def _pay_owner(wallet: Wallet, amount: int) -> tuple[str, int | None]:
     """
     quote_ids: list[str] = []
 
-    async def remember_quote(quote_id: str, _bolt11: str) -> None:
+    async def remember_quote(
+        quote_id: str, _bolt11: str, _sent: int, _cost: int
+    ) -> None:
         quote_ids.append(quote_id)
 
     async def lnurl_invoice(

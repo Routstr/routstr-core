@@ -214,7 +214,7 @@ async def test_fee_payout_prepares_wallet_then_checkpoints_before_sending() -> N
 
     async def send(*_args: object, **kwargs: object) -> int:
         checkpoint_quote = kwargs["on_melt_quote"]
-        await checkpoint_quote("quote-1", "lnbc1payout")  # type: ignore[operator]
+        await checkpoint_quote("quote-1", "lnbc1payout", 5, 5)  # type: ignore[operator]
         events.append("send")
         return 5
 
@@ -292,7 +292,7 @@ async def test_fee_payout_lost_checkpoint_race_does_not_send() -> None:
 
     async def send(*_args: object, **kwargs: object) -> int:
         checkpoint_quote = kwargs["on_melt_quote"]
-        await checkpoint_quote("quote-1", "lnbc1payout")  # type: ignore[operator]
+        await checkpoint_quote("quote-1", "lnbc1payout", 5, 5)  # type: ignore[operator]
         await dispatched()
         return 5
 
@@ -394,7 +394,7 @@ async def test_fee_payout_restores_only_an_unpaid_quote_and_retries(
 
     async def send(*_args: object, **kwargs: object) -> int:
         await kwargs["on_melt_quote"](  # type: ignore[index,operator]
-            "quote-2", "lnbc1payout"
+            "quote-2", "lnbc1payout", 15, 15
         )
         return 15
 
@@ -625,7 +625,7 @@ async def test_fee_payout_keeps_checkpoint_when_send_outcome_is_unknown() -> Non
 
     async def send(*_args: object, **kwargs: object) -> int:
         checkpoint_quote = kwargs["on_melt_quote"]
-        await checkpoint_quote("quote-1", "lnbc1payout")  # type: ignore[operator]
+        await checkpoint_quote("quote-1", "lnbc1payout", 5, 5)  # type: ignore[operator]
         raise TimeoutError("unknown outcome")
 
     with (
@@ -666,7 +666,7 @@ async def test_fee_payout_cancellation_during_send_alerts_and_propagates() -> No
 
     async def cancel_send(*_args: object, **kwargs: object) -> int:
         checkpoint_quote = kwargs["on_melt_quote"]
-        await checkpoint_quote("quote-1", "lnbc1payout")  # type: ignore[operator]
+        await checkpoint_quote("quote-1", "lnbc1payout", 5, 5)  # type: ignore[operator]
         raise asyncio.CancelledError
 
     with (
@@ -723,7 +723,7 @@ async def test_fee_payout_completion_failures_use_sent_checkpoint_alert(
 
     async def send(*_args: object, **kwargs: object) -> int:
         checkpoint_quote = kwargs["on_melt_quote"]
-        await checkpoint_quote("quote-1", "lnbc1payout")  # type: ignore[operator]
+        await checkpoint_quote("quote-1", "lnbc1payout", 5, 5)  # type: ignore[operator]
         return 5
 
     with (
@@ -774,7 +774,7 @@ async def test_fee_payout_releases_db_connection_during_send(tmp_path: object) -
     async def send(*_args: object, **kwargs: object) -> int:
         assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
         checkpoint_quote = kwargs["on_melt_quote"]
-        await checkpoint_quote("quote-1", "lnbc1payout")  # type: ignore[operator]
+        await checkpoint_quote("quote-1", "lnbc1payout", 5_000, 5_000)  # type: ignore[operator]
         assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
         return 5
 
@@ -823,7 +823,7 @@ async def test_fee_payout_caps_at_owner_surplus() -> None:
     async def send(*_args: object, **kwargs: object) -> int:
         sent.update(kwargs)
         checkpoint_quote = kwargs["on_melt_quote"]
-        await checkpoint_quote("quote-1", "lnbc1payout")  # type: ignore[operator]
+        await checkpoint_quote("quote-1", "lnbc1payout", 1_200, 1_200)  # type: ignore[operator]
         amount = kwargs["amount"]
         assert isinstance(amount, int)
         return amount
@@ -843,7 +843,10 @@ async def test_fee_payout_caps_at_owner_surplus() -> None:
         patch("routstr.wallet.db.reset_routstr_fee", reset),
         patch("routstr.wallet.db.complete_routstr_fee_payout", complete),
         patch("routstr.wallet.get_wallet", AsyncMock(return_value=Mock())),
-        patch("routstr.wallet.get_proofs_per_mint_and_unit", return_value=[]),
+        patch(
+            "routstr.wallet.get_proofs_per_mint_and_unit",
+            return_value=[Mock(amount=5_000)],
+        ),
         patch(
             "routstr.wallet._owner_balance_for_mint_and_unit",
             new_callable=AsyncMock,

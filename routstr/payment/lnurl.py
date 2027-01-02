@@ -460,7 +460,7 @@ async def raw_send_to_lnurl(
     unit: str,
     amount: int | None = None,
     *,
-    on_melt_quote: Callable[[str, str], Awaitable[None]] | None = None,
+    on_melt_quote: Callable[[str, str, int, int], Awaitable[None]] | None = None,
     scale_fee_reserve: bool = False,
     lock_proofs: Callable[[], AbstractAsyncContextManager[list[Proof]]] | None = None,
 ) -> int:
@@ -470,6 +470,10 @@ async def raw_send_to_lnurl(
         wallet: Wallet instance
         lnurl: LNURL string (can be lightning:, user@host, bech32, or direct URL)
         amount: Amount to send in the specified currency unit
+        on_melt_quote: Awaited before the melt with the quote id, the invoice,
+            the invoice amount and what the melt may cost at most: that amount
+            plus fee reserve and input fees. Both amounts are in ``unit``; the
+            cost is below ``amount`` when one melt cannot carry all of it.
         scale_fee_reserve: Size the first invoice from this mint's last quote.
             Fee reserves have a fixed floor, so scaling can overestimate and
             pay less than the budget allows. Only callers that carry the
@@ -642,13 +646,18 @@ async def _pay_invoice(
     bolt11_invoice: str,
     melt_quote_resp: MeltQuote,
     final_amount: int,
-    on_melt_quote: Callable[[str, str], Awaitable[None]] | None,
+    on_melt_quote: Callable[[str, str, int, int], Awaitable[None]] | None,
 ) -> int:
     """Melt ``proofs``; returns ``final_amount`` once the mint says it is paid."""
-    if on_melt_quote is not None:
-        await on_melt_quote(melt_quote_resp.quote, bolt11_invoice)
-
     quoted_amount = int(melt_quote_resp.amount)
+    if on_melt_quote is not None:
+        fees = int(melt_quote_resp.fee_reserve) + int(
+            wallet.get_fees_for_proofs(proofs)
+        )
+        await on_melt_quote(
+            melt_quote_resp.quote, bolt11_invoice, quoted_amount, quoted_amount + fees
+        )
+
     # Cashu uses this argument only to size blank outputs, not set mint fees.
     change_budget = sum(proof.amount for proof in proofs) - quoted_amount
     await wallet.set_reserved_for_send(proofs, reserved=True)

@@ -100,7 +100,7 @@ async def test_periodic_payout_includes_primary_mint_not_in_cashu_mints() -> Non
 
     async def send(*args: object, **kwargs: object) -> int:
         await kwargs["on_melt_quote"](  # type: ignore[index,operator]
-            "quote-1", "lnbc1payout"
+            "quote-1", "lnbc1payout", 1, 1
         )
         return 1_000_000
 
@@ -391,7 +391,7 @@ async def test_payout_history_records_the_capped_amount() -> None:
 
     async def send(*args: object, **kwargs: object) -> int:
         await kwargs["on_melt_quote"](  # type: ignore[index,operator]
-            "quote-capped", "lnbc1capped"
+            "quote-capped", "lnbc1capped", 1, 1
         )
         return 250_000_000
 
@@ -464,7 +464,7 @@ async def test_payout_history_marks_failed_only_on_proven_non_payment(
 
     async def send(*args: object, **kwargs: object) -> int:
         await kwargs["on_melt_quote"](  # type: ignore[index,operator]
-            "quote-err", "lnbc1err"
+            "quote-err", "lnbc1err", 1, 1
         )
         raise error
 
@@ -523,7 +523,7 @@ async def test_payout_history_write_failure_does_not_block_payout() -> None:
 
     async def send(*args: object, **kwargs: object) -> int:
         await kwargs["on_melt_quote"](  # type: ignore[index,operator]
-            "quote-1", "lnbc1payout"
+            "quote-1", "lnbc1payout", 1, 1
         )
         return 1_000_000
 

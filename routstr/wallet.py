@@ -2390,6 +2390,16 @@ async def _settle_payout_history(
         )
 
 
+def _one_melt_amount(proofs: list[Proof]) -> int:
+    """The most one melt can carry: a mint takes a limited number of coins.
+
+    A payout asks for no more and sends the rest next time. Asking for more
+    needs a second invoice, which some servers refuse.
+    """
+    largest = sorted((proof.amount for proof in proofs), reverse=True)
+    return sum(largest[: cashu_settings.mint_max_request_length])
+
+
 async def _payout_mint_and_unit(mint_url: str, unit: str) -> bool:
     """Send only conservatively proven owner funds for one wallet.
 
@@ -2443,15 +2453,12 @@ async def _payout_mint_and_unit(mint_url: str, unit: str) -> bool:
             else _sats_to_msats(settings.max_payout_sat)
         )
         if available_balance > min_amount:
-            # One melt takes a limited number of coins; the rest goes out next
-            # time. Asking for more needs a second invoice, which some servers
-            # refuse.
-            largest = sorted((proof.amount for proof in proofs), reverse=True)
-            one_melt = sum(largest[: cashu_settings.mint_max_request_length])
-            payout_amount = min(available_balance, max_amount, one_melt)
+            payout_amount = min(available_balance, max_amount, _one_melt_amount(proofs))
             payout_quote_id: str | None = None
 
-            async def record_payout(quote_id: str, bolt11: str) -> None:
+            async def record_payout(
+                quote_id: str, bolt11: str, _sent: int, _cost: int
+            ) -> None:
                 nonlocal payout_quote_id
                 payout_quote_id = quote_id
                 await _record_payout_history(
@@ -2861,12 +2868,17 @@ async def periodic_routstr_fee_payout() -> None:
                         },
                     )
                     continue
-                paid_msats = _sats_to_msats(payout_sats)
-
+                payout_sats = min(payout_sats, _one_melt_amount(proofs))
+                paid_msats = 0
                 attempt_quote_id: str | None = None
 
-                async def checkpoint_quote(quote_id: str, bolt11: str) -> None:
-                    nonlocal attempt_quote_id
+                async def checkpoint_quote(
+                    quote_id: str, bolt11: str, sent_sats: int, cost_sats: int
+                ) -> None:
+                    nonlocal attempt_quote_id, paid_msats
+                    # Book what this melt costs, its fees included. What it
+                    # does not carry stays accrued for a later run.
+                    paid_msats = _sats_to_msats(cost_sats)
                     async with db.create_session() as session:
                         checkpointed = await db.reset_routstr_fee(
                             session,
@@ -2881,7 +2893,7 @@ async def periodic_routstr_fee_payout() -> None:
                     await _record_payout_history(
                         quote_id=quote_id,
                         bolt11=bolt11,
-                        amount_sats=payout_sats,
+                        amount_sats=sent_sats,
                         mint_url=settings.primary_mint,
                         destination=ROUTSTR_LN_ADDRESS,
                     )
@@ -2903,14 +2915,14 @@ async def periodic_routstr_fee_payout() -> None:
                     logger.warning(
                         "Routstr fee payout invoice request was rate limited; "
                         "it will be retried next cycle",
-                        extra={"payout_msats": paid_msats},
+                        extra={"payout_msats": _sats_to_msats(payout_sats)},
                     )
                     continue
                 except BaseException as e:
                     if attempt_quote_id is None:
                         logger.error(
                             "Routstr fee payout failed before melt dispatch",
-                            extra={"payout_msats": paid_msats},
+                            extra={"payout_msats": _sats_to_msats(payout_sats)},
                             exc_info=isinstance(e, Exception),
                         )
                     else:
@@ -2969,6 +2981,7 @@ async def periodic_routstr_fee_payout() -> None:
                     extra={
                         "accumulated_sats": accumulated_sats,
                         "payout_sats": payout_sats,
+                        "paid_msats": paid_msats,
                         "owner_surplus_sats": owner_surplus_sats,
                         "amount_received": amount_received,
                     },
@@ -2982,8 +2995,8 @@ async def periodic_routstr_fee_payout() -> None:
 
 def _quote_callback(
     notify: Callable[[str, str], Awaitable[None]], mint: str
-) -> Callable[[str, str], Awaitable[None]]:
-    async def callback(quote_id: str, _bolt11: str) -> None:
+) -> Callable[[str, str, int, int], Awaitable[None]]:
+    async def callback(quote_id: str, _bolt11: str, _sent: int, _cost: int) -> None:
         await notify(quote_id, mint)
 
     return callback
@@ -3009,10 +3022,8 @@ async def send_to_lnurl(
         async with wallet_operation_guard():
             await get_wallet(mint, unit, force_reload_proofs=True)
             left = get_proofs_per_mint_and_unit(wallet, mint, unit, not_reserved=True)
-            # With less than the amount the user would be paid less. A melt
-            # takes at most mint_max_request_length inputs, largest first.
-            largest = sorted((proof.amount for proof in left), reverse=True)
-            if sum(largest[: cashu_settings.mint_max_request_length]) < amount:
+            # With less than the amount the user would be paid less.
+            if _one_melt_amount(left) < amount:
                 raise NoSpendableMint(f"{mint} no longer has {amount} {unit}")
             yield left
 
