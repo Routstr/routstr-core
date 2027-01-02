@@ -10,7 +10,7 @@ from routstr.upstream.base import BaseUpstreamProvider
 
 
 @pytest.mark.asyncio
-async def test_stream_with_id_injection() -> None:
+async def test_stream_with_id_injection(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that stream_with_cost correctly injects IDs into complete JSON chunks but skips partials."""
     provider = BaseUpstreamProvider(
         base_url="https://api.example.com", api_key="test_key"
@@ -47,8 +47,10 @@ async def test_stream_with_id_injection() -> None:
         from routstr.upstream import base
 
         # Mocking the module-level function used in the generator
-        base.adjust_payment_for_tokens = AsyncMock(
-            return_value={"total_usd": 0.1, "total_msats": 100}
+        monkeypatch.setattr(
+            base,
+            "adjust_payment_for_tokens",
+            AsyncMock(return_value={"total_usd": 0.1, "total_msats": 100}),
         )
         # create_session() is used as an async context manager whose entered
         # value exposes an awaitable .get(). Build a mock that behaves that
@@ -58,7 +60,7 @@ async def test_stream_with_id_injection() -> None:
         mock_ctx = MagicMock()
         mock_ctx.__aenter__ = AsyncMock(return_value=mock_session)
         mock_ctx.__aexit__ = AsyncMock(return_value=None)
-        base.create_session = MagicMock(return_value=mock_ctx)
+        monkeypatch.setattr(base, "create_session", MagicMock(return_value=mock_ctx))
 
         streaming_response = await provider.handle_streaming_chat_completion(
             response=mock_response,

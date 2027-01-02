@@ -62,7 +62,7 @@ def _sse(*events: dict) -> bytes:
     return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
 
 
-def _upstream_reply(endpoint: str, stream: bool) -> httpx.Response:
+def _upstream_reply(endpoint: str, stream: bool, output_count: int) -> httpx.Response:
     body: dict[str, object]
     if endpoint == "responses":
         body = {
@@ -71,10 +71,11 @@ def _upstream_reply(endpoint: str, stream: bool) -> httpx.Response:
             "model": "grok-test",
             "status": "completed",
             "output": [],
-            "usage": RESPONSES_USAGE,
+            "usage": {**RESPONSES_USAGE, "output_tokens": output_count},
         }
         events = _sse({"type": "response.completed", "response": body})
     else:
+        chat_usage = {**CHAT_USAGE, "completion_tokens": output_count}
         body = {
             "id": "chatcmpl-1",
             "object": "chat.completion",
@@ -86,7 +87,7 @@ def _upstream_reply(endpoint: str, stream: bool) -> httpx.Response:
                     "finish_reason": "stop",
                 }
             ],
-            "usage": CHAT_USAGE,
+            "usage": chat_usage,
         }
         chunk: dict[str, object] = {
             "id": "chatcmpl-1",
@@ -96,7 +97,7 @@ def _upstream_reply(endpoint: str, stream: bool) -> httpx.Response:
         delta = {"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}
         events = _sse(
             {**chunk, "choices": [delta]},
-            {**chunk, "choices": [], "usage": CHAT_USAGE},
+            {**chunk, "choices": [], "usage": chat_usage},
         )
     request = httpx.Request("POST", f"https://api.x.ai/v1/{endpoint}")
     if not stream:
@@ -112,7 +113,10 @@ def _upstream_reply(endpoint: str, stream: bool) -> httpx.Response:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("endpoint", ["chat/completions", "responses"])
-async def test_xai_reasoning_tokens_are_charged(endpoint: str, stream: bool) -> None:
+@pytest.mark.parametrize("output_count", [9, 119], ids=["separate", "included"])
+async def test_xai_reasoning_tokens_are_charged(
+    endpoint: str, stream: bool, output_count: int
+) -> None:
     engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
     async with engine.begin() as connection:
         await connection.run_sync(SQLModel.metadata.create_all)
@@ -133,7 +137,7 @@ async def test_xai_reasoning_tokens_are_charged(endpoint: str, stream: bool) -> 
             session.add(key)
             await session.commit()
             snapshot = await pay_for_request(key, RESERVED, session)
-            upstream = _upstream_reply(endpoint, stream)
+            upstream = _upstream_reply(endpoint, stream, output_count)
             response: Response | StreamingResponse
             if stream:
                 streaming = (
