@@ -155,6 +155,57 @@ from routstr.payment.usage import (
                 cache_write_tokens=0,
             ),
         ),
+        # xAI chat: reasoning is outside completion_tokens, inside total_tokens.
+        (
+            {
+                "prompt_tokens": 32,
+                "completion_tokens": 9,
+                "total_tokens": 151,
+                "prompt_tokens_details": {"cached_tokens": 8},
+                "completion_tokens_details": {"reasoning_tokens": 110},
+            },
+            NormalizedUsage(input_tokens=24, output_tokens=119, cache_read_tokens=8),
+        ),
+        # xAI Responses API: same accounting under the Responses field names.
+        (
+            {
+                "input_tokens": 32,
+                "output_tokens": 9,
+                "total_tokens": 151,
+                "input_tokens_details": {"cached_tokens": 8},
+                "output_tokens_details": {"reasoning_tokens": 110},
+            },
+            NormalizedUsage(input_tokens=24, output_tokens=119, cache_read_tokens=8),
+        ),
+        # xAI answer cut off while still reasoning: no visible output at all.
+        (
+            {
+                "prompt_tokens": 32,
+                "completion_tokens": 0,
+                "total_tokens": 142,
+                "completion_tokens_details": {"reasoning_tokens": 110},
+            },
+            NormalizedUsage(input_tokens=32, output_tokens=110),
+        ),
+        # OpenAI: reasoning is already part of completion_tokens.
+        (
+            {
+                "prompt_tokens": 32,
+                "completion_tokens": 119,
+                "total_tokens": 151,
+                "completion_tokens_details": {"reasoning_tokens": 110},
+            },
+            NormalizedUsage(input_tokens=32, output_tokens=119),
+        ),
+        # No total to prove reasoning was left out: never guess a higher bill.
+        (
+            {
+                "prompt_tokens": 32,
+                "completion_tokens": 9,
+                "completion_tokens_details": {"reasoning_tokens": 110},
+            },
+            NormalizedUsage(input_tokens=32, output_tokens=9),
+        ),
         # OpenAI Responses API without a cache hit: input_tokens untouched.
         (
             {
