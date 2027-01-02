@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Bill the reasoning tokens of xAI's Grok models on `/v1/chat/completions` and
+  `/v1/responses`. xAI reports them outside the completion count, so only the
+  visible answer was charged.
 - SQLite nodes keep selling after an update, a rollback and another update. The
   second update failed to start or skipped the migrations it still needed. A
   rolled back version now leaves the newer database mark alone, and a migration

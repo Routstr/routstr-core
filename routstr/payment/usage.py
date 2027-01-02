@@ -18,6 +18,8 @@ names and in whether cached tokens are included in the input count:
 * OpenAI Responses API: ``input_tokens_details.cached_tokens`` (and
   ``cache_write_tokens``), included in ``input_tokens`` — same inclusive
   semantics as ``prompt_tokens``, but under the Responses API field names.
+* xAI: OpenAI field names, but reasoning tokens are left out of
+  ``completion_tokens`` / ``output_tokens`` and only counted in ``total_tokens``.
 
 What decides whether cached tokens must be subtracted out of the input count is
 **which prompt field the vendor uses**, not which cache field appears:
@@ -243,6 +245,29 @@ def _extract_cache_tokens(usage_data: dict) -> tuple[int, int]:
     return cache_read, cache_write
 
 
+def _unfolded_reasoning_tokens(usage_data: dict, output_tokens: int) -> int:
+    """Reasoning tokens the output count leaves out, or 0 when it has them.
+
+    OpenAI counts reasoning inside the output tokens; xAI reports it beside
+    them. Only the grand total tells the two apart, so reasoning is added just
+    when ``total = prompt + output + reasoning`` holds exactly.
+    """
+    reasoning = 0
+    for field in ("completion_tokens_details", "output_tokens_details"):
+        details = usage_data.get(field)
+        if isinstance(details, dict) and not reasoning:
+            reasoning = parse_token_count(details.get("reasoning_tokens"))
+    if not reasoning:
+        return 0
+
+    prompt_field = "prompt_tokens" if "prompt_tokens" in usage_data else "input_tokens"
+    prompt_tokens = parse_token_count(usage_data.get(prompt_field))
+    total_tokens = parse_token_count(usage_data.get("total_tokens"))
+    if total_tokens != prompt_tokens + output_tokens + reasoning:
+        return 0
+    return reasoning
+
+
 def normalize_usage(usage_data: object) -> NormalizedUsage | None:
     """Map a vendor usage dict onto the canonical shape, or None if absent.
 
@@ -252,11 +277,15 @@ def normalize_usage(usage_data: object) -> NormalizedUsage | None:
     litellm) and the OpenAI Responses API (``input_tokens`` inclusive,
     identified by the presence of ``input_tokens_details``). Anthropic native
     reports them additively under ``input_tokens`` and is left untouched.
+
+    Reasoning tokens reported outside the output count (xAI) are added to it,
+    because they are billed at the output rate.
     """
     if not isinstance(usage_data, dict):
         return None
 
     output_tokens = _first_token_count(usage_data, "completion_tokens", "output_tokens")
+    output_tokens += _unfolded_reasoning_tokens(usage_data, output_tokens)
     cache_read, cache_write = _extract_cache_tokens(usage_data)
 
     # ``prompt_tokens`` is the inclusive grand total; ``input_tokens`` (Anthropic
